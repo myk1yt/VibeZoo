@@ -1394,6 +1394,35 @@ void suite_whiteboard(const std::filesystem::path& root) {
         VZ_CHECK_MSG(shot.image_base64.has_value(), "screenshot read attaches image block");
         VZ_CHECK_MSG(shot.image_mime == "image/jpeg",
                      "jpeg mime from data URL: " + shot.image_mime);
+        // Primary vision path: the decoded image lands on disk as a real file.
+        const std::filesystem::path latest =
+            vibezoo::platform::vibezoo_home() / "whiteboard" / "latest.jpg";
+        VZ_CHECK_MSG(shot.text.find("Image file:") != std::string::npos,
+                     "read reports the saved image file: " + shot.text.substr(0, 320));
+        VZ_CHECK_MSG(std::filesystem::exists(latest),
+                     "read saved latest.jpg to vibezoo_home: " + latest.string());
+        if (std::filesystem::exists(latest)) {
+            VZ_CHECK_MSG(std::filesystem::file_size(latest) == jpeg.size(),
+                         "latest.jpg byte count matches the decoded jpeg");
+        }
+        // base64_decode round-trips and rejects malformed input.
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode(b64) == jpeg,
+                     "base64_decode round-trips the jpeg payload");
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode("QUJD").size() == 3 &&
+                         vibezoo::crypto::base64_decode("QUJD")[0] == 'A',
+                     "base64_decode handles unpadded input");
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode("Q!JD").empty(),
+                     "base64_decode rejects invalid characters");
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode("QUJD=RA=").empty(),
+                     "base64_decode rejects data after the padding run");
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode("QUJDRA==") == std::vector<std::uint8_t>(
+                         {'A', 'B', 'C', 'D'}),
+                     "base64_decode handles standard padding");
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode("QUJD RA==") == std::vector<std::uint8_t>(
+                         {'A', 'B', 'C', 'D'}),
+                     "base64_decode is whitespace tolerant");
+        VZ_CHECK_MSG(vibezoo::crypto::base64_decode("=").empty(),
+                     "base64_decode rejects a lone padding char");
         if (shot.image_base64) {
             VZ_CHECK_MSG(*shot.image_base64 == b64,
                          "image_base64 is the prefix-stripped payload");
@@ -1408,7 +1437,7 @@ void suite_whiteboard(const std::filesystem::path& root) {
         VZ_CHECK_MSG(no_img.text.find("include_image=false") != std::string::npos,
                      "include_image=false is explained in text");
 
-        // PNG data URL keeps its declared mime.
+        // PNG data URL keeps its declared mime; undecodable garbage is not saved.
         state["image"] = "data:image/png;base64,QUJD";
         VZ_CHECK(vibezoo::storage::ipc::write_json_file(
             vibezoo::storage::ipc::whiteboard_path(), state));
@@ -1416,6 +1445,10 @@ void suite_whiteboard(const std::filesystem::path& root) {
         VZ_CHECK_MSG(png.image_base64.has_value() && png.image_mime == "image/png" &&
                          *png.image_base64 == "QUJD",
                      "png data URL -> image/png + stripped payload");
+        VZ_CHECK_MSG(png.text.find("not saved (decoded payload is not a valid image") !=
+                         std::string::npos,
+                     "garbage payload explains why no file was saved: " +
+                         png.text.substr(0, 320));
 
         // Oversized base64 is omitted from the image block with a text note.
         state["image"] = "data:image/jpeg;base64," + std::string(3584u * 1024u + 4u, 'A');

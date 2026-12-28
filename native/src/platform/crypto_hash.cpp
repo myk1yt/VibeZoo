@@ -172,6 +172,42 @@ std::string base64_encode(std::string_view data) {
     return base64_encode(reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
 }
 
+std::vector<std::uint8_t> base64_decode(std::string_view text) {
+    static const std::int32_t kInvalid = -1;
+    static const std::int32_t kPad = -2;
+    std::int32_t table[256];
+    for (int i = 0; i < 256; ++i) table[i] = kInvalid;
+    const char* alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (std::int32_t i = 0; i < 64; ++i) {
+        table[static_cast<unsigned char>(alphabet[i])] = i;
+    }
+    table[static_cast<unsigned char>('=')] = kPad;
+
+    std::vector<std::uint8_t> out;
+    out.reserve(text.size() / 4 * 3 + 3);
+    std::uint32_t accum = 0;
+    int bits = 0;
+    bool pad_seen = false;
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        const std::int32_t v = table[static_cast<unsigned char>(c)];
+        if (v == kInvalid) return {};
+        if (v == kPad) {
+            pad_seen = true;
+            continue;
+        }
+        if (pad_seen) return {};  // data after '=' run
+        accum = (accum << 6u) | static_cast<std::uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<std::uint8_t>((accum >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
+
 std::string uuid4() {
     std::array<std::uint8_t, 16> bytes{};
     for (int i = 0; i < 16; i += 8) {

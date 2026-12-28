@@ -36,6 +36,11 @@ std::string hex_encode(std::string_view data);
 std::string base64_encode(const std::uint8_t* data, std::size_t len);
 std::string base64_encode(std::string_view data);
 
+// Decodes standard Base64 (whitespace-tolerant, with or without '=' padding;
+// any non-alphabet character or data after the padding run fails the decode).
+// Returns an empty vector on invalid input.
+std::vector<std::uint8_t> base64_decode(std::string_view text);
+
 // RFC 4122 UUIDv4 (random, version 4 + variant bits set), 36 chars with dashes.
 std::string uuid4();
 

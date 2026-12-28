@@ -10,9 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -652,9 +654,23 @@ mcp::ToolResult handle_read(const json& args) {
         const int ih = static_cast<int>(std::lround(height));
         md += "- Type: screenshot\n";
         md += format_str("- Resolution: %dx%d\n", iw, ih);
-        md += format_str("- Canvas: screenshot %dx%d, updated %lld%s, objects: raster snapshot\n",
-                         iw, ih, static_cast<long long>(timestamp),
-                         timestamp > 0 ? " ms" : "");
+        const double origin_left = number_field(board, nullptr, "origin_left", 0.0);
+        const double origin_top = number_field(board, nullptr, "origin_top", 0.0);
+        const double scale = number_field(board, nullptr, "scale", 0.0);
+        if (scale > 0.0) {
+            md += format_str(
+                "- Raster: %dx%d crop of the canvas at (x=%s, y=%s), rendered at %sx — map image "
+                "pixels back to canvas coordinates before aiming draw commands: canvas_x = %s + "
+                "px/%s, canvas_y = %s + py/%s.\n",
+                iw, ih, fmt_num(origin_left).c_str(), fmt_num(origin_top).c_str(),
+                fmt_num(scale).c_str(), fmt_num(origin_left).c_str(), fmt_num(scale).c_str(),
+                fmt_num(origin_top).c_str(), fmt_num(scale).c_str());
+        } else {
+            md += format_str("- Canvas: screenshot %dx%d, updated %lld%s, objects: raster "
+                             "snapshot\n",
+                             iw, ih, static_cast<long long>(timestamp),
+                             timestamp > 0 ? " ms" : "");
+        }
         // Data URL prefix: keep the declared image mime (jpeg/png/...), default png.
         std::string mime = "image/png";
         std::string payload = image;
@@ -674,10 +690,49 @@ mcp::ToolResult handle_read(const json& args) {
         const std::size_t payload_len = payload.size();
         md += format_str("- Image: %s (%zu base64 chars, ~%zu bytes)\n", mime.c_str(), payload_len,
                          payload_len / 4 * 3);
+        // Primary vision path: decode to a real file the client can open with
+        // its vision/file tool. The MCP image block below is kept as a secondary
+        // channel, but Zoo Code renders it as truncated text, so the file path
+        // is the delivery that actually reaches the model's eyes.
+        if (!is_base64_payload(payload)) {
+            md += "- Image file: not saved (image payload is not valid base64)\n";
+        } else {
+            const std::vector<std::uint8_t> decoded = crypto::base64_decode(payload);
+            if (decoded.empty()) {
+                md += "- Image file: not saved (image payload failed to decode)\n";
+            } else {
+                const vision::ImageProbe probe =
+                    vision::probe_image_bytes(decoded.data(), decoded.size());
+                if (!probe.ok) {
+                    md += "- Image file: not saved (decoded payload is not a valid image: " +
+                          probe.error + ")\n";
+                } else {
+                    std::string ext = "png";
+                    if (mime == "image/jpeg" || mime == "image/jpg") ext = "jpg";
+                    const std::filesystem::path dir = platform::vibezoo_home() / "whiteboard";
+                    const std::filesystem::path file = dir / ("latest." + ext);
+                    std::error_code ec;
+                    std::filesystem::create_directories(dir, ec);
+                    const bool saved = platform::atomic_write_text(
+                        file, std::string_view(reinterpret_cast<const char*>(decoded.data()),
+                                               decoded.size()));
+                    if (saved) {
+                        md += "- Image file: " + platform::path_to_utf8(file) +
+                              format_str(
+                                  " (%zu bytes, %dx%d) — open this file to see the canvas as an "
+                                  "image.\n",
+                                  decoded.size(), probe.width, probe.height);
+                    } else {
+                        md += "- Image file: failed to save to " + platform::path_to_utf8(file) +
+                              "\n";
+                    }
+                }
+            }
+        }
         if (analyze) {
             md += "\n#### UX Suggestions\n";
-            md += "- Screenshot captured: save it as PNG and call vz_inspect_file(analyze) for "
-                  "spatial stats or OCR.\n";
+            md += "- Screenshot captured: open the Image file above with your vision tool, or "
+                  "call vz_inspect_file(analyze) for spatial stats or OCR.\n";
         }
         mcp::ToolResult result = text_result(md);
         if (!include_image) {

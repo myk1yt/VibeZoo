@@ -59,10 +59,11 @@ const WEBVIEW_CSP =
 
 const WATCH_INTERVAL_MS = 500;
 const STATE_DEBOUNCE_MS = 300;
-/** Canvas raster snapshot: JPEG q0.85, longest edge capped at 1280px, 500ms debounce */
+/** Canvas raster snapshot: lossless PNG, content-cropped with padding, rendered at RASTER_SCALE x with an output long-edge cap. JPEG q0.85@1280px turned handwriting into noise. */
 const RASTER_DEBOUNCE_MS = 500;
-const RASTER_MAX_EDGE = 1280;
-const RASTER_JPEG_QUALITY = 0.85;
+const RASTER_MAX_EDGE = 2048;
+const RASTER_SCALE = 2;
+const RASTER_PADDING = 24;
 const RESIZE_DEBOUNCE_MS = 100;
 const CAPTURE_READ_DELAY_MS = 500;
 const CAPTURE_TIMEOUT_MS = 60000;
@@ -88,6 +89,10 @@ interface WatchFileContent {
   image?: string;
   width?: number;
   height?: number;
+  /** Crop origin (canvas px) and render scale: image px -> canvas px is x=origin_left+px/scale. */
+  origin_left?: number;
+  origin_top?: number;
+  scale?: number;
   title?: string;
   commands?: DrawCommand[];
   action?: string;
@@ -353,7 +358,10 @@ export class VisualVibePanels {
     this.whiteboardPanel.webview.onDidReceiveMessage((message) => {
       switch (message.type) {
         case 'canvasRaster':
-          this.handleCanvasRaster(message.dataUrl, message.width, message.height);
+          this.handleCanvasRaster(
+            message.dataUrl, message.width, message.height,
+            message.originLeft, message.originTop, message.scale,
+          );
           break;
         case 'canvasState':
           // Vector-command state writes are retired: the model reads the raster snapshot.
@@ -378,10 +386,15 @@ export class VisualVibePanels {
    * 캔버스 래스터 스냅샷을 스크린샷 형태 상태로 저장.
    * _source:"canvasState" 마커로 파일 감시 에코 루프를 차단한다.
    */
-  private handleCanvasRaster(dataUrl: unknown, width: unknown, height: unknown): void {
+  private handleCanvasRaster(
+    dataUrl: unknown, width: unknown, height: unknown,
+    originLeft?: unknown, originTop?: unknown, scale?: unknown,
+  ): void {
     if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
     const toDim = (v: unknown): number =>
       typeof v === 'number' && isFinite(v) && v > 0 ? Math.round(v) : 0;
+    const toNum = (v: unknown): number | undefined =>
+      typeof v === 'number' && isFinite(v) && v >= 0 ? v : undefined;
     const data: WatchFileContent = {
       _source: 'canvasState',
       type: 'screenshot',
@@ -390,6 +403,10 @@ export class VisualVibePanels {
       height: toDim(height),
       timestamp: Date.now(),
     };
+    const ol = toNum(originLeft), ot = toNum(originTop), sc = toNum(scale);
+    if (ol !== undefined) data.origin_left = ol;
+    if (ot !== undefined) data.origin_top = ot;
+    if (sc !== undefined) data.scale = sc;
     try {
       writeJsonAtomicSync(WB_FILE(), data);
     } catch { /* ignore */ }
@@ -811,21 +828,50 @@ export class VisualVibePanels {
   }
   var sendStateDebounced = debounce(sendState, ${STATE_DEBOUNCE_MS});
 
-  // ── 래스터 스냅샷 (JPEG q0.85, 최장변 ${RASTER_MAX_EDGE}px 상한, 디바운스) ──
-  function rasterMultiplier() {
-    var maxEdge = Math.max(canvas.getWidth(), canvas.getHeight());
-    if (!maxEdge || maxEdge <= ${RASTER_MAX_EDGE}) return 1;
-    return ${RASTER_MAX_EDGE} / maxEdge;
-  }
+  // ── 래스터 스냅샷 (PNG 무손실, 내용 경계 크롭 + 여백, 2배 스케일/최장변 ${RASTER_MAX_EDGE}px 상한, 디바운스) ──
+  // 원점과 스케일을 함께 본내 image px -> canvas px 매핑이 가능하다 (x = origin + px/scale).
   function sendRaster() {
     if (!vscode) return;
     var dataUrl = null;
+    var outW = canvas.getWidth();
+    var outH = canvas.getHeight();
+    var originLeft = 0, originTop = 0, scale = 1;
     try {
-      dataUrl = canvas.toDataURL({
-        format: 'jpeg',
-        quality: ${RASTER_JPEG_QUALITY},
-        multiplier: rasterMultiplier(),
-      });
+      var objects = canvas.getObjects();
+      var opts;
+      if (objects.length > 0) {
+        // Content bounding box: union of object rects in canvas coordinates.
+        var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        objects.forEach(function(o) {
+          var r = o.getBoundingRect();
+          if (r.left < minX) minX = r.left;
+          if (r.top < minY) minY = r.top;
+          if (r.left + r.width > maxX) maxX = r.left + r.width;
+          if (r.top + r.height > maxY) maxY = r.top + r.height;
+        });
+        var pad = ${RASTER_PADDING};
+        var cl = Math.max(0, minX - pad);
+        var ct = Math.max(0, minY - pad);
+        var cw = Math.min(canvas.getWidth() - cl, maxX + pad - cl);
+        var ch = Math.min(canvas.getHeight() - ct, maxY + pad - ct);
+        if (cw >= 1 && ch >= 1) {
+          var mult = Math.min(${RASTER_SCALE}, ${RASTER_MAX_EDGE} / Math.max(cw, ch));
+          if (!(mult > 0) || !isFinite(mult)) mult = 1;
+          opts = { format: 'png', multiplier: mult, left: cl, top: ct, width: cw, height: ch };
+          // Fabric assigns cw*mult to the canvas width attribute, which the DOM
+          // truncates toward zero: floor keeps the reported dims honest.
+          outW = Math.floor(cw * mult);
+          outH = Math.floor(ch * mult);
+          originLeft = cl;
+          originTop = ct;
+          scale = mult;
+        } else {
+          opts = { format: 'png', multiplier: 1 };
+        }
+      } else {
+        opts = { format: 'png', multiplier: 1 };
+      }
+      dataUrl = canvas.toDataURL(opts);
     } catch (err) {
       return;
     }
@@ -833,8 +879,11 @@ export class VisualVibePanels {
     vscode.postMessage({
       type: 'canvasRaster',
       dataUrl: dataUrl,
-      width: canvas.getWidth(),
-      height: canvas.getHeight(),
+      width: outW,
+      height: outH,
+      originLeft: originLeft,
+      originTop: originTop,
+      scale: scale,
     });
   }
   var sendRasterDebounced = debounce(sendRaster, ${RASTER_DEBOUNCE_MS});

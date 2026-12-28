@@ -44,7 +44,9 @@ inline constexpr ToolDefinition kToolDefinitions[] = {
     },
     {
         "vz_whiteboard",
-        "Bidirectional visual canvas bridge and native screen capture via VS Code IPC.",
+        "Bidirectional visual canvas bridge and native screen capture via VS Code IPC. "
+        "read saves the canvas image to a file (~/.vibezoo/whiteboard/latest.png) and returns "
+        "the path plus an MCP image block; open the file with your vision tool to see it.",
         R"({"type":"object","properties":{"action":{"type":"string","enum":["draw","read","capture"]},"commands":{"type":"string","default":""},"analyze":{"type":"boolean","default":false},"source":{"type":"string","enum":["screen","dropzone","file"],"default":"screen"},"include_image":{"type":"boolean","default":true}},"required":["action"],"additionalProperties":false})",
         "draw,read,capture",
     },
