@@ -16,7 +16,6 @@
   "vibezoo.showHelp.title": "VibeZoo: 도움말",
   "viewsContainer.vibezoo-sidebar.title": "VibeZoo",
   "view.vibezoo.activeSubagents.name": "도구 및 상태",
-  "view.vibezoo.yoloHistory.name": "YOLO History",
   "view.vibezoo.sessionResume.name": "Session Resume",
   "vibezoo.binary.path.description": "vibezoo.exe의 사용자 지정 경로 (비워 두면 자동 탐색)",
   "vibezoo.yolo.enabled.description": "YOLO 안전망 활성화 (yocto 백업 + File Guard)",

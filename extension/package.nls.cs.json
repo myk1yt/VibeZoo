@@ -16,7 +16,6 @@
   "vibezoo.showHelp.title": "VibeZoo: Help",
   "viewsContainer.vibezoo-sidebar.title": "VibeZoo",
   "view.vibezoo.activeSubagents.name": "Active Subagents",
-  "view.vibezoo.yoloHistory.name": "YOLO History",
   "view.vibezoo.sessionResume.name": "Session Resume",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "Povolit bezpečnostní síť YOLO (záloha yocto + File Guard)",

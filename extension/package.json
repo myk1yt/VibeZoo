@@ -116,13 +116,6 @@
           "contextualTitle": "VibeZoo Native"
         },
         {
-          "id": "vibezoo.yoloHistory",
-          "name": "%view.vibezoo.yoloHistory.name%",
-          "type": "tree",
-          "icon": "$(history)",
-          "contextualTitle": "VibeZoo YOLO Sessions"
-        },
-        {
           "id": "vibezoo.sessionResume",
           "name": "%view.vibezoo.sessionResume.name%",
           "type": "tree",
@@ -181,7 +174,7 @@
         },
         "vibezoo.guard.enabled": {
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "%vibezoo.guard.enabled.description%"
         },
         "vibezoo.guard.autoEnable": {
@@ -265,13 +258,7 @@
       }
     ],
     "menus": {
-      "view/item/context": [
-        {
-          "command": "vibezoo.instantRewind",
-          "when": "view == vibezoo.yoloHistory && viewItem == yoloSnapshot",
-          "group": "1_rewind"
-        }
-      ]
+      "view/item/context": []
     }
   },
   "scripts": {

@@ -12,7 +12,7 @@ export class ConfigService {
 
     /** Guard.git 전체 활성화 */
     public static getGuardEnabled(): boolean {
-        return vscode.workspace.getConfiguration('vibezoo').get('guard.enabled', true);
+        return vscode.workspace.getConfiguration('vibezoo').get('guard.enabled', false);
     }
 
     /** YOLO 모드 진입 시 자동 활성화 */

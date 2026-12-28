@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { StatusBarManager } from './ui/StatusBarManager';
-import { ActiveSubagentsProvider, YoloHistoryProvider, SessionResumeProvider } from './ui/TreeViewProviders';
+import { ActiveSubagentsProvider, SessionResumeProvider } from './ui/TreeViewProviders';
 import { registerBuildTaskProvider } from './flow/BuildTaskProvider';
 import { activateProjectDetector } from './flow/ProjectDetector';
 import { ProjectTreeScanner } from './flow/ProjectTreeScanner';
@@ -101,7 +101,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // ── TreeView Providers ──────────────────────────────────
   const subagentsProvider = new ActiveSubagentsProvider();
   subagentsProvider.setNativeBinaryManager(nativeBinaryManager);
-  const yoloHistoryProvider = new YoloHistoryProvider();
   const sessionResumeProvider = new SessionResumeProvider();
 
   // SessionResumeProvider에 SessionResume.refresh() 연결
@@ -109,9 +108,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('vibezoo.activeSubagents', subagentsProvider)
-  );
-  context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('vibezoo.yoloHistory', yoloHistoryProvider)
   );
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('vibezoo.sessionResume', sessionResumeProvider)
@@ -487,15 +483,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         console.warn('[VibeZoo] Native 상태 갱신 시작 실패 (비치명적):', err?.message);
       }
 
-      // 4) YOLO 세이프티 넷 + 히스토리 로드
+      // 4) YOLO 세이프티 넷 (Guard.git OFF 시에도 세션 스냅샷 기반 복원은 동작)
       try {
         ensureYoloSafetyNet();
-        if (yocto) {
-          const sessions = yocto.listSessions();
-          for (const s of sessions) {
-            yoloHistoryProvider.addSnapshot(s);
-          }
-        }
       } catch (err: any) {
         console.warn('[VibeZoo] YOLO 초기화 실패 (비치명적):', err?.message);
       }
