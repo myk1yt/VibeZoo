@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { StatusBarManager } from './ui/StatusBarManager';
-import { ActiveSubagentsProvider, SessionResumeProvider } from './ui/TreeViewProviders';
+import { ActiveSubagentsProvider } from './ui/TreeViewProviders';
 import { registerBuildTaskProvider } from './flow/BuildTaskProvider';
 import { activateProjectDetector } from './flow/ProjectDetector';
 import { ProjectTreeScanner } from './flow/ProjectTreeScanner';
@@ -18,7 +18,7 @@ import { ConfigService } from './config/ConfigService';
 import { GuardGitManager } from './safety/GuardGitManager';
 import { setGuardGitManager, setReinstallBinaryFn, SelfChecker } from './safety/SelfCheck';
 import { GitStashManager } from './safety/GitStashManager';
-import { ContextIndicator, ExplainLessSuggestor, SessionResume, EmotionalDetector } from './context/ContextIntelligence';
+import { ContextIndicator, ExplainLessSuggestor, EmotionalDetector } from './context/ContextIntelligence';
 import { NativeBinaryManager } from './native/NativeBinaryManager';
 import { VisualVibePanels } from './visual/VisualVibePanels';
 import { activateErrorCollection, markErrorsAsSeen, resetErrorRegistry } from './flow/ErrorCollection';
@@ -37,7 +37,6 @@ let guardGit: GuardGitManager | undefined;
 let treeScanner: ProjectTreeScanner;
 let contextIndicator: ContextIndicator;
 let explainLess: ExplainLessSuggestor;
-let sessionResume: SessionResume;
 let emotionalDetector: EmotionalDetector;
 let nativeBinaryManager: NativeBinaryManager;
 let visualPanels: VisualVibePanels;
@@ -95,22 +94,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // ── Wave 3: Context Intelligence ─────────────────────────
   contextIndicator = new ContextIndicator();
   explainLess = new ExplainLessSuggestor();
-  sessionResume = new SessionResume();
   emotionalDetector = new EmotionalDetector();
 
   // ── TreeView Providers ──────────────────────────────────
   const subagentsProvider = new ActiveSubagentsProvider();
   subagentsProvider.setNativeBinaryManager(nativeBinaryManager);
-  const sessionResumeProvider = new SessionResumeProvider();
+  // Guard 노드는 항상 표시 (기본 OFF — 클릭 시 lazy 활성화)
+  subagentsProvider.setGuardGitStatus('inactive');
 
-  // SessionResumeProvider에 SessionResume.refresh() 연결
-  sessionResumeProvider.setRefreshFn(() => sessionResume.refresh());
-
+  /** GuardGitManager lazy 생성 (기본 OFF 상태에서 클릭으로 켤 때 사용) */
+  const ensureGuardGit = async (): Promise<GuardGitManager | undefined> => {
+    if (guardGit) return guardGit;
+    await vscode.workspace
+      .getConfiguration('vibezoo')
+      .update('guard.enabled', true, vscode.ConfigurationTarget.Global);
+    guardGit = new GuardGitManager();
+    guardGit.bindStatusBar(statusBar);
+    setGuardGitManager(guardGit);
+    guardGit.onChange((summary) => {
+      subagentsProvider.setGuardGitStatus(summary.overall);
+    });
+    await guardGit.activate(context, yocto ?? null);
+    return guardGit;
+  };
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('vibezoo.activeSubagents', subagentsProvider)
-  );
-  context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('vibezoo.sessionResume', sessionResumeProvider)
   );
 
   // ── Wave 5: Visual Vibe (생성만 — activate는 deferred) ────
@@ -366,16 +374,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // Show Session Resume — TreeView로 대체되어 Webview를 열지 않음
-  // 대신 VibeZoo 사이드바의 "Session Resume" 뷰를 포커스
-  context.subscriptions.push(
-    vscode.commands.registerCommand('vibezoo.showSessionResume', async () => {
-      // Session Resume 데이터 새로고침 후 TreeView에 포커스
-      await sessionResume.refresh();
-      await sessionResumeProvider.refresh();
-      vscode.commands.executeCommand('vibezoo.sessionResume.focus');
-    })
-  );
 
   // VibeZoo: Help
   context.subscriptions.push(
@@ -421,19 +419,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // ── Guard.git 명령어 등록 ──────────────────────────────
   context.subscriptions.push(
     vscode.commands.registerCommand('vibezoo.toggleGuardGit', async () => {
-      if (!guardGit) {
+      const g = await ensureGuardGit();
+      if (!g) {
         vscode.window.showWarningMessage(vscode.l10n.t('VibeZoo: Guard.git is not initialized.'));
         return;
       }
-      if (guardGit.isEnabled()) {
-        const result = await guardGit.disable();
+      if (g.isEnabled()) {
+        const result = await g.disable();
         if (result.success) {
           vscode.window.showInformationMessage(vscode.l10n.t('🛡️ Guard.git: Protection disabled.'));
         } else {
           vscode.window.showErrorMessage(vscode.l10n.t('Guard.git disable failed: {0}', result.error || 'Unknown error'));
         }
       } else {
-        const result = await guardGit.enable();
+        const result = await g.enable();
         if (result.success) {
           vscode.window.showInformationMessage(vscode.l10n.t('🛡️ Guard.git: .git directory is now protected.'));
         } else {
@@ -497,22 +496,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         console.warn('[VibeZoo] TreeScanner 초기화 실패 (비치명적):', err?.message);
       }
 
-      // 6) Guard.git 활성화 (설정된 경우)
+      // 6) Guard.git 활성화 (설정된 경우 — 기본 OFF)
       try {
         if (ConfigService.getGuardEnabled()) {
-          guardGit = new GuardGitManager();
-          guardGit.bindStatusBar(statusBar);
-          setGuardGitManager(guardGit);
-
-          // TreeView에 Guard 노드 등록 (activate 성공 여부와 무관)
-          guardGit.onChange((summary) => {
-            subagentsProvider.setGuardGitStatus(summary.overall);
-          });
-
-          await guardGit.activate(context, yocto ?? null);
-
-          if (ConfigService.getGuardAutoEnable()) {
-            const result = await guardGit.enable();
+          const g = await ensureGuardGit();
+          if (g && ConfigService.getGuardAutoEnable()) {
+            const result = await g.enable();
             if (!result.success) {
               console.warn('[Guard.git] 자동 활성화 실패:', result.error);
               vscode.window.showWarningMessage(
@@ -521,7 +510,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
           }
           // enable()이 과거 예외로 'error'를 남겼어도 ACL 실측으로 회복
-          await guardGit.reconcileErrors();
+          await guardGit?.reconcileErrors();
         }
       } catch (err: any) {
         console.warn('[VibeZoo] Guard.git 활성화 실패 (비치명적):', err);
@@ -541,15 +530,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         console.warn('[VibeZoo] ErrorCollection 활성화 실패 (비치명적):', err?.message);
       }
 
-      // 9) Session 자동 복원
-      try {
-        if (vscode.workspace.getConfiguration('vibezoo').get('session.autoResume', true)) {
-          await sessionResume.refresh();
-          await sessionResumeProvider.refresh();
-        }
-      } catch (err: any) {
-        console.warn('[VibeZoo] Session 자동 복원 실패 (비치명적):', err?.message);
-      }
 
       // 10) 활성화 완료 후 SelfCheck 백그라운드 실행
       try {
@@ -591,7 +571,6 @@ export function deactivate(): void {
   guardGit?.disable().catch(err =>
     console.warn('[Guard.git] deactivate 원복 실패:', err)
   );
-  sessionResume?.dispose();
   visualPanels?.dispose();
   statusBar?.dispose();
 }

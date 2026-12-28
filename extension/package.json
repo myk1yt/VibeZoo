@@ -77,10 +77,6 @@
         "title": "%vibezoo.openDropzone.title%"
       },
       {
-        "command": "vibezoo.showSessionResume",
-        "title": "%vibezoo.showSessionResume.title%"
-      },
-      {
         "command": "vibezoo.toggleGuardGit",
         "title": "%vibezoo.toggleGuardGit.title%"
       },
@@ -114,13 +110,6 @@
           "type": "tree",
           "icon": "$(extensions)",
           "contextualTitle": "VibeZoo Native"
-        },
-        {
-          "id": "vibezoo.sessionResume",
-          "name": "%view.vibezoo.sessionResume.name%",
-          "type": "tree",
-          "icon": "$(debug-restart)",
-          "contextualTitle": "VibeZoo Session Resume"
         }
       ]
     },
@@ -241,11 +230,6 @@
       }
     },
     "keybindings": [
-      {
-        "command": "vibezoo.showSessionResume",
-        "key": "ctrl+shift+r",
-        "when": "editorTextFocus"
-      },
       {
         "command": "vibezoo.instantRewind",
         "key": "ctrl+shift+z",
