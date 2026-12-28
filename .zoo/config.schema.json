@@ -1,34 +1,51 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://vibezoo.dev/schemas/config.schema.json",
-  "title": "Zoo Configuration Schema",
-  "description": "Validates .zoo/config.json files for VibeZoo projects",
+  "title": "VibeZoo Workspace Config (Schema v2)",
   "type": "object",
+  "required": ["version", "vibezoo"],
   "additionalProperties": false,
   "properties": {
-    "$schema": {
-      "type": "string",
-      "description": "JSON Schema reference URI"
+    "version": {
+      "type": "integer",
+      "const": 2,
+      "description": "Schema version. Legacy v1 configs with mcp_port are deprecated; vibezoo doctor flags mcp_port as a warning."
     },
-    "defaultMode": {
-      "type": "string",
-      "enum": ["code", "code-crow", "architect", "debug", "ask", "orchestrator", "orchestrator-crow"],
-      "description": "Default AI mode slug applied when the project loads"
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "root": { "type": "string" }
+      }
     },
-    "modes": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "description": "List of available custom mode slugs"
-    },
-    "mcpServers": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "description": "List of MCP server names registered for this project"
+    "vibezoo": {
+      "type": "object",
+      "required": ["transport", "tools"],
+      "additionalProperties": false,
+      "properties": {
+        "transport": {
+          "type": "string",
+          "const": "stdio",
+          "description": "v0.17.0 is stdio-only. Legacy SSE daemon transport (mcp_port 9027) is removed."
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "vz_code_graph",
+              "vz_refactor",
+              "vz_audit",
+              "vz_whiteboard",
+              "vz_inspect_file",
+              "vz_web"
+            ]
+          },
+          "minItems": 6,
+          "maxItems": 6
+        },
+        "lang": { "type": "string", "default": "en" }
+      }
     }
-  },
-  "required": ["defaultMode"]
+  }
 }

@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "vibezoo": {
+      "command": "{{VIBEZOO_BIN}}",
+      "args": [
+        "serve-stdio"
+      ],
+      "env": {
+        "VIBEZOO_HOME": "{{VIBEZOO_HOME}}",
+        "VIBEZOO_LANG": "en"
+      },
+      "timeout": 120,
+      "alwaysAllow": [
+        "vz_code_graph",
+        "vz_refactor",
+        "vz_audit",
+        "vz_whiteboard",
+        "vz_inspect_file",
+        "vz_web"
+      ]
+    }
+  }
+}

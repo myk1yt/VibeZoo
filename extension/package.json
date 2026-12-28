@@ -1,14 +1,28 @@
 {
   "name": "vibezoo",
-  "displayName": "%vibezoo.displayName%",
-  "description": "%vibezoo.description%",
-  "version": "0.16.0",
+  "displayName": "VibeZoo",
+  "description": "Capability layer for Zoo Code: AST refactoring, diff security audits, AI whiteboard, .git protection. Native binary, no daemons.",
+  "version": "0.17.0",
   "publisher": "local",
+  "// publisher": "TODO: replace with marketplace publisher id before publish",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/vibezoo/vibezoo"
+    "url": "https://github.com/myk1yt/VibeZoo",
+    "directory": "extension"
   },
+  "keywords": [
+    "zoo code",
+    "mcp",
+    "refactoring",
+    "code graph",
+    "whiteboard",
+    "ai coding",
+    "ast"
+  ],
+  "os": [
+    "win32"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -31,8 +45,8 @@
         "title": "%vibezoo.verifyFoundation.title%"
       },
       {
-        "command": "vibezoo.reconnectCrow",
-        "title": "%vibezoo.reconnectCrow.title%"
+        "command": "vibezoo.installNative",
+        "title": "%vibezoo.installNative.title%"
       },
       {
         "command": "vibezoo.instantRewind",
@@ -67,58 +81,6 @@
         "title": "%vibezoo.showSessionResume.title%"
       },
       {
-        "command": "vibezoo.reviewProject",
-        "title": "%vibezoo.reviewProject.title%"
-      },
-      {
-        "command": "vibezoo.pauseFixLoop",
-        "title": "%vibezoo.pauseFixLoop.title%"
-      },
-      {
-        "command": "vibezoo.resumeFixLoop",
-        "title": "%vibezoo.resumeFixLoop.title%"
-      },
-      {
-        "command": "vibezoo.abortFixLoop",
-        "title": "%vibezoo.abortFixLoop.title%"
-      },
-      {
-        "command": "vibezoo.startWatching",
-        "title": "%vibezoo.startWatching.title%"
-      },
-      {
-        "command": "vibezoo.stopWatching",
-        "title": "%vibezoo.stopWatching.title%"
-      },
-      {
-        "command": "vibezoo.explainCode",
-        "title": "%vibezoo.explainCode.title%"
-      },
-      {
-        "command": "vibezoo.analyzeChanges",
-        "title": "%vibezoo.analyzeChanges.title%"
-      },
-      {
-        "command": "vibezoo.reviewPR",
-        "title": "%vibezoo.reviewPR.title%"
-      },
-      {
-        "command": "vibezoo.refactorAcrossFiles",
-        "title": "%vibezoo.refactorAcrossFiles.title%"
-      },
-      {
-        "command": "vibezoo.recallProject",
-        "title": "%vibezoo.recallProject.title%"
-      },
-      {
-        "command": "vibezoo.learnPreference",
-        "title": "%vibezoo.learnPreference.title%"
-      },
-      {
-        "command": "vibezoo.getPreferences",
-        "title": "%vibezoo.getPreferences.title%"
-      },
-      {
         "command": "vibezoo.toggleGuardGit",
         "title": "%vibezoo.toggleGuardGit.title%"
       },
@@ -129,6 +91,10 @@
       {
         "command": "vibezoo.configureErrorDashboard",
         "title": "%vibezoo.configureErrorDashboard.title%"
+      },
+      {
+        "command": "vibezoo.showHelp",
+        "title": "%vibezoo.showHelp.title%"
       }
     ],
     "viewsContainers": {
@@ -147,7 +113,7 @@
           "name": "%view.vibezoo.activeSubagents.name%",
           "type": "tree",
           "icon": "$(extensions)",
-          "contextualTitle": "VibeZoo Subagents"
+          "contextualTitle": "VibeZoo Native"
         },
         {
           "id": "vibezoo.yoloHistory",
@@ -168,15 +134,10 @@
     "configuration": {
       "title": "VibeZoo",
       "properties": {
-        "vibezoo.crow.port": {
-          "type": "number",
-          "default": 9020,
-          "description": "%vibezoo.crow.port.description%"
-        },
-        "vibezoo.crow.autoReconnect": {
-          "type": "boolean",
-          "default": true,
-          "description": "%vibezoo.crow.autoReconnect.description%"
+        "vibezoo.binary.path": {
+          "type": "string",
+          "default": "",
+          "description": "%vibezoo.binary.path.description%"
         },
         "vibezoo.yolo.enabled": {
           "type": "boolean",
@@ -192,36 +153,6 @@
           "type": "boolean",
           "default": true,
           "description": "%vibezoo.build.silentMode.description%"
-        },
-        "vibezoo.build.autoFix": {
-          "type": "boolean",
-          "default": false,
-          "description": "%vibezoo.build.autoFix.description%"
-        },
-        "vibezoo.build.autoFixMaxAttempts": {
-          "type": "number",
-          "default": 3,
-          "description": "%vibezoo.build.autoFixMaxAttempts.description%"
-        },
-        "vibezoo.scout.port": {
-          "type": "number",
-          "default": 9022,
-          "description": "%vibezoo.scout.port.description%"
-        },
-        "vibezoo.reviewer.port": {
-          "type": "number",
-          "default": 9023,
-          "description": "%vibezoo.reviewer.port.description%"
-        },
-        "vibezoo.tester.port": {
-          "type": "number",
-          "default": 9024,
-          "description": "%vibezoo.tester.port.description%"
-        },
-        "vibezoo.deepAnalyzer.port": {
-          "type": "number",
-          "default": 9026,
-          "description": "%vibezoo.deepAnalyzer.port.description%"
         },
         "vibezoo.context.showFreshness": {
           "type": "boolean",
@@ -313,21 +244,6 @@
           "minimum": 10,
           "maximum": 500,
           "description": "%vibezoo.errorCollection.maxEntries.description%"
-        },
-        "vibezoo.bridge.port": {
-          "type": "number",
-          "default": 9027,
-          "description": "%vibezoo.bridge.port.description%"
-        },
-        "vibezoo.network.host": {
-          "type": "string",
-          "default": "127.0.0.1",
-          "description": "%vibezoo.network.host.description%"
-        },
-        "vibezoo.advanced.pythonPath": {
-          "type": "string",
-          "default": "",
-          "description": "%vibezoo.advanced.pythonPath.description%"
         }
       }
     },
@@ -355,19 +271,6 @@
           "when": "view == vibezoo.yoloHistory && viewItem == yoloSnapshot",
           "group": "1_rewind"
         }
-      ],
-      "editor/context": [
-        {
-          "command": "vibezoo.reviewProject",
-          "group": "vibezoo@1",
-          "when": "explorerViewletVisible"
-        }
-      ],
-      "commandPalette": [
-        {
-          "command": "vibezoo.reviewProject",
-          "when": "never"
-        }
       ]
     }
   },
@@ -375,7 +278,9 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package",
+    "package": "node -e \"console.error('Refusing to package without the native binary. Use: npm run package:win32-x64'); process.exit(1)\"",
+    "package:win32-x64": "node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.copyFileSync('../native/build/vibezoo.exe','bin/vibezoo.exe')\" && vsce package --target win32-x64",
+    "test": "node test/run-tests.js",
     "lint": "eslint src --ext ts",
     "l10n:export": "npx @vscode/l10n-dev export --outDir ./l10n ./src"
   },

@@ -1,14 +1,9 @@
-// VibeZoo v0.13.0: SelfCheck — 시스템 자가진단 + AlarmMonitor
-// Phase 0 최우선 구축: NotificationThrottle보다 먼저 사용 가능해야 함
-//
-// SelfChecker:
-//   - runAll(): 모든 진단 실행 → SelfCheckReport 반환
-//   - checkBridgeConnectivity(): Bridge :9027/health 확인
-//   - checkCrowHealth(): Crow :9020/health 확인
-//   - checkMcpConfig(): .roo/mcp.json 무결성 확인
-//   - checkWhiteboardFiles(): 화이트보드 JSON 파일 무결성
-//   - checkYoctoDirectory(): 백업 디렉토리 권한/공간 확인
-//   - autoRecover(failure): 감지된 문제 자동 복구 시도
+// VibeZoo v0.17.0: SelfCheck — 시스템 자가진단 + AlarmMonitor
+// Native C++20 바이너리 기준으로 재구성 (§8.1C):
+//   - checkBridgeConnectivity()/checkCrowHealth() → nativeBinaryManager.runDoctor()
+//   - standalone Crow Memory는 read-only stat()로만 정보 표시 (절대 실패 아님)
+//   - mcp_settings.json은 6-tool stdio 엔트리 + legacy 키 0개 검증
+//   - setRestartBridgeFn → setReinstallBinaryFn (바이너리 재설치)
 //
 // AlarmMonitor:
 //   60초 슬라이딩 윈도우로 알람 횟수 추적
@@ -18,11 +13,11 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ConfigService } from '../config/ConfigService';
-import { McpConfigService } from '../mcp/McpConfigService';
+import { McpConfigService, VZ_CANONICAL_TOOLS } from '../mcp/McpConfigService';
 import { SelfCheckReport, SelfCheckItem } from '../types';
 import { GuardGitManager } from './GuardGitManager';
 import { GuardGitIntegrity } from '../types';
+import { NativeBinaryManager } from '../native/NativeBinaryManager';
 
 // ── AlarmMonitor ──────────────────────────────────────────────
 
@@ -102,30 +97,46 @@ export function getGuardGitManager(): GuardGitManager | null {
   return _guardGitManager;
 }
 
-// ── Bridge 재시작 콜백 (Task 6) ────────────────────────────
+// ── NativeBinaryManager 싱글톤 접근자 ───────────────────────
 
-let _restartBridgeFn: (() => Promise<boolean>) | null = null;
+let _nativeBinaryManager: NativeBinaryManager | null = null;
 
-/**
- * Bridge 재시작 함수 등록 (extension.ts의 SubagentManager.spawnBridge() 연결).
- * SelfChecker.autoRecover()가 Bridge Connectivity 실패 시 이 함수를 호출한다.
- */
-export function setRestartBridgeFn(fn: (() => Promise<boolean>) | null): void {
-  _restartBridgeFn = fn;
+/** NativeBinaryManager 인스턴스 등록 (extension.ts에서 호출) */
+export function setNativeBinaryManager(mgr: NativeBinaryManager | null): void {
+  _nativeBinaryManager = mgr;
 }
 
-/** Bridge 재시작 함수 조회 */
-export function getRestartBridgeFn(): (() => Promise<boolean>) | null {
-  return _restartBridgeFn;
+/** NativeBinaryManager 인스턴스 조회 */
+export function getNativeBinaryManager(): NativeBinaryManager | null {
+  return _nativeBinaryManager;
+}
+
+// ── 네이티브 바이너리 재설치 콜백 ───────────────────────────
+
+let _reinstallBinaryFn: (() => Promise<boolean>) | null = null;
+
+/**
+ * 네이티브 바이너리 재설치 함수 등록 (extension.ts의 NativeBinaryManager 연결).
+ * SelfChecker.autoRecover()가 Native Binary 실패 시 이 함수를 호출한다.
+ */
+export function setReinstallBinaryFn(fn: (() => Promise<boolean>) | null): void {
+  _reinstallBinaryFn = fn;
+}
+
+/** 네이티브 바이너리 재설치 함수 조회 */
+export function getReinstallBinaryFn(): (() => Promise<boolean>) | null {
+  return _reinstallBinaryFn;
 }
 
 // ── SelfChecker ───────────────────────────────────────────────
 
 export class SelfChecker {
   private version: string;
+  private nativeBinary: NativeBinaryManager | null;
 
-  constructor(version = '0.13.0') {
+  constructor(version = '0.17.0', nativeBinary?: NativeBinaryManager | null) {
     this.version = version;
+    this.nativeBinary = nativeBinary ?? _nativeBinaryManager;
   }
 
   /** 모든 진단 실행 */
@@ -134,8 +145,8 @@ export class SelfChecker {
 
     // 병렬 실행 가능한 체크
     const results = await Promise.allSettled([
-      this.checkBridgeConnectivity(),
-      this.checkCrowHealth(),
+      this.checkNativeBinary(),
+      this.checkCrowCompanion(),
       this.checkMcpConfig(),
       this.checkWhiteboardFiles(),
       this.checkYoctoDirectory(),
@@ -174,78 +185,96 @@ export class SelfChecker {
     return report;
   }
 
-  /** Bridge :9027/health 확인 */
-  async checkBridgeConnectivity(): Promise<SelfCheckItem> {
+  /** `vibezoo doctor --json` 기반 네이티브 바이너리 진단 */
+  async checkNativeBinary(): Promise<SelfCheckItem> {
     const base: SelfCheckItem = {
-      name: 'Bridge Connectivity',
+      name: 'Native Binary',
       status: 'passed',
-      message: 'MCP Bridge 연결됨',
+      message: 'vibezoo.exe 정상',
     };
 
+    const mgr = this.nativeBinary ?? _nativeBinaryManager;
+    if (!mgr) {
+      base.status = 'failed';
+      base.message = 'NativeBinaryManager가 초기화되지 않음';
+      base.autoRecoverable = true;
+      return base;
+    }
+
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
-
-      const resp = await fetch(ConfigService.getBridgeUrl('/health'), {
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-
-      if (resp.ok) {
-        const data: any = await resp.json();
-        base.detail = `version=${data.version || '?'}, crow=${data.crow ? 'connected' : 'disconnected'}`;
+      const doctor = await mgr.runDoctor(true); // 캐시 강제 갱신
+      if (!doctor) {
+        base.status = 'failed';
+        base.message = 'vibezoo.exe 바이너리를 찾을 수 없음 (install 필요)';
+        base.autoRecoverable = true;
         return base;
       }
 
-      base.status = 'failed';
-      base.message = `Bridge 응답 오류: HTTP ${resp.status}`;
-      base.autoRecoverable = true;
+      const failedChecks = (doctor.checks ?? []).filter(c => c.status === 'fail');
+      if (doctor.overall === 'critical' || failedChecks.length > 0) {
+        base.status = 'failed';
+        base.message = `doctor overall=${doctor.overall}, 실패 체크 ${failedChecks.length}개` +
+          (failedChecks[0] ? `: ${failedChecks[0].id} — ${failedChecks[0].message}` : '');
+        base.autoRecoverable = true;
+        return base;
+      }
+
+      base.detail = `binary=${doctor.binary_path}, tools=${doctor.tool_count}, overall=${doctor.overall}`;
+      if (doctor.overall === 'degraded') {
+        base.status = 'warning';
+        base.message = 'vibezoo.exe 동작 중 (일부 경고)';
+      }
       return base;
     } catch (err: any) {
       base.status = 'failed';
-      base.message = `Bridge 연결 실패: ${err.name === 'AbortError' ? '5초 타임아웃' : err.message}`;
+      base.message = `doctor 실행 실패: ${err.message}`;
       base.autoRecoverable = true;
       return base;
     }
   }
 
-  /** Crow :9020/health 확인 */
-  async checkCrowHealth(): Promise<SelfCheckItem> {
+  /** Standalone Crow Memory — read-only 감지 (정보 표시만, 실패 아님) */
+  async checkCrowCompanion(): Promise<SelfCheckItem> {
     const base: SelfCheckItem = {
-      name: 'Crow Memory Health',
+      name: 'Crow Memory Companion',
       status: 'passed',
-      message: 'Crow Memory 연결됨',
+      message: 'Standalone Crow Memory 감지됨 (Zoo Code가 독립 관리)',
     };
 
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3000);
-      const resp = await fetch(ConfigService.getCrowUrl('/health'), {
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
+      const crowHome = path.join(os.homedir(), '.crow-memory');
+      const binName = process.platform === 'win32' ? 'crow.exe' : 'crow';
+      const binPath = path.join(crowHome, 'bin', binName);
+      const dbPath = path.join(crowHome, 'crow.db');
 
-      if (resp.ok) {
+      const binExists = fs.existsSync(binPath);
+      const dbExists = fs.existsSync(dbPath);
+
+      if (!binExists) {
+        base.status = 'passed';
+        base.message = 'Crow Memory 미설치 (선택 사항 — VibeZoo 동작에 영향 없음)';
+        base.detail = `expected: ${binPath}`;
         return base;
       }
 
-      base.status = 'warning';
-      base.message = `Crow 응답 오류: HTTP ${resp.status}`;
+      base.detail = `bin=${binPath} (${fs.existsSync(dbPath) ? 'crow.db 존재' : 'crow.db 없음'})`;
       return base;
     } catch (err: any) {
       base.status = 'warning';
-      base.message = `Crow 연결 실패: ${err.name === 'AbortError' ? '3초 타임아웃' : err.message}`;
+      base.message = `Crow Memory 감지 중 오류: ${err.message}`;
       return base;
     }
   }
 
-  /** 글로벌 mcp_settings.json 무결성 확인 */
+  /** 글로벌 mcp_settings.json — 6-tool stdio 엔트리 + legacy 키 0개 검증 */
   async checkMcpConfig(): Promise<SelfCheckItem> {
     const base: SelfCheckItem = {
       name: 'MCP Configuration',
       status: 'passed',
-      message: 'Global MCP 설정 정상',
+      message: 'Global MCP 설정 정상 (stdio · 6 tools)',
     };
+
+    const LEGACY_KEYS = ['url', 'type', 'headers', 'oauth', 'transport', 'global', 'autoStart', 'autoStartCommand', 'autoApprove'];
 
     try {
       const service = new McpConfigService();
@@ -265,18 +294,45 @@ export class SelfChecker {
         return base;
       }
 
-      if (!config.mcpServers.vibezoo) {
+      const vibezooConfig: any = config.mcpServers.vibezoo;
+      if (!vibezooConfig) {
         base.status = 'failed';
         base.message = '글로벌 설정에 vibezoo 서버 정의가 없음';
         base.autoRecoverable = true;
         return base;
       }
 
-      const vibezooConfig = config.mcpServers.vibezoo;
-      const expectedUrl = ConfigService.getBridgeUrl('/sse');
-      if (vibezooConfig.url !== expectedUrl) {
-        base.status = 'warning';
-        base.message = `vibezoo 서버 URL이 예상과 다름: ${vibezooConfig.url} (expected: ${expectedUrl})`;
+      // stdio 엔트리 검증
+      if (typeof vibezooConfig.command !== 'string' || !vibezooConfig.command) {
+        base.status = 'failed';
+        base.message = 'vibezoo 엔트리에 command가 없음 (stdio 필수)';
+        base.autoRecoverable = true;
+        return base;
+      }
+
+      if (!Array.isArray(vibezooConfig.args) || !vibezooConfig.args.includes('serve-stdio')) {
+        base.status = 'failed';
+        base.message = 'vibezoo 엔트리 args가 ["serve-stdio"]가 아님';
+        base.autoRecoverable = true;
+        return base;
+      }
+
+      // legacy 키 검증
+      const legacyPresent = LEGACY_KEYS.filter(k => k in vibezooConfig);
+      if (legacyPresent.length > 0) {
+        base.status = 'failed';
+        base.message = `vibezoo 엔트리에 레거시 키 존재: ${legacyPresent.join(', ')}`;
+        base.autoRecoverable = true;
+        return base;
+      }
+
+      // alwaysAllow 검증 (canonical 6개 모두 포함)
+      const allow: unknown = vibezooConfig.alwaysAllow;
+      const missing = VZ_CANONICAL_TOOLS.filter(t => !Array.isArray(allow) || !allow.includes(t));
+      if (missing.length > 0) {
+        base.status = 'failed';
+        base.message = `alwaysAllow에 누락된 도구: ${missing.join(', ')}`;
+        base.autoRecoverable = true;
         return base;
       }
 
@@ -292,7 +348,7 @@ export class SelfChecker {
       return base;
     } catch (err: any) {
       base.status = 'failed';
-      base.message = `.roo/mcp.json 파싱 오류: ${err.message}`;
+      base.message = `mcp_settings.json 파싱 오류: ${err.message}`;
       base.autoRecoverable = true;
       return base;
     }
@@ -482,18 +538,13 @@ export class SelfChecker {
 
     try {
       switch (failure.name) {
-        case 'Bridge Connectivity': {
-          // Task 6: 등록된 restartBridgeFn이 있으면 SubagentManager.spawnBridge() 호출
-          const restartFn = getRestartBridgeFn();
-          if (restartFn) {
-            console.log('[SelfCheck:Recovery] Bridge 재시작 시도 (SubagentManager)');
-            return await restartFn();
+        case 'Native Binary': {
+          const reinstallFn = getReinstallBinaryFn();
+          if (reinstallFn) {
+            console.log('[SelfCheck:Recovery] 네이티브 바이너리 재설치 시도 (vibezoo install)');
+            return await reinstallFn();
           }
-          // Fallback: 단순 health check 재시도
-          const resp = await fetch('http://localhost:9027/health', {
-            signal: AbortSignal.timeout(5000),
-          });
-          return resp.ok;
+          return false;
         }
 
         case 'MCP Configuration': {
@@ -522,15 +573,15 @@ export class SelfChecker {
       const folders = vscode.workspace.workspaceFolders;
       const service = new McpConfigService();
 
-      // global 설정 로깅 (참고 전용)
+      // 글로벌 설정 로깅 (참고 전용)
       service.logGlobalStatus();
 
-      // 무조건 글로벌 설정 작성
+      // 무조건 글로벌 설정 작성 (canonical stdio 엔트리)
       service.writeGlobalMcp();
 
       if (folders?.[0]) {
         const root = folders[0].uri.fsPath;
-        // 프로젝트 레벨 설정 제거
+        // 프로젝트 레벨 shadowing 엔트리 제거
         service.cleanProjectMcp(root, 'vibezoo');
       }
 

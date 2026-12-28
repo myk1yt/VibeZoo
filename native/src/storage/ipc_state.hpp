@@ -1,0 +1,109 @@
+// VibeZoo native -- typed atomic readers/writers for the 7 IPC JSON files
+// (blueprint §8.2). Writes go through platform::atomic_write_text; reads are
+// tolerant of missing/partial/corrupt files and legacy timestamp formats.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "nlohmann/json.hpp"
+
+namespace vibezoo::storage::ipc {
+
+using nlohmann::ordered_json;
+
+// ---------------------------------------------------------------------------
+// Generic tolerant primitives
+// ---------------------------------------------------------------------------
+
+// Tolerant JSON read: missing file / BOM / parse error / non-object -> nullopt.
+std::optional<ordered_json> read_json_file(const std::filesystem::path& path);
+
+// Atomic minified write with error_handler_t::replace.
+bool write_json_file(const std::filesystem::path& path, const ordered_json& j);
+
+// Timestamp coercion: int64 epoch-ms as-is; legacy epoch-seconds (<1e11)
+// scaled up; ISO-8601 strings parsed; anything else -> 0.
+std::int64_t coerce_timestamp_ms(const ordered_json& j);
+
+// ---------------------------------------------------------------------------
+// #1 ~/.vibezoo-whiteboard.json (canvas | screenshot)
+// ---------------------------------------------------------------------------
+struct DrawCommand {
+    std::string type;  // polygon|rect|circle|line|text|arrow|freehand|clear|image
+    ordered_json props;
+};
+
+struct WhiteboardCanvas {
+    std::int64_t timestamp = 0;
+    std::string source = "mcp";  // "_source": "mcp" | "canvasState"
+    std::vector<DrawCommand> commands;
+};
+
+struct WhiteboardScreenshot {
+    std::int64_t timestamp = 0;
+    int width = 0;
+    int height = 0;
+    std::string image_base64;  // bare base64; writer wraps in data:image/png;base64,
+};
+
+std::filesystem::path whiteboard_path();
+bool write_whiteboard_canvas(const WhiteboardCanvas& canvas);
+bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot);
+std::optional<ordered_json> read_whiteboard();  // raw tolerant read (Phase-3 parses)
+
+// ---------------------------------------------------------------------------
+// #2 ~/.vibezoo-whiteboard-action.json
+// #3 ~/.vibezoo-ui-action.json
+// #4 ~/.vibezoo-dropzone-action.json
+// ---------------------------------------------------------------------------
+struct ActionMessage {
+    std::string action;                    // open|close|open_file_picker|open_ui
+    std::string title;
+    std::optional<std::string> message;
+    std::optional<std::string> framework;  // #3 only (react|vue|html|...)
+    std::optional<std::string> code;       // #3 only
+    std::int64_t timestamp = 0;
+};
+
+std::filesystem::path whiteboard_action_path();
+std::filesystem::path ui_action_path();
+std::filesystem::path dropzone_action_path();
+bool write_action(const std::filesystem::path& path, const ActionMessage& msg);
+
+// ---------------------------------------------------------------------------
+// #5 ~/.vibezoo-uploads/dz_session.json   #6 ~/.vibezoo-uploads/latest.json
+// ---------------------------------------------------------------------------
+struct UploadRecord {
+    std::string file_path;
+    std::string file_name;
+    std::optional<std::int64_t> size;
+    std::optional<std::string> mime_type;
+    std::int64_t timestamp = 0;
+};
+
+struct DzSession {
+    std::int64_t started_at = 0;
+    std::string action = "dropzone_open";  // dropzone_open|upload
+    std::optional<UploadRecord> last_upload;
+    std::vector<UploadRecord> history;     // writer enforces max 10
+};
+
+std::filesystem::path uploads_dir();
+std::filesystem::path dz_session_path();
+std::filesystem::path latest_upload_path();
+bool write_dz_session(const DzSession& session);
+bool write_latest_upload(const UploadRecord& record);
+std::optional<DzSession> read_dz_session();
+std::optional<UploadRecord> read_latest_upload();
+
+// ---------------------------------------------------------------------------
+// #7 ~/.vibezoo-errors/registry.json -- owned by storage::ErrorRegistry;
+// exposed here for completeness (doctor/dashboard read paths come in Phase 4).
+// ---------------------------------------------------------------------------
+std::filesystem::path error_registry_path();
+
+}  // namespace vibezoo::storage::ipc

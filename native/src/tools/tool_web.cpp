@@ -1,0 +1,1163 @@
+// VibeZoo native -- vz_web: Exa/DuckDuckGo search and SSRF-hardened page fetch
+// with HTML-to-Markdown conversion (blueprint §5.1 #6, §5.5).
+#include "tools/tool_web.hpp"
+#include "tools/tool_common.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstdio>
+#include <limits>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <winhttp.h>
+#endif
+
+#include "mcp/tool_schemas.hpp"
+#include "platform/platform.hpp"
+#include "tools/tool_common.hpp"
+#include "web/html_markdown.hpp"
+#include "web/http_client.hpp"
+
+namespace vibezoo::tools {
+namespace {
+
+using json = mcp::json;
+
+// Remote documents (Exa/DuckDuckGo responses, fetched pages) are untrusted:
+// dumping a deeply nested DOM recurses and overflows the stack.
+constexpr std::size_t kMaxRemoteJsonDepth = 64;
+
+bool web_proxy_opted_in() {
+    static const bool enabled = [] {
+        const auto value = platform::getenv_utf8("VIBEZOO_WEB_PROXY");
+        return value && !value->empty();
+    }();
+    return enabled;
+}
+
+bool system_proxy_configured() {
+#ifdef _WIN32
+    static const bool configured = [] {
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config{};
+        if (!::WinHttpGetIEProxyConfigForCurrentUser(&config)) return false;
+        const bool result = config.fAutoDetect || (config.lpszProxy != nullptr && *config.lpszProxy != L'\0');
+        if (config.lpszAutoConfigUrl != nullptr) ::GlobalFree(config.lpszAutoConfigUrl);
+        if (config.lpszProxy != nullptr) ::GlobalFree(config.lpszProxy);
+        if (config.lpszProxyBypass != nullptr) ::GlobalFree(config.lpszProxyBypass);
+        return result;
+    }();
+    return configured;
+#else
+    return false;
+#endif
+}
+
+std::string format_str(const char* fmt, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (n <= 0) return std::string();
+    if (static_cast<std::size_t>(n) < sizeof(buf)) {
+        return std::string(buf, static_cast<std::size_t>(n));
+    }
+    std::string out(static_cast<std::size_t>(n) + 1, '\0');
+    va_start(args, fmt);
+    std::vsnprintf(out.data(), out.size(), fmt, args);
+    va_end(args);
+    out.resize(static_cast<std::size_t>(n));
+    return out;
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string trim_copy(std::string_view s) {
+    std::size_t begin = 0;
+    std::size_t end = s.size();
+    while (begin < end && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\r' || s[begin] == '\n')) {
+        ++begin;
+    }
+    while (end > begin &&
+           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(s.substr(begin, end - begin));
+}
+
+std::string one_line(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    bool last_space = true;
+    for (const char c : s) {
+        const bool space = c == '\n' || c == '\r' || c == '\t' || c == ' ';
+        if (space) {
+            if (!last_space) out.push_back(' ');
+        } else {
+            if (c == '[') out.push_back('(');
+            else if (c == ']') out.push_back(')');
+            else out.push_back(c);
+        }
+        last_space = space;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::string arg_string(const json& args, const char* key, const std::string& def = {}) {
+    const auto it = args.find(key);
+    if (it != args.end() && it->is_string()) return it->get<std::string>();
+    return def;
+}
+
+int arg_int(const json& args, const char* key, int def) {
+    const auto it = args.find(key);
+    if (it == args.end()) return def;
+    if (it->is_number()) {
+        const double v = it->get<double>();
+        if (v > 1e9) return 1000000000;
+        if (v < -1e9) return -1000000000;
+        return static_cast<int>(v);
+    }
+    if (it->is_string()) {
+        const std::string s = it->get<std::string>();
+        char* end = nullptr;
+        const long v = std::strtol(s.c_str(), &end, 10);
+        if (end != nullptr && *end == '\0' && end != s.c_str()) return static_cast<int>(v);
+    }
+    return def;
+}
+
+mcp::ToolResult text_result(std::string text) {
+    mcp::ToolResult result;
+    result.text = std::move(text);
+    return result;
+}
+
+mcp::ToolResult error_result(std::string text) {
+    mcp::ToolResult result;
+    result.text = std::move(text);
+    result.is_error = true;
+    return result;
+}
+
+std::string json_string_field(const json& obj, const char* key) {
+    const auto it = obj.find(key);
+    if (it != obj.end() && it->is_string()) return it->get<std::string>();
+    return {};
+}
+
+web::HttpResponse request_with_retry(const std::string& method, const std::string& url,
+                                     const std::string& body,
+                                     const std::vector<std::pair<std::string, std::string>>& headers) {
+    web::HttpClientOptions options;
+    options.use_proxy = web_proxy_opted_in();
+    static const int kBackoffMs[2] = {500, 1500};
+    web::HttpRequest request;
+    request.method = method;
+    request.url = url;
+    request.body = body;
+    request.headers = headers;
+    web::HttpResponse response;
+    for (int attempt = 0; attempt <= 2; ++attempt) {
+        response = web::http_request(request, options);
+        bool retryable = false;
+        if (!response.ok) {
+            retryable = response.error_code == "timeout" || response.error_code == "connect" ||
+                        response.error_code == "send" || response.error_code == "receive" ||
+                        response.error_code == "dns";
+        } else if (response.status >= 500) {
+            retryable = true;
+        }
+        if (!retryable || attempt == 2) return response;
+        std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[attempt]));
+    }
+    return response;
+}
+
+// ---------------------------------------------------------------------------
+// search
+// ---------------------------------------------------------------------------
+
+std::vector<SearchHit> search_exa(const std::string& query, const std::string& api_key,
+                                  int max_results, std::string& error) {
+    json body = json::object();
+    body["query"] = query;
+    body["numResults"] = max_results;
+    json contents = json::object();
+    contents["highlights"] = true;
+    body["contents"] = std::move(contents);
+
+    std::vector<std::pair<std::string, std::string>> headers;
+    headers.emplace_back("x-api-key", api_key);
+    headers.emplace_back("Content-Type", "application/json");
+    headers.emplace_back("Accept", "application/json");
+    const web::HttpResponse response =
+        request_with_retry("POST", "https://api.exa.ai/search", body.dump(), headers);
+    if (!response.ok) {
+        error = with_system_proxy_hint(response.error, response.error_code,
+                                       system_proxy_configured(), web_proxy_opted_in()) +
+                " (" + response.error_code + ")";
+        return {};
+    }
+    if (response.status < 200 || response.status >= 300) {
+        error = format_str("HTTP %d from api.exa.ai", response.status);
+        return {};
+    }
+    const json parsed =
+        mcp::json_nesting_within(response.body, kMaxRemoteJsonDepth)
+            ? json::parse(response.body, nullptr, false)
+            : json(json::value_t::discarded);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        error = "invalid JSON response from api.exa.ai";
+        return {};
+    }
+    const auto results_it = parsed.find("results");
+    if (results_it == parsed.end() || !results_it->is_array()) return {};
+    std::vector<SearchHit> hits;
+    for (const auto& item : *results_it) {
+        if (!item.is_object()) continue;
+        if (static_cast<int>(hits.size()) >= max_results) break;
+        SearchHit hit;
+        hit.title = json_string_field(item, "title");
+        hit.url = json_string_field(item, "url");
+        if (hit.title.empty()) hit.title = hit.url;
+        std::string snippet;
+        if (const auto hl = item.find("highlights"); hl != item.end() && hl->is_array()) {
+            for (const auto& h : *hl) {
+                if (!h.is_string()) continue;
+                if (!snippet.empty()) snippet += " ... ";
+                snippet += h.get<std::string>();
+            }
+        }
+        if (snippet.empty()) {
+            std::string text = json_string_field(item, "summary");
+            if (text.empty()) text = json_string_field(item, "text");
+            if (text.size() > 400) text = text.substr(0, 400) + "...";
+            snippet = text;
+        }
+        hit.snippet = snippet.empty() ? "No description available." : snippet;
+        hits.push_back(std::move(hit));
+    }
+    return hits;
+}
+
+int hex_digit(char h) {
+    if (h >= '0' && h <= '9') return h - '0';
+    if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+    if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+    return -1;
+}
+
+std::string percent_decode(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '+') {
+            out.push_back(' ');
+            continue;
+        }
+        if (c == '%' && i + 2 < s.size()) {
+            const int hi = hex_digit(s[i + 1]);
+            const int lo = hex_digit(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::string url_encode_component(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (const unsigned char c : s) {
+        if (std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            out += format_str("%%%02X", static_cast<unsigned>(c));
+        }
+    }
+    return out;
+}
+
+std::string decode_ddg_url(const std::string& raw) {
+    const std::string decoded = web::decode_html_entities(raw);
+    const std::size_t uddg = decoded.find("uddg=");
+    if (uddg != std::string::npos) {
+        std::string encoded = decoded.substr(uddg + 5);
+        const std::size_t amp = encoded.find('&');
+        if (amp != std::string::npos) encoded = encoded.substr(0, amp);
+        return percent_decode(encoded);
+    }
+    if (decoded.rfind("//", 0) == 0) return "https:" + decoded;
+    return decoded;
+}
+
+bool expand_template(const std::string& input, const std::string& query, int max_results,
+                     bool url_context, std::string& out, std::string& error) {
+    out.clear();
+    error.clear();
+    const std::string query_value = url_context ? url_encode_component(query) : query;
+    const std::string max_value = std::to_string(max_results);
+    std::size_t pos = 0;
+    while (pos < input.size()) {
+        const std::size_t open = input.find('{', pos);
+        if (open == std::string::npos) {
+            out.append(input, pos, std::string::npos);
+            break;
+        }
+        out.append(input, pos, open - pos);
+        const std::size_t close = input.find('}', open + 1);
+        if (close == std::string::npos) {
+            out.append(input, open, std::string::npos);
+            break;
+        }
+        const std::string token = input.substr(open + 1, close - open - 1);
+        if (token == "query") {
+            out += query_value;
+        } else if (token == "max_results") {
+            out += max_value;
+        } else if (token.starts_with("env:")) {
+            const std::string name = token.substr(4);
+            const auto value = platform::getenv_utf8(name.c_str());
+            if (name.empty() || !value || value->empty()) {
+                error = "unresolved environment variable " + (name.empty() ? std::string("<empty>") : name);
+                return false;
+            }
+            out += *value;
+        } else {
+            out += input.substr(open, close - open + 1);
+        }
+        pos = close + 1;
+    }
+    return true;
+}
+
+json expand_json_value(const json& value, const std::string& query, int max_results,
+                       bool& ok, std::string& error) {
+    if (value.is_string()) {
+        std::string expanded;
+        ok = expand_template(value.get<std::string>(), query, max_results, false, expanded, error);
+        return ok ? json(expanded) : json();
+    }
+    if (value.is_array()) {
+        json out = json::array();
+        for (const auto& item : value) {
+            out.push_back(expand_json_value(item, query, max_results, ok, error));
+            if (!ok) return json();
+        }
+        return out;
+    }
+    if (value.is_object()) {
+        json out = json::object();
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            out[it.key()] = expand_json_value(it.value(), query, max_results, ok, error);
+            if (!ok) return json();
+        }
+        return out;
+    }
+    return value;
+}
+
+std::string safe_url_validation_error(const web::UrlValidation& validation) {
+    if (validation.error_code == "ssrf_blocked" || validation.error_code == "dns_rebinding") {
+        return "engine URL rejected (ssrf_blocked): target address is denied";
+    }
+    if (validation.error_code == "dns") {
+        return "engine URL rejected (dns): host resolution failed";
+    }
+    if (validation.error_code == "bad_url") {
+        return "engine URL rejected (bad_url): invalid URL or denied scheme";
+    }
+    return "engine URL rejected (" + validation.error_code + ")";
+}
+
+bool prepare_engine_request(const settings::WebEngine& engine, const std::string& query,
+                            int max_results, web::HttpRequest& request, std::string& error) {
+    request = web::HttpRequest{};
+    request.method = engine.method.empty() ? "GET" : engine.method;
+    if (!expand_template(engine.url, query, max_results, true, request.url, error)) return false;
+    for (const auto& [name, value] : engine.headers) {
+        std::string expanded;
+        if (!expand_template(value, query, max_results, false, expanded, error)) return false;
+        request.headers.emplace_back(name, expanded);
+    }
+    if (!engine.body.is_null() && !engine.body.empty()) {
+        bool ok = false;
+        const json expanded = expand_json_value(engine.body, query, max_results, ok, error);
+        if (!ok) return false;
+        request.body = expanded.dump();
+    }
+    return true;
+}
+
+std::string attr_of_tag(std::string_view tag, std::string_view wanted) {
+    const auto space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    };
+    const std::size_t n = tag.size();
+    std::size_t i = 0;
+    while (i < n) {
+        while (i < n && (space(tag[i]) || tag[i] == '<' || tag[i] == '/' || tag[i] == '>')) ++i;
+        const std::size_t key_start = i;
+        while (i < n && !space(tag[i]) && tag[i] != '=' && tag[i] != '>') ++i;
+        const std::string_view key = tag.substr(key_start, i - key_start);
+        while (i < n && space(tag[i])) ++i;
+        std::string_view value;
+        if (i < n && tag[i] == '=') {
+            ++i;
+            while (i < n && space(tag[i])) ++i;
+            if (i < n && (tag[i] == '"' || tag[i] == '\'')) {
+                const char q = tag[i++];
+                const std::size_t v_start = i;
+                while (i < n && tag[i] != q) ++i;
+                value = tag.substr(v_start, i - v_start);
+                if (i < n) ++i;
+            } else {
+                const std::size_t v_start = i;
+                while (i < n && !space(tag[i]) && tag[i] != '>') ++i;
+                value = tag.substr(v_start, i - v_start);
+            }
+        }
+        if (!key.empty() && key.size() == wanted.size() && to_lower(std::string(key)) == wanted) {
+            return std::string(value);
+        }
+    }
+    return {};
+}
+
+struct HtmlNode {
+    std::string tag;
+    std::vector<std::string> classes;
+    std::size_t parent = std::string::npos;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    std::string href;
+};
+
+std::size_t html_tag_end(const std::string& html, std::size_t open) {
+    char quote = 0;
+    for (std::size_t i = open + 1; i < html.size(); ++i) {
+        const char c = html[i];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
+std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
+    std::vector<HtmlNode> nodes;
+    std::vector<std::size_t> stack;
+    static const std::unordered_set<std::string> void_tags = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    };
+    std::size_t pos = 0;
+    while (pos < html.size()) {
+        const std::size_t open = html.find('<', pos);
+        if (open == std::string::npos) break;
+        if (html.compare(open, 4, "<!--") == 0) {
+            const std::size_t end = html.find("-->", open + 4);
+            pos = end == std::string::npos ? html.size() : end + 3;
+            continue;
+        }
+        const std::size_t tag_end = html_tag_end(html, open);
+        if (tag_end == std::string::npos) break;
+        const std::string_view tag_text(html.data() + open + 1, tag_end - open - 1);
+        if (tag_text.empty()) {
+            pos = tag_end + 1;
+            continue;
+        }
+        if (tag_text.front() == '!' || tag_text.front() == '?') {
+            pos = tag_end + 1;
+            continue;
+        }
+        const bool closing = tag_text.front() == '/';
+        std::size_t name_start = closing ? 1 : 0;
+        while (name_start < tag_text.size() &&
+               std::isspace(static_cast<unsigned char>(tag_text[name_start]))) {
+            ++name_start;
+        }
+        std::size_t name_end = name_start;
+        while (name_end < tag_text.size() &&
+               !std::isspace(static_cast<unsigned char>(tag_text[name_end])) &&
+               tag_text[name_end] != '/' && tag_text[name_end] != '>') {
+            ++name_end;
+        }
+        const std::string name = to_lower(std::string(tag_text.substr(name_start, name_end - name_start)));
+        if (name.empty()) {
+            pos = tag_end + 1;
+            continue;
+        }
+        if (closing) {
+            for (std::size_t i = stack.size(); i-- > 0;) {
+                if (nodes[stack[i]].tag == name) {
+                    nodes[stack[i]].end = open;
+                    stack.resize(i);
+                    break;
+                }
+            }
+            pos = tag_end + 1;
+            continue;
+        }
+        HtmlNode node;
+        node.tag = name;
+        node.parent = stack.empty() ? std::string::npos : stack.back();
+        node.begin = tag_end + 1;
+        node.end = html.size();
+        const std::string tag = html.substr(open, tag_end - open + 1);
+        node.href = attr_of_tag(tag, "href");
+        std::istringstream classes(attr_of_tag(tag, "class"));
+        std::string class_name;
+        while (classes >> class_name) node.classes.push_back(class_name);
+        const std::size_t index = nodes.size();
+        nodes.push_back(std::move(node));
+        bool self_closing = false;
+        for (std::size_t i = tag_text.size(); i-- > 0;) {
+            if (std::isspace(static_cast<unsigned char>(tag_text[i]))) continue;
+            self_closing = tag_text[i] == '/';
+            break;
+        }
+        if (!self_closing && !void_tags.contains(name)) {
+            stack.push_back(index);
+        } else {
+            nodes[index].end = tag_end + 1;
+        }
+        pos = tag_end + 1;
+    }
+    return nodes;
+}
+
+struct SelectorPart {
+    std::string tag;
+    std::vector<std::string> classes;
+};
+
+std::vector<SelectorPart> parse_selector(const std::string& selector) {
+    std::vector<SelectorPart> parts;
+    std::istringstream stream(selector);
+    std::string token;
+    while (stream >> token) {
+        SelectorPart part;
+        const std::size_t first_dot = token.find('.');
+        if (first_dot == std::string::npos) {
+            part.tag = to_lower(token);
+        } else {
+            part.tag = to_lower(token.substr(0, first_dot));
+            std::size_t pos = first_dot;
+            while (pos < token.size() && token[pos] == '.') {
+                const std::size_t end = token.find('.', pos + 1);
+                const std::string name = token.substr(pos + 1, end == std::string::npos
+                                                                   ? std::string::npos
+                                                                   : end - pos - 1);
+                if (!name.empty()) part.classes.push_back(name);
+                if (end == std::string::npos) break;
+                pos = end;
+            }
+        }
+        if (!part.tag.empty() || !part.classes.empty()) parts.push_back(std::move(part));
+    }
+    return parts;
+}
+
+bool selector_part_matches(const HtmlNode& node, const SelectorPart& part) {
+    if (!part.tag.empty() && node.tag != part.tag) return false;
+    for (const auto& wanted : part.classes) {
+        if (std::find(node.classes.begin(), node.classes.end(), wanted) == node.classes.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool selector_matches(const std::vector<HtmlNode>& nodes, std::size_t index,
+                      const std::vector<SelectorPart>& parts) {
+    if (parts.empty() || index >= nodes.size()) return false;
+    if (!selector_part_matches(nodes[index], parts.back())) return false;
+    std::size_t parent = nodes[index].parent;
+    for (std::size_t p = parts.size() - 1; p > 0; --p) {
+        while (parent != std::string::npos && !selector_part_matches(nodes[parent], parts[p - 1])) {
+            parent = nodes[parent].parent;
+        }
+        if (parent == std::string::npos) return false;
+        parent = nodes[parent].parent;
+    }
+    return true;
+}
+
+std::size_t first_selector_match(const std::vector<HtmlNode>& nodes, std::size_t ancestor,
+                                 const std::string& selector) {
+    const auto parts = parse_selector(selector);
+    const std::size_t end = nodes[ancestor].end;
+    for (std::size_t i = ancestor + 1; i < nodes.size() && nodes[i].begin < end; ++i) {
+        if (selector_matches(nodes, i, parts)) return i;
+    }
+    return std::string::npos;
+}
+
+std::string html_node_text(const std::string& html, const std::vector<HtmlNode>& nodes,
+                           std::size_t index) {
+    if (index == std::string::npos || index >= nodes.size()) return {};
+    const HtmlNode& node = nodes[index];
+    if (node.end < node.begin) return {};
+    return trim_copy(web::strip_html_tags(std::string_view(html).substr(node.begin, node.end - node.begin)));
+}
+
+std::vector<SearchHit> parse_html_scrape_impl(const std::string& html,
+                                              const HtmlSelectors& selectors, int max_results) {
+    if (selectors.result.empty() || selectors.title.empty() || selectors.link.empty() ||
+        max_results <= 0) {
+        return {};
+    }
+    const auto nodes = parse_html_nodes(html);
+    const auto result_parts = parse_selector(selectors.result);
+    std::vector<SearchHit> hits;
+    std::size_t last_result_end = 0;
+    bool has_last_result = false;
+    for (std::size_t i = 0; i < nodes.size() && static_cast<int>(hits.size()) < max_results; ++i) {
+        if (!selector_matches(nodes, i, result_parts)) continue;
+        if (has_last_result && nodes[i].begin < last_result_end) continue;
+        has_last_result = true;
+        last_result_end = nodes[i].end;
+        const std::size_t title_node = first_selector_match(nodes, i, selectors.title);
+        const std::size_t link_node = first_selector_match(nodes, i, selectors.link);
+        const std::size_t snippet_node = first_selector_match(nodes, i, selectors.snippet);
+        const std::string url = link_node == std::string::npos
+                                    ? std::string()
+                                    : decode_ddg_url(nodes[link_node].href);
+        if (url.empty()) continue;
+        SearchHit hit;
+        hit.url = url;
+        hit.title = html_node_text(html, nodes, title_node);
+        if (hit.title.empty()) hit.title = url;
+        hit.snippet = html_node_text(html, nodes, snippet_node);
+        if (hit.snippet.empty()) hit.snippet = "No description available.";
+        hits.push_back(std::move(hit));
+    }
+    return hits;
+}
+
+const json* resolve_dot_path(const json& root, std::string_view path) {
+    const json* current = &root;
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const std::size_t end = path.find('.', start);
+        const std::string_view part = path.substr(start, end == std::string_view::npos
+                                                         ? path.size() - start
+                                                         : end - start);
+        if (current->is_object()) {
+            const auto it = current->find(std::string(part));
+            if (it == current->end()) return nullptr;
+            current = &*it;
+        } else if (current->is_array()) {
+            std::size_t index = 0;
+            if (part.empty()) return nullptr;
+            for (const char c : part) {
+                if (c < '0' || c > '9') return nullptr;
+                constexpr std::size_t max = std::numeric_limits<std::size_t>::max();
+                if (index > (max - static_cast<std::size_t>(c - '0')) / 10) return nullptr;
+                index = index * 10 + static_cast<std::size_t>(c - '0');
+            }
+            if (index >= current->size()) return nullptr;
+            current = &(*current)[index];
+        } else {
+            return nullptr;
+        }
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return current;
+}
+
+std::string json_scalar_text(const json* value) {
+    if (value == nullptr || value->is_null()) return {};
+    if (value->is_string()) return value->get<std::string>();
+    return value->dump();
+}
+
+std::vector<SearchHit> parse_json_api_results_impl(const json& document,
+                                                   const JsonApiPaths& paths, int max_results) {
+    if (paths.results.empty() || max_results <= 0) return {};
+    const json* results = resolve_dot_path(document, paths.results);
+    if (results == nullptr) return {};
+    std::vector<SearchHit> hits;
+    const auto append = [&](const json& item) {
+        if (!item.is_object() || static_cast<int>(hits.size()) >= max_results) return;
+        SearchHit hit;
+        hit.title = json_scalar_text(resolve_dot_path(item, paths.title));
+        hit.url = json_scalar_text(resolve_dot_path(item, paths.link));
+        hit.snippet = json_scalar_text(resolve_dot_path(item, paths.snippet));
+        if (hit.title.empty()) hit.title = hit.url;
+        if (hit.snippet.empty()) hit.snippet = "No description available.";
+        hits.push_back(std::move(hit));
+    };
+    if (results->is_array()) {
+        for (const auto& item : *results) append(item);
+    } else {
+        append(*results);
+    }
+    return hits;
+}
+
+std::vector<SearchHit> parse_ddg_html_impl(const std::string& html, int max_results) {
+    std::vector<std::string> snippets;
+    {
+        std::size_t pos = 0;
+        while (snippets.size() < 64) {
+            const std::size_t at = html.find("result__snippet", pos);
+            if (at == std::string::npos) break;
+            const std::size_t tag_end = html.find('>', at);
+            if (tag_end == std::string::npos) break;
+            const std::size_t close = html.find("</a>", tag_end);
+            const std::size_t stop = close == std::string::npos ? html.find('<', tag_end) : close;
+            if (stop == std::string::npos) break;
+            snippets.push_back(
+                web::strip_html_tags(std::string_view(html).substr(tag_end + 1, stop - tag_end - 1)));
+            pos = stop + 4;
+        }
+    }
+    std::vector<SearchHit> hits;
+    std::size_t pos = 0;
+    while (static_cast<int>(hits.size()) < max_results) {
+        const std::size_t at = html.find("result__a", pos);
+        if (at == std::string::npos) break;
+        const std::size_t open = html.rfind('<', at);
+        if (open == std::string::npos) break;
+        const std::size_t tag_end = html.find('>', at);
+        if (tag_end == std::string::npos) break;
+        const std::string tag_text = html.substr(open, tag_end - open + 1);
+        const std::size_t close = html.find("</a>", tag_end);
+        const std::size_t stop = close == std::string::npos ? html.find('<', tag_end) : close;
+        if (stop == std::string::npos) break;
+        const std::string href = attr_of_tag(tag_text, "href");
+        const std::string url = decode_ddg_url(href);
+        if (url.empty()) {
+            pos = tag_end + 1;
+            continue;
+        }
+        std::string title =
+            web::strip_html_tags(std::string_view(html).substr(tag_end + 1, stop - tag_end - 1));
+        SearchHit hit;
+        hit.url = url;
+        hit.title = title.empty() ? url : title;
+        const std::size_t index = hits.size();
+        hit.snippet = index < snippets.size() && !snippets[index].empty()
+                          ? snippets[index]
+                          : std::string("No description available.");
+        hits.push_back(std::move(hit));
+        pos = close == std::string::npos ? tag_end + 1 : close + 4;
+    }
+    return hits;
+}
+
+std::string ddg_empty_page_message_impl(const std::string& html) {
+    const std::string lower = to_lower(html);
+    if (lower.find("captcha") != std::string::npos || lower.find("anomaly") != std::string::npos ||
+        lower.find("challenge") != std::string::npos) {
+        return "DDG challenge page received; parser matched nothing (DDG markup may have changed)";
+    }
+    if (lower.find("no results found") != std::string::npos ||
+        lower.find("result--no-results") != std::string::npos ||
+        lower.find("no-results") != std::string::npos) {
+        return {};
+    }
+    return "parser matched nothing (DDG markup may have changed)";
+}
+
+std::string resolve_exa_key();
+
+std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
+                                      const std::string& query, int max_results,
+                                      std::string& error) {
+    error.clear();
+    if (engine.type == "exa") {
+        const std::string key = resolve_exa_key();
+        if (key.empty()) {
+            error =
+                "engine=exa requires EXA_API_KEY (environment variable or Windows credential "
+                "'VibeZoo:EXA_API_KEY'); use engine=ddg for DuckDuckGo";
+            return {};
+        }
+        if (!validate_engine_url(engine, query, max_results, error)) return {};
+        return search_exa(query, key, max_results, error);
+    }
+
+    web::HttpRequest request;
+    if (!prepare_engine_request(engine, query, max_results, request, error)) return {};
+    const web::UrlValidation validation =
+        web::validate_url_and_resolve_ip(request.url, false);
+    if (!validation.ok) {
+        error = safe_url_validation_error(validation);
+        return {};
+    }
+    if (engine.type == "html_scrape") {
+        if (engine.result_selector.empty() || engine.title_selector.empty() ||
+            engine.link_selector.empty()) {
+            error = "html_scrape engine is missing required selectors";
+            return {};
+        }
+    } else if (engine.type == "json_api") {
+        if (engine.results_path.empty() || engine.title_path.empty() ||
+            engine.link_path.empty() || engine.snippet_path.empty()) {
+            error = "json_api engine is missing required dot-paths";
+            return {};
+        }
+    } else {
+        error = "unsupported engine type: " + engine.type;
+        return {};
+    }
+
+    const web::HttpResponse response =
+        request_with_retry(request.method, request.url, request.body, request.headers);
+    if (!response.ok) {
+        error = with_system_proxy_hint("WinHTTP error", response.error_code,
+                                       system_proxy_configured(), web_proxy_opted_in()) +
+                " (" + response.error_code + ")";
+        return {};
+    }
+    if (response.status < 200 || response.status >= 300) {
+        error = format_str("HTTP %d from engine %s", response.status, engine.name.c_str());
+        return {};
+    }
+    if (engine.type == "html_scrape") {
+        const auto hits = parse_html_scrape_impl(
+            response.body,
+            {engine.result_selector, engine.title_selector, engine.link_selector,
+             engine.snippet_selector},
+            max_results);
+        if (hits.empty() && engine.name == "ddg") {
+            const std::string note = ddg_empty_page_message_impl(response.body);
+            if (!note.empty()) error = note;
+        }
+        return hits;
+    }
+
+    const bool depth_ok = mcp::json_nesting_within(response.body, kMaxRemoteJsonDepth);
+    const json parsed = depth_ok ? json::parse(response.body, nullptr, false)
+                                 : json(json::value_t::discarded);
+    if (parsed.is_discarded()) {
+        error = depth_ok ? "invalid JSON response from engine " + engine.name
+                         : "JSON response exceeds nesting cap from engine " + engine.name;
+        return {};
+    }
+    return parse_json_api_results_impl(
+        parsed, {engine.results_path, engine.title_path, engine.link_path, engine.snippet_path},
+        max_results);
+}
+
+std::string resolve_exa_key() {
+    if (const auto env = platform::getenv_utf8("EXA_API_KEY"); env && !env->empty()) return *env;
+    if (const auto cred = platform::read_credential_exa_key(); cred && !cred->empty()) return *cred;
+    return {};
+}
+
+mcp::ToolResult run_search(const json& args) {
+    const std::string query = trim_copy(arg_string(args, "query"));
+    if (query.empty()) return error_result("vz_web(search): 'query' is required");
+    int max_results = arg_int(args, "max_results", 5);
+    if (max_results < 1) max_results = 1;
+    if (max_results > 10) max_results = 10;
+    const std::string engine = to_lower(trim_copy(arg_string(args, "engine", "auto")));
+    const settings::WebSettings& configured = settings::instance().web;
+
+    const SearchPlanResult plan = run_search_plan(
+        configured, engine, query, max_results,
+        [&](const settings::WebEngine& selected, std::string& error) {
+            return execute_engine(selected, query, max_results, error);
+        });
+    if (plan.unknown_engine) {
+        std::string names = "auto";
+        for (const auto& entry : configured.engines) {
+            names += ", " + entry.name;
+        }
+        return error_result("vz_web(search): unknown engine '" + engine +
+                            "' (configured: " + names + ")");
+    }
+    if (plan.all_failed) {
+        std::string details;
+        for (const auto& item : plan.errors) {
+            if (!details.empty()) details += "; ";
+            details += item;
+        }
+        return error_result("vz_web(search) failed: " + truncate_utf8(details, 6000));
+    }
+    return text_result(format_search_results(query, plan));
+}
+
+// ---------------------------------------------------------------------------
+// fetch
+// ---------------------------------------------------------------------------
+
+bool looks_like_html(const std::string& body) {
+    const std::size_t limit = std::min<std::size_t>(body.size(), 1024);
+    const std::string head = to_lower(body.substr(0, limit));
+    return head.find("<html") != std::string::npos ||
+           head.find("<!doctype html") != std::string::npos ||
+           head.find("<body") != std::string::npos ||
+           head.find("<div") != std::string::npos || head.find("<p>") != std::string::npos;
+}
+
+mcp::ToolResult run_fetch(const json& args) {
+    std::string url = trim_copy(arg_string(args, "url"));
+    if (url.empty()) return error_result("vz_web(fetch): 'url' is required");
+    const std::string lower_url = to_lower(url);
+    if (lower_url.rfind("http://", 0) != 0 && lower_url.rfind("https://", 0) != 0 &&
+        url.find("://") == std::string::npos) {
+        url = "https://" + url;
+    }
+    int max_length = arg_int(args, "max_length", 50000);
+    if (max_length < 256) max_length = 256;
+    if (max_length > 2000000) max_length = 2000000;
+    const std::size_t max_len = static_cast<std::size_t>(max_length);
+
+    web::HttpClientOptions options;  // 5 MiB, local network denied
+    const auto& configured = settings::instance().web;
+    options.max_redirects = static_cast<int>(configured.max_redirects);
+    options.timeout_ms = static_cast<int>(configured.timeout_ms);
+    options.use_proxy = web_proxy_opted_in();
+    web::HttpRequest request;
+    request.method = "GET";
+    request.url = url;
+    request.headers.emplace_back(
+        "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5");
+    request.headers.emplace_back("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8");
+    const web::HttpResponse response = web::http_request(request, options);
+    if (!response.ok) {
+        const std::string detail = with_system_proxy_hint(
+            response.error, response.error_code, system_proxy_configured(), web_proxy_opted_in());
+        if (response.blocked_by_ssrf) {
+            return error_result(format_str("vz_web(fetch) blocked by SSRF defense (%s): %s",
+                                           response.error_code.c_str(), detail.c_str()));
+        }
+        return error_result(format_str("vz_web(fetch) failed (%s): %s", response.error_code.c_str(),
+                                       detail.c_str()));
+    }
+    if (response.status >= 400) {
+        return error_result(format_str("vz_web(fetch) HTTP %d for %s", response.status,
+                                       response.final_url.c_str()));
+    }
+
+    std::string md = "### Fetch: " + response.final_url + "\n";
+    md += format_str("- Status: %d\n", response.status);
+    if (!response.content_type.empty()) md += "- Content-Type: " + response.content_type + "\n";
+    md += format_str("- Bytes: %zu\n", response.body.size());
+    if (response.redirects > 0) {
+        md += "- Redirects: " + std::to_string(response.redirects) + "\n";
+    }
+    md += "\n";
+
+    const std::string content_type = to_lower(response.content_type);
+    const bool is_json = content_type.find("application/json") != std::string::npos ||
+                         content_type.find("+json") != std::string::npos;
+    const bool is_html = content_type.find("text/html") != std::string::npos ||
+                         content_type.find("application/xhtml") != std::string::npos ||
+                         (content_type.empty() && looks_like_html(response.body));
+    if (is_json) {
+        // String-aware pre-scan first: it rejects a hostile document before a
+        // 20k-deep DOM exists at all (its recursive destructor can overflow
+        // the stack just like dump()).
+        const bool depth_ok = mcp::json_nesting_within(response.body, kMaxRemoteJsonDepth);
+        const json parsed = depth_ok ? json::parse(response.body, nullptr, false)
+                                     : json(json::value_t::discarded);
+        if (parsed.is_discarded()) {
+            if (!depth_ok) {
+                md += format_str(
+                    "- Remote JSON nesting exceeds the %zu-level display cap; body omitted.\n",
+                    kMaxRemoteJsonDepth);
+            } else {
+                md += md_code_block("json", truncate_utf8(response.body, max_len)) + "\n";
+            }
+        } else if (!mcp::json_dom_depth_within(parsed, kMaxRemoteJsonDepth)) {
+            // dump() recurses; a hostile remote document must not walk the
+            // stack. Report the depth instead of formatting it.
+            md += format_str("- Remote JSON nesting exceeds the %zu-level display cap; body omitted.\n",
+                             kMaxRemoteJsonDepth);
+        } else {
+            std::string formatted;
+            try {
+                formatted = parsed.dump(2);
+            } catch (const std::exception& e) {
+                formatted = std::string("(JSON formatting failed: ") + e.what() + ")";
+            }
+            md += md_code_block("json", truncate_utf8(formatted, max_len)) + "\n";
+        }
+    } else if (is_html) {
+        std::string markdown = web::html_to_markdown(response.body, max_len);
+        if (markdown.empty()) markdown = "(no readable text content extracted)";
+        md += markdown + "\n";
+        if (markdown.size() >= max_len) {
+            md += "\n...[truncated at " + std::to_string(max_len) + " chars]\n";
+        }
+    } else {
+        md += truncate_utf8(response.body, max_len) + "\n";
+    }
+    return text_result(md);
+}
+
+}  // namespace
+
+std::vector<SearchHit> parse_html_scrape(const std::string& html, const HtmlSelectors& selectors,
+                                         int max_results) {
+    return parse_html_scrape_impl(html, selectors, max_results);
+}
+
+std::vector<SearchHit> parse_json_api_results(const mcp::json& document,
+                                              const JsonApiPaths& paths, int max_results) {
+    return parse_json_api_results_impl(document, paths, max_results);
+}
+
+bool prepare_json_api_request(const settings::WebEngine& engine, const std::string& query,
+                              int max_results, web::HttpRequest& request, std::string& error) {
+    return prepare_engine_request(engine, query, max_results, request, error);
+}
+
+bool validate_engine_url(const settings::WebEngine& engine, const std::string& query,
+                         int max_results, std::string& error) {
+    error.clear();
+    std::string url;
+    if (!expand_template(engine.url, query, max_results, true, url, error)) return false;
+    const web::UrlValidation validation = web::validate_url_and_resolve_ip(url, false);
+    if (!validation.ok) {
+        error = safe_url_validation_error(validation);
+        return false;
+    }
+    return true;
+}
+
+SearchPlanResult run_search_plan(const settings::WebSettings& web, const std::string& engine,
+                                 const std::string& query, int max_results,
+                                 const SearchEngineExecutor& execute) {
+    SearchPlanResult result;
+    (void)query;
+    (void)max_results;
+    const std::string requested = to_lower(trim_copy(engine));
+    const bool explicit_engine = !requested.empty() && requested != "auto";
+    const auto find_engine = [&](std::string_view name) {
+        const std::string folded = to_lower(std::string(name));
+        return std::find_if(web.engines.begin(), web.engines.end(),
+                            [&](const settings::WebEngine& entry) {
+                                return to_lower(entry.name) == folded;
+                            });
+    };
+    std::vector<std::string> order;
+    if (!explicit_engine) {
+        order = web.search_order;
+        if (order.empty()) {
+            for (const auto& entry : web.engines) order.push_back(entry.name);
+        }
+    } else {
+        const auto found = find_engine(requested);
+        if (found == web.engines.end()) {
+            result.unknown_engine = true;
+            return result;
+        }
+        order.push_back(found->name);
+    }
+
+    std::size_t attempted = 0;
+    std::size_t failed = 0;
+    for (const auto& name : order) {
+        const auto found = find_engine(name);
+        if (found == web.engines.end()) {
+            ++attempted;
+            ++failed;
+            result.errors.push_back("engine '" + name + "' is not configured");
+            continue;
+        }
+        ++attempted;
+        std::string error;
+        auto hits = execute(*found, error);
+        if (!error.empty()) {
+            ++failed;
+            result.errors.push_back(found->name + ": " + error);
+            continue;
+        }
+        if (!hits.empty() || !web.fallback_on_empty || explicit_engine) {
+            result.engine = found->name;
+            result.hits = std::move(hits);
+            result.all_failed = false;
+            return result;
+        }
+    }
+    result.all_failed = attempted > 0 && failed == attempted;
+    return result;
+}
+
+std::string format_search_results(const std::string& query, const SearchPlanResult& plan) {
+    std::string md = "### Search Results: " + query + "\n";
+    md += "- Engine: " + (plan.engine.empty() ? std::string("none") : plan.engine) + "\n";
+    md += format_str("- Results: %zu\n\n", plan.hits.size());
+    if (plan.hits.empty()) {
+        md += "No results found.\n";
+        return md;
+    }
+    for (std::size_t i = 0; i < plan.hits.size(); ++i) {
+        md += format_str("%zu. [%s](%s)\n", i + 1, one_line(plan.hits[i].title).c_str(),
+                         plan.hits[i].url.c_str());
+        md += "   - URL: " + plan.hits[i].url + "\n";
+        md += "   - Summary: " + one_line(plan.hits[i].snippet) + "\n";
+    }
+    return md;
+}
+
+std::vector<SearchHit> parse_ddg_html(const std::string& html, int max_results) {
+    return parse_ddg_html_impl(html, max_results);
+}
+
+std::string ddg_empty_page_message(const std::string& html) {
+    return ddg_empty_page_message_impl(html);
+}
+
+std::string with_system_proxy_hint(const std::string& error, const std::string& error_code,
+                                   bool proxy_configured, bool proxy_opted_in) {
+    if (proxy_configured && !proxy_opted_in && error_code == "connect" &&
+        error.find("WinHTTP error") != std::string::npos) {
+        return error + "; a system proxy is configured; VibeZoo uses direct connections for SSRF "
+                      "protection — set VIBEZOO_WEB_PROXY=host:port to opt into proxy use";
+    }
+    return error;
+}
+
+mcp::ToolResult handle_web(const json& args, mcp::ServerContext& ctx) {
+    (void)ctx;
+    const std::string action = arg_string(args, "action");
+    if (action == "search") return run_search(args);
+    if (action == "fetch") return run_fetch(args);
+    return error_result("vz_web: unknown action '" + action + "' (use search|fetch)");
+}
+
+namespace {
+
+[[maybe_unused]] const bool kWebRegistered =
+    mcp::ToolRegistry::instance().add("vz_web", &handle_web);
+
+}  // namespace
+
+}  // namespace vibezoo::tools

@@ -16,5 +16,15 @@
     "declarationMap": true
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "out", "dist"]
+  "exclude": [
+    "node_modules",
+    "out",
+    "dist",
+    "src/**/*-myk1yt.ts",
+    "src/python",
+    "src/crow",
+    "src/orchestra",
+    "src/flow/BuildFeedback.ts",
+    "src/safety/AutoBuildFix.ts"
+  ]
 }

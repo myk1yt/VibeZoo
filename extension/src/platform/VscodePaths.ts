@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -90,6 +91,56 @@ function getFallbackCodeUserPath(): string {
 }
 
 /**
+ * Read `"zoo-code.customStoragePath"` from VS Code `User/settings.json`.
+ * JSONC-tolerant: comment stripping 후 JSON 파싱. 미설정/파싱 실패 시 null.
+ */
+export function getCustomStoragePath(): string | null {
+  try {
+    const settingsPath = path.join(getCodeUserPath(), 'settings.json');
+    if (!fs.existsSync(settingsPath)) {
+      return null;
+    }
+    let raw = fs.readFileSync(settingsPath, 'utf-8');
+    if (raw.charCodeAt(0) === 0xFEFF) {
+      raw = raw.slice(1);
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // JSONC 허용: 주석 제거 후 재시도 (문자열 낸부의 // 와 /* */ 는 훼손 가능하나
+      // settings.json 의 customStoragePath 값은 일반 문자열이므로 실무상 안전)
+      const stripped = raw
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:"'])\/\/[^\n]*/g, '$1');
+      parsed = JSON.parse(stripped);
+    }
+    const custom = parsed?.['zoo-code.customStoragePath'];
+    return typeof custom === 'string' && custom.trim() ? custom : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Zoo Code 글로벌 설정 디렉토리.
+ * `zoo-code.customStoragePath` 설정이 있으면 `<custom>/settings`,
+ * 없으면 `<UserDir>/globalStorage/zoocodeorganization.zoo-code/settings` (§7.3).
+ */
+export function getZooCodeSettingsDir(): string {
+  const custom = getCustomStoragePath();
+  if (custom) {
+    return path.join(custom, 'settings');
+  }
+  return path.join(
+    getCodeUserPath(),
+    'globalStorage',
+    'zoocodeorganization.zoo-code',
+    'settings',
+  );
+}
+
+/**
  * Resolve the absolute path to the Zoo Code global MCP settings file.
  *
  * @returns Absolute path to `mcp_settings.json`.
@@ -100,12 +151,12 @@ function getFallbackCodeUserPath(): string {
  * // → C:\Users\<username>\AppData\Roaming\Code\User\globalStorage\zoocodeorganization.zoo-code\settings\mcp_settings.json
  */
 export function getGlobalMcpSettingsPath(): string {
-  const codeUserPath = getCodeUserPath();
-  return path.join(
-    codeUserPath,
-    'globalStorage',
-    'zoocodeorganization.zoo-code',
-    'settings',
-    'mcp_settings.json',
-  );
+  return path.join(getZooCodeSettingsDir(), 'mcp_settings.json');
+}
+
+/**
+ * Zoo Code 글로벌 custom_modes.yaml 경로 (global 파일만 관리, §7.4).
+ */
+export function getCustomModesPath(): string {
+  return path.join(getZooCodeSettingsDir(), 'custom_modes.yaml');
 }

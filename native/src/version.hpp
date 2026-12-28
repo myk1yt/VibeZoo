@@ -1,0 +1,6 @@
+#pragma once
+
+#define VIBEZOO_VERSION "0.17.0"
+#define VIBEZOO_VERSION_MAJOR 0
+#define VIBEZOO_VERSION_MINOR 17
+#define VIBEZOO_VERSION_PATCH 0

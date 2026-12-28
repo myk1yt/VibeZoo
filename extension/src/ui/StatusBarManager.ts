@@ -118,9 +118,6 @@ export class StatusBarManager {
   /** ★ Task 6: 마지막 에러 메시지 (tooltip에 표시) */
   private _lastError: string | undefined;
 
-  /** ★ Task 6: Bridge 연결 port */
-  private _bridgePort: number = 0;
-
   constructor() {
     this.item = vscode.window.createStatusBarItem(
       vscode.StatusBarAlignment.Right,
@@ -166,7 +163,7 @@ export class StatusBarManager {
     return tooltip;
   }
 
-  /** ★ Task 6: Bridge 포트를 텍스트에 표시 (예: VibeZoo:9027) */
+  /** 상태바 텍스트 구성 (네이티브 stdio — 포트 없음) */
   private _composeText(): string {
     if (this._guardMode === 'active') return '$(zap) VibeZoo Guard';
     if (this._guardMode === 'warning') return '$(warning) VibeZoo';
@@ -176,10 +173,6 @@ export class StatusBarManager {
     }
     if (this._yoloActive) {
       text = '$(flame) VibeZoo YOLO';
-    }
-    // ★ Task 6: Bridge 연결 시 포트 표시
-    if (this._bridgePort > 0) {
-      text += `:${this._bridgePort}`;
     }
     return text;
   }
@@ -203,18 +196,16 @@ export class StatusBarManager {
     this.item.show();
   }
 
-  /** VibeZoo 활성 상태 표시 */
-  setActive(bridgeConnected: boolean, bridgePort?: number, crowConnected?: boolean): void {
+  /** VibeZoo 활성 상태 표시 (네이티브 stdio — 포트 미사용) */
+  setActive(active: boolean, crowConnected?: boolean): void {
     if (crowConnected !== undefined) {
       this._crowConnected = crowConnected;
     }
-    if (bridgeConnected) {
-      this._bridgePort = bridgePort || 9027;
-      this._baseTooltip = vscode.l10n.t('VibeZoo Bridge: Connected (:{0})', this._bridgePort);
+    if (active) {
+      this._baseTooltip = vscode.l10n.t('VibeZoo Native C++20 v0.17.0 (6 core vz_* tools · stdio)');
       this.item.backgroundColor = undefined;
     } else {
-      this._bridgePort = 0;
-      this._baseTooltip = vscode.l10n.t('VibeZoo: Active');
+      this._baseTooltip = vscode.l10n.t('VibeZoo: Inactive');
       this.item.backgroundColor = undefined;
     }
     this._refreshDisplay();

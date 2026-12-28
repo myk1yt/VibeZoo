@@ -1,29 +1,20 @@
 {
-  "version": 1,
-  "defaultMode": "orchestrator-crow",
+  "$schema": "./config.schema.json",
+  "version": 2,
   "project": {
-    "name": "",
-    "type": "auto",
-    "framework": "auto"
+    "name": "VibeZoo",
+    "root": "."
   },
-  "crow": {
-    "autoCompactInterval": 600,
-    "preferredRegisters": ["arch", "style", "life_pref"]
-  },
-  "build": {
-    "command": "auto",
-    "problemMatcher": "auto",
-    "autoFix": {
-      "enabled": true,
-      "maxAttempts": 3
-    }
-  },
-  "yolo": {
-    "autoBackup": true,
-    "rewindShortcut": "ctrl+shift+z"
-  },
-  "visual": {
-    "whiteboardEnabled": true,
-    "uiPreviewEnabled": true
+  "vibezoo": {
+    "transport": "stdio",
+    "tools": [
+      "vz_code_graph",
+      "vz_refactor",
+      "vz_audit",
+      "vz_whiteboard",
+      "vz_inspect_file",
+      "vz_web"
+    ],
+    "lang": "en"
   }
 }

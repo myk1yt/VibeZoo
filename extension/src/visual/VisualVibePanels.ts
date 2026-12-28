@@ -19,7 +19,8 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
+import { writeJsonAtomicSync, readJsonSafeSync, DEFAULT_MAX_JSON_BYTES } from '../platform/AtomicFs';
 import { ErrorDashboard } from './ErrorDashboard';
 
 // ── 상수 ──────────────────────────────────────────────────
@@ -27,16 +28,34 @@ const WB_FILE = () => path.join(os.homedir(), '.vibezoo-whiteboard.json');
 const WB_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-whiteboard-action.json');
 const UI_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-ui-action.json');
 const DZ_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-dropzone-action.json');
-const CHAT_PENDING_FILE = () => path.join(os.homedir(), '.vibezoo-chat-pending.json');
+const UPLOADS_DIR = () => path.join(os.homedir(), '.vibezoo-uploads');
+const DZ_SESSION_FILE = () => path.join(UPLOADS_DIR(), 'dz_session.json');
+const LATEST_UPLOAD_FILE = () => path.join(UPLOADS_DIR(), 'latest.json');
 const getDateString = (): string => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
-const DROPZONE_CACHE_DIR = () => path.join(os.homedir(), '.vibezoo-uploads', getDateString());
+const DROPZONE_CACHE_DIR = () => path.join(UPLOADS_DIR(), getDateString());
+/** open_file_picker 통합 저장 경로 (§8.1C B13) */
 const UPLOADED_IMAGE_PATH = () => path.join(DROPZONE_CACHE_DIR(), 'dropped_image.png');
 
 const FABRIC_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.1/fabric.min.js';
 const MERMAID_CDN = 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js';
+
+/**
+ * F9: 웹뷰 CSP. 기본은 전면 차단(default-src 'none')이고, 실제로 쓰는 것만
+ * 연다: 인라인 스크립트/스타일(템플릿 구조), 고정 버전 CDN 스크립트,
+ * data:/webview 이미지, srcdoc iframe(UI 미리보기).
+ * 'unsafe-eval'은 mermaid v10이 번들 내부에서 Function을 쓰기 때문.
+ */
+const WEBVIEW_CSP =
+  "default-src 'none'; " +
+  "script-src 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; " +
+  "style-src 'unsafe-inline'; " +
+  "img-src data: blob: https: vscode-webview:; " +
+  "font-src data: https:; " +
+  "connect-src https:; " +
+  "frame-src 'self' data: blob:;";
 
 const WATCH_INTERVAL_MS = 500;
 const STATE_DEBOUNCE_MS = 300;
@@ -61,12 +80,26 @@ interface DrawCommand {
 
 interface WatchFileContent {
   _source?: string;
+  type?: string;
+  image?: string;
+  width?: number;
+  height?: number;
+  title?: string;
   commands?: DrawCommand[];
   action?: string;
   message?: string;
   code?: string;
   framework?: string;
   timestamp?: number;
+}
+
+/** dz_session.json / latest.json 공용 last_upload 엔트리 (§8.2 #5/#6) */
+interface DropzoneUpload {
+  file_path: string;
+  file_name: string;
+  size?: number;
+  mime_type?: string;
+  timestamp: number;
 }
 
 // ── 유틸 ──────────────────────────────────────────────────
@@ -139,8 +172,16 @@ export class VisualVibePanels {
       if (!fs.existsSync(filePath)) return;
       const stat = fs.statSync(filePath);
       if (stat.mtimeMs <= lastMtime.current && retries === 5) return;
+      if (stat.size > DEFAULT_MAX_JSON_BYTES) {
+        log(`IPC file too large (${stat.size} bytes); ignored: ${filePath}`);
+        return;
+      }
 
       const contentStr = await fs.promises.readFile(filePath, 'utf-8');
+      if (contentStr.length > DEFAULT_MAX_JSON_BYTES) {
+        log(`IPC file too large (${contentStr.length} chars); ignored: ${filePath}`);
+        return;
+      }
       const content: WatchFileContent = JSON.parse(contentStr);
       lastMtime.current = stat.mtimeMs;
       onChange(content);
@@ -181,12 +222,7 @@ export class VisualVibePanels {
     // ── whiteboard-action.json 감시 (open_whiteboard MCP 도구) ──
     fs.watchFile(wbAction, { interval: WATCH_INTERVAL_MS }, () => {
       this.handleFileChange(wbAction, lastActionMtime, (content) => {
-        if (content.action === 'open') {
-          this.openWhiteboard();
-          if (content.message) {
-            log(`Whiteboard action: ${content.message}`);
-          }
-        }
+        this.handleWhiteboardAction(content);
       });
     });
 
@@ -211,31 +247,68 @@ export class VisualVibePanels {
       });
     });
 
-    // ── whiteboard.json 감시 (draw_on_whiteboard MCP 도구) ──
+    // ── whiteboard.json 감시 (vz_whiteboard draw/capture) ──
     fs.watchFile(wbFile, { interval: WATCH_INTERVAL_MS }, () => {
       this.handleFileChange(wbFile, lastWbMtime, (content) => {
-        // canvasState에서 쓴 내용은 건너뜀 (무한 루프 방지)
-        if (content._source === 'canvasState') return;
-        if (!content.commands || content.commands.length === 0) return;
-
-        // 중복 전송 방지
-        const hash = JSON.stringify(content.commands);
-        if (hash === this._lastCommandsHash) return;
-        this._lastCommandsHash = hash;
-
-        if (!this.whiteboardPanel) {
-          this.openWhiteboard();
-          this._pendingDrawCommands = content.commands;
-        } else {
-          this.sendToWhiteboard(content.commands);
-        }
+        this.handleWhiteboardFileChange(content);
       });
     });
 
     log('File watching started (fs.watchFile)');
   }
 
+  /** whiteboard-action.json 처리: open / close / open_file_picker (B13) */
+  handleWhiteboardAction(content: WatchFileContent): void {
+    switch (content.action) {
+      case 'open':
+        this.openWhiteboard();
+        if (content.message) {
+          log(`Whiteboard action: ${content.message}`);
+        }
+        break;
+      case 'close':
+        this.whiteboardPanel?.dispose();
+        break;
+      case 'open_file_picker':
+        void this.handleOpenFilePicker();
+        break;
+    }
+  }
+
+  /** whiteboard.json 처리: 스크린샷 렌더 분기 + 드로잉 명령 (B13) */
+  handleWhiteboardFileChange(content: WatchFileContent): void {
+    // canvasState에서 쓴 내용은 걸너뜀 (무한 루프 방지)
+    if (content._source === 'canvasState') return;
+
+    // 스크린샷 렌더 분기: C++ capture 결과를 즉시 캔버스에 로드
+    if (content.type === 'screenshot' && typeof content.image === 'string' && content.image) {
+      if (!this.whiteboardPanel) {
+        this.openWhiteboard();
+      }
+      this.whiteboardPanel?.webview.postMessage({
+        type: 'loadLatestScreenshot',
+        dataUrl: content.image,
+      });
+      return;
+    }
+
+    if (!content.commands || content.commands.length === 0) return;
+
+    // 중복 전송 방지
+    const hash = JSON.stringify(content.commands);
+    if (hash === this._lastCommandsHash) return;
+    this._lastCommandsHash = hash;
+
+    if (!this.whiteboardPanel) {
+      this.openWhiteboard();
+      this._pendingDrawCommands = content.commands;
+    } else {
+      this.sendToWhiteboard(content.commands);
+    }
+  }
+
   /** 파일 감시 중단 */
+
   private stopWatching(): void {
     if (!this._watching) return;
     try { fs.unwatchFile(WB_FILE()); } catch { /* ignore */ }
@@ -302,7 +375,7 @@ export class VisualVibePanels {
       commands,
     };
     try {
-      fs.writeFileSync(WB_FILE(), JSON.stringify(data, null, 2), 'utf-8');
+      writeJsonAtomicSync(WB_FILE(), data);
     } catch { /* ignore */ }
   }
 
@@ -310,18 +383,7 @@ export class VisualVibePanels {
   private handleCaptureScreenshot(): void {
     const tmpFile = path.join(os.tmpdir(), `vibezoo-capture-${Date.now()}.png`);
 
-    const openCaptureTool = process.platform === 'win32'
-      ? `powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; Start-Process ms-screenclip: -Wait -WindowStyle Hidden; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) { $img.Save('${tmpFile}', [System.Drawing.Imaging.ImageFormat]::Png) }"`
-      : process.platform === 'darwin'
-        ? `screencapture -i -c "${tmpFile}" 2>/dev/null; osascript -e 'tell app "System Events" to set theImage to the clipboard as «class PNGf»' -e 'if theImage is not missing value then set imgFile to open for access "${tmpFile}" with write permission' -e 'write theImage to imgFile' -e 'close access imgFile'`
-        : null;
-
-    if (!openCaptureTool) {
-      log('Capture not supported on this platform');
-      return;
-    }
-
-    exec(openCaptureTool, { timeout: CAPTURE_TIMEOUT_MS }, (err) => {
+    const finalize = (err: Error | null): void => {
       if (err) {
         log('Capture tool error:', err.message);
         this.cleanupTempFile(tmpFile);
@@ -345,7 +407,28 @@ export class VisualVibePanels {
           this.cleanupTempFile(tmpFile);
         }
       }, CAPTURE_READ_DELAY_MS);
-    });
+    };
+
+    if (process.platform === 'win32') {
+      // S-SEC3: shell exec 금지 — tmpFile을 -Command 문자열에 절대 삽입하지 않고 env로 전달
+      const script = 'Add-Type -AssemblyName System.Windows.Forms; Start-Process ms-screenclip: -Wait -WindowStyle Hidden; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -and $env:VIBEZOO_TMP_PNG) { $img.Save($env:VIBEZOO_TMP_PNG, [System.Drawing.Imaging.ImageFormat]::Png) }';
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        timeout: CAPTURE_TIMEOUT_MS,
+        windowsHide: true,
+        env: { ...process.env, VIBEZOO_TMP_PNG: tmpFile },
+      }, (err) => finalize(err));
+      return;
+    }
+
+    if (process.platform === 'darwin') {
+      execFile('screencapture', ['-i', tmpFile], {
+        timeout: CAPTURE_TIMEOUT_MS,
+        windowsHide: true,
+      }, (err) => finalize(err));
+      return;
+    }
+
+    log('Capture not supported on this platform');
   }
 
   private cleanupTempFile(filePath: string): void {
@@ -468,6 +551,14 @@ export class VisualVibePanels {
       fs.copyFileSync(sourcePath, destPath);
       const stat = fs.statSync(destPath);
 
+      // B13: 듀얼 드랍 경로 모두 dz_session.json + latest.json에 원자적 기록
+      const ext = path.extname(fileName).toLowerCase();
+      const mimeByExt: Record<string, string> = {
+        '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
+      };
+      this.recordUpload(destPath, safeName, stat.size, mimeByExt[ext]);
+
       // 2. LLM(에이전트)에게 제어권 넘기기: 클립보드에 경로 복사 후 알림
       const isImage = /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(fileName);
       const fileTypeLabel = isImage ? "이미지 파일" : "문서 파일";
@@ -544,18 +635,8 @@ export class VisualVibePanels {
       });
 
       // 업로드 레지스트리 기록 (LLM이 파일 경로를 알 수 있도록)
-      try {
-        const registryPath = path.join(os.homedir(), '.vibezoo-uploads', 'latest.json');
-        const registry = { path: destPath, fileName: safeName, size: buffer.length, mimeType, timestamp: Date.now() };
-        let entries: any[] = [];
-        if (fs.existsSync(registryPath)) {
-          entries = JSON.parse(fs.readFileSync(registryPath, 'utf-8'));
-        }
-        entries.unshift(registry);
-        if (entries.length > 10) entries = entries.slice(0, 10);
-        fs.writeFileSync(registryPath, JSON.stringify(entries, null, 2));
-        console.log(`[VibeZoo] Upload registry updated: ${destPath}`);
-      } catch {}
+      // B13: 듀얼 드랍 경로 모두 dz_session.json + latest.json에 원자적 기록
+      this.recordUpload(destPath, safeName, buffer.length, mimeType || undefined);
     } catch (e: any) {
       console.log(`[VibeZoo] Dropzone upload error: ${e.message}`);
       this.dropzonePanel?.webview.postMessage({
@@ -567,10 +648,87 @@ export class VisualVibePanels {
 
   // ── HTML 템플릿 ──────────────────────────────────────────
 
+  /** open_file_picker: 통합 저장 경로(~/.vibezoo-uploads/<YYYY-MM-DD>/dropped_image.png)로 저장 (B13) */
+  private async handleOpenFilePicker(): Promise<void> {
+    try {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: false,
+        filters: {
+          'Images': ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'],
+          'All Files': ['*'],
+        },
+      });
+      const srcPath = picked?.[0]?.fsPath;
+      if (!srcPath) return;
+
+      const destPath = UPLOADED_IMAGE_PATH();
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.copyFileSync(srcPath, destPath);
+      const stat = fs.statSync(destPath);
+
+      this.recordUpload(destPath, 'dropped_image.png', stat.size, 'image/png');
+
+      const llmPrompt = `[Drop Zone 업로드 알림]\n제가 방금 이미지 파일을(를) 업로드했습니다.\n파일 경로: ${destPath}\n\n이 파일을 읽고 무엇을 도와드릴까요? (원하시는 분석이나 코딩을 지시해 주세요)`;
+      await vscode.env.clipboard.writeText(llmPrompt);
+      vscode.window.showInformationMessage(vscode.l10n.t('✅ Image saved: {0}', destPath));
+    } catch (e: any) {
+      log('open_file_picker error:', e?.message);
+    }
+  }
+
+  /**
+   * 듀얼 드랍 경로 공용 업로드 기록 (B13):
+   * ~/.vibezoo-uploads/dz_session.json(canonical, history 최대 10)과
+   * ~/.vibezoo-uploads/latest.json(레거시 미러)을 모두 원자적으로 기록 (§8.2 #5/#6).
+   */
+  private recordUpload(destPath: string, fileName: string, size: number, mimeType?: string): void {
+    try {
+      const uploadsDir = UPLOADS_DIR();
+      fs.mkdirSync(uploadsDir, { recursive: true });
+
+      const now = Date.now();
+      const lastUpload: DropzoneUpload = {
+        file_path: destPath,
+        file_name: fileName,
+        size,
+        mime_type: mimeType,
+        timestamp: now,
+      };
+
+      // 1) dz_session.json — canonical Dropzone 상태 (§8.2 #5)
+      const sessionPath = DZ_SESSION_FILE();
+      const existing = readJsonSafeSync<any>(sessionPath);
+      let startedAt = now;
+      let history: any[] = [];
+      if (existing && typeof existing === 'object') {
+        if (typeof existing.started_at === 'number') startedAt = existing.started_at;
+        if (Array.isArray(existing.history)) history = existing.history;
+      }
+      history.unshift(lastUpload);
+      if (history.length > 10) history = history.slice(0, 10);
+      writeJsonAtomicSync(sessionPath, {
+        started_at: startedAt,
+        action: 'upload',
+        last_upload: lastUpload,
+        history,
+      });
+
+      // 2) latest.json — 레거시 호환 미러 (§8.2 #6)
+      writeJsonAtomicSync(LATEST_UPLOAD_FILE(), lastUpload);
+
+      console.log(`[VibeZoo] Upload recorded: ${destPath} (${size} bytes)`);
+    } catch (e: any) {
+      log('recordUpload error:', e?.message);
+    }
+  }
+
   private whiteboardHtml(): string {
     return `<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { overflow: hidden; background: #1e1e1e; }
@@ -889,6 +1047,7 @@ export class VisualVibePanels {
     return `<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: var(--vscode-editor-background, #1e1e1e); color: var(--vscode-foreground, #ccc); font-family: sans-serif; padding: 20px; }
@@ -924,6 +1083,7 @@ export class VisualVibePanels {
     return `<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #1e1e1e; color: #ccc; font-family: sans-serif; padding: 20px; }
@@ -964,6 +1124,7 @@ export class VisualVibePanels {
     return `<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>VibeZoo Drop Zone</title>
 <style>

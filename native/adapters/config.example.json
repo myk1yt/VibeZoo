@@ -1,0 +1,66 @@
+{
+  "web": {
+    "engines": [
+      {
+        "name": "ddg",
+        "type": "html_scrape",
+        "method": "GET",
+        "url": "https://html.duckduckgo.com/html/?q={query}",
+        "headers": {
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9"
+        },
+        "result_selector": ".result",
+        "title_selector": ".result__a",
+        "link_selector": ".result__a",
+        "snippet_selector": ".result__snippet"
+      },
+      {
+        "name": "mysearch",
+        "type": "json_api",
+        "method": "POST",
+        "url": "https://my.example.com/search",
+        "headers": {
+          "Authorization": "Bearer {env:MY_API_KEY}",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "q": "{query}",
+          "num": "{max_results}"
+        },
+        "results_path": "data.items",
+        "title_path": "title",
+        "link_path": "url",
+        "snippet_path": "description"
+      }
+    ],
+    "search_order": ["mysearch", "ddg"],
+    "fallback_on_empty": true,
+    "fetch": {
+      "max_redirects": 5,
+      "timeout_ms": 15000
+    }
+  },
+  "audit": {
+    "secret_patterns": [
+      "AKIA[0-9A-Z]{16}",
+      "(?i)corp[_-]?key['\"]?\\s*[:=]"
+    ],
+    "entropy_threshold": 4.5,
+    "oversized_function_lines": 80,
+    "god_class_methods": 15
+  },
+  "code_graph": {
+    "exclude": ["dist/**", "**/*.generated.ts", "target/**"],
+    "max_file_bytes": 1048576
+  },
+  "inspect": {
+    "ocr_lang_default": "eng",
+    "tesseract_path": "",
+    "pdftotext_path": ""
+  },
+  "refactor": {
+    "fuzzy_threshold": 0.85,
+    "backup_keep_days": 0
+  }
+}

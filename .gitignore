@@ -74,3 +74,5 @@ venv/
 # Environment variable literal directories (Windows %APPDATA% not expanded)
 %APPDATA%/
 APPDATA/
+extension/bin/
+native/build/

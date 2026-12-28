@@ -9,13 +9,29 @@
 // - vibezoo.errorCollection.notifyOnCritical 설정 연동
 
 import * as vscode from 'vscode';
-import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { readJsonSafeSync, writeJsonAtomicSync } from '../platform/AtomicFs';
 import { StatusBarManager, NotificationThrottle } from '../ui/StatusBarManager';
 
 const REGISTRY_PATH = path.join(os.homedir(), '.vibezoo-errors', 'registry.json');
 const POLL_INTERVAL_MS = 5000; // 5초마다 registry.json 확인
+
+/**
+ * registry.json timestamp 정규화 (B12).
+ * - number: epoch ms 그대로 (레거시 epoch-s < 1e11이면 × 1000)
+ * - string: Date.parse (legacy ISO 8601 허용, 파싱 실패 시 0)
+ */
+export function normalizeTimestamp(value: unknown): number {
+  if (typeof value === 'number' && isFinite(value)) {
+    return value < 1e11 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
 
 let _pollTimer: NodeJS.Timeout | null = null;
 let _lastCriticalCount = 0;
@@ -95,7 +111,7 @@ export function markErrorsAsSeen(maxTimestamp?: number, criticalCount?: number):
  */
 export function resetErrorRegistry(statusBar?: StatusBarManager): void {
   try {
-    fs.writeFileSync(REGISTRY_PATH, '[]', 'utf-8');
+    writeJsonAtomicSync(REGISTRY_PATH, []);
     _lastCriticalCount = 0;
     _lastSeenTimestamp = 0;
     if (_extensionContext) {
@@ -118,18 +134,12 @@ export function resetErrorRegistry(statusBar?: StatusBarManager): void {
  */
 function pollRegistry(statusBar: StatusBarManager): void {
   try {
-    if (!fs.existsSync(REGISTRY_PATH)) {
+    const errors = readJsonSafeSync<any[]>(REGISTRY_PATH);
+    if (!Array.isArray(errors) || errors.length === 0) {
       statusBar.setErrorCount(0, 0);
       return;
     }
 
-    const raw = fs.readFileSync(REGISTRY_PATH, 'utf-8');
-    if (!raw.trim()) {
-      statusBar.setErrorCount(0, 0);
-      return;
-    }
-
-    const errors: any[] = JSON.parse(raw);
     const total = errors.length;
 
     if (total === 0) {
@@ -143,9 +153,9 @@ function pollRegistry(statusBar: StatusBarManager): void {
     errors.forEach((e: any) => {
       const sig = `${e.tool || ''}:${e.exception_type || ''}`;
       freq[sig] = (freq[sig] || 0) + 1;
-      if (e.timestamp && typeof e.timestamp === 'number') {
-        if (e.timestamp > maxTimestamp) maxTimestamp = e.timestamp;
-      }
+      // B12: epoch-ms number + legacy ISO string 모두 허용
+      const ts = normalizeTimestamp(e?.timestamp);
+      if (ts > maxTimestamp) maxTimestamp = ts;
     });
     const criticalSigCount = Object.values(freq).filter(c => c >= 5).length;
 

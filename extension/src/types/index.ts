@@ -1,31 +1,45 @@
 // VibeZoo: 공통 타입 정의
 
-// ── MCP Server (Task 4) ────────────────────────────────────
+// ── MCP Server ─────────────────────────────────────────────
 
 /**
- * Zoo Code MCP 서버 정의.
- * `.roo/mcp.json`의 개별 MCP 서버 엔트리 타입.
+ * Canonical native stdio MCP 서버 정의 (vibezoo).
+ * Zoo Code global `mcp_settings.json`의 stdio 엔트리 타입 (§7.3).
  */
-export interface McpServerDefinition {
-  /** SSE 연결 URL (e.g. http://127.0.0.1:9027/sse) */
-  url: string;
-  /** MCP 서버 타입 (sse, streamable-http 등) */
-  type?: string;
-  /** 전송 프로토콜 (현재는 sse만 지원) */
-  transport?: string;
-  /** Zoo Code 향후 호환: 비활성화 플래그 */
+export interface StdioMcpServerDefinition {
+  /** 실행 파일 절대 경로 (JSON-escaped, shell quote 금지) */
+  command: string;
+  /** 서버 args (vibezoo는 항상 ["serve-stdio"]) */
+  args?: string[];
+  /** 명시적 환경변수 (getDefaultEnvironment()가 커스텀 env를 제거하므로 필수) */
+  env?: Record<string, string>;
+  /** Zoo Code 연결 타임아웃 (초) */
+  timeout?: number;
+  /** 비활성화 플래그 */
   disabled?: boolean;
-  /** 글로벌 MCP 서버 플래그 (모든 워크스페이스에서 표시) */
-  global?: boolean;
-  /** 자동 시작 플래그 — VS Code 시작 시 MCP 서버 자동 실행 */
-  autoStart?: boolean;
-  /** 자동 시작 시 실행할 명령어 */
-  autoStartCommand?: string;
+  /** 비활성화할 도구 목록 */
+  disabledTools?: string[];
   /** 항상 허용할 도구 목록 (사용자 확인 없이 실행) */
   alwaysAllow?: string[];
-  /** 자동 승인 도구 목록 */
-  autoApprove?: string[];
 }
+
+/**
+ * 레거시 URL 기반 MCP 서버 정의 (SSE/streamable-http 등).
+ * vibezoo 자체는 stdio만 사용하지만, 사용자의 다른 서버 정의 보존을 위해 유지.
+ */
+export interface LegacyUrlMcpServerDefinition {
+  url: string;
+  type?: string;
+  transport?: string;
+  headers?: Record<string, string>;
+  [key: string]: any;
+}
+
+/**
+ * Zoo Code MCP 설정 파일(mcp_settings.json / .roo/mcp.json)의 개별 엔트리 타입.
+ * (구 SSE 전용 McpServerDefinition을 stdio | 레거시 URL 유니언으로 대체)
+ */
+export type McpServerDefinition = StdioMcpServerDefinition | LegacyUrlMcpServerDefinition;
 
 /**
  * Zoo Code MCP 설정 파일(mcp_settings.json / .roo/mcp.json)의 최상위 구조.
@@ -34,28 +48,39 @@ export interface McpSettings {
   mcpServers: Record<string, McpServerDefinition>;
 }
 
-/**
- * Crow Memory 감지 설정.
- * VibeZoo는 Crow 서버를 직접 실행하지 않고, Zoo Code가 관리하는 Crow 서버를 감지만 한다.
- */
-export interface CrowServerConfig {
-  /** Crow HTTP 서버 포트 (기본 9020) */
-  port: number;
-  /** 헬스체크 주기 (ms) */
-  healthCheckIntervalMs: number;
+// ── Native Binary CLI (§7.1 / §7.5) ───────────────────────
+
+export interface DoctorCheckItem {
+  id: string;
+  status: 'pass' | 'warn' | 'warning' | 'fail' | 'info';
+  message: string;
+  detail?: Record<string, any>;
+  remediation?: string | null;
 }
 
-/**
- * Python 인터프리터 탐색 결과 (Task 1 — PythonResolver).
- * resolve()가 반환하는 candidate에는 command + source + version이 포함된다.
- */
-export interface PythonCommandCandidate {
-  /** 실제 spawn/exec에 사용할 명령어 (e.g. "python", "python3", "py", 또는 전체 경로) */
-  command: string;
-  /** 탐색 출처 (우선순위 순) */
-  source: 'setting' | 'venv' | 'pyenv' | 'conda' | 'path' | 'fallback';
-  /** 검증된 Python 버전 (e.g. "3.11.5"), 검증 실패 시 undefined */
-  version?: string;
+/** `vibezoo doctor --json` 출력 구조 */
+export interface DoctorReport {
+  version: string;
+  overall: 'healthy' | 'degraded' | 'critical';
+  timestamp_ms: number;
+  binary_path: string;
+  tool_count: number;
+  checks: DoctorCheckItem[];
+}
+
+export interface NativeToolSummary {
+  name: string;
+  status: string;
+  actions: string[];
+  summary: string;
+}
+
+/** `vibezoo list-tools --json` 출력 구조 */
+export interface ToolListResponse {
+  version: string;
+  transport: string;
+  tool_count: number;
+  tools: NativeToolSummary[];
 }
 
 export interface YoctoSnapshot {
@@ -123,38 +148,12 @@ export interface Diagnostic {
 
 // ── Error Collection (P3/P4) ─────────────────────────────
 
-export type FixLoopSource = 'build' | 'mcp_error';
-
-export interface McpErrorInfo {
-  /** 에러가 발생한 MCP 도구 이름 */
-  toolName: string;
-  /** 예외 타입 (e.g. "TypeError") */
-  exceptionType: string;
-  /** 예외 메시지 */
-  exceptionMessage: string;
-  /** 도구 호출 시 사용된 파라미터 */
-  parameters: Record<string, any>;
-  /** ErrorRegistry에서 할당된 entry ID */
-  entryId: string;
-}
-
 export interface ProjectInfo {
   type: 'node' | 'rust' | 'go' | 'python' | 'java' | 'unknown';
   rootPath: string;
   buildCommand: string;
   problemMatcher: string;
   framework?: string;
-}
-
-export interface SubagentNode {
-  id: string;
-  name: string;
-  status: 'idle' | 'running' | 'completed' | 'error';
-  currentTask?: string;
-  progress?: number;
-  startTime?: number;
-  elapsedMs?: number;
-  port: number;
 }
 
 export interface SessionSummary {

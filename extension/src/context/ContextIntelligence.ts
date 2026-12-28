@@ -1,17 +1,17 @@
 // VibeZoo Wave 3: Context Intelligence
-// Crow Memory freshness 표시, 세션 복원, 설명 패턴 감지, 감정 신호 분석
+// 로컬 세션 파일 기반 freshness 표시, 세션 복원, 설명 패턴 감지, 감정 신호 분석
+// (Crow Memory는 standalone MCP로 Zoo Code가 관리 — VibeZoo는 HTTP로 접근하지 않는다)
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { SessionSummary } from '../types';
-import { ConfigService } from '../config/ConfigService';
 
 export class ContextIndicator {
   /** Crow Context 복합 지표 계산 및 StatusBar 표시 */
   async getFreshnessStatus(): Promise<{ percentage: number; icon: string }> {
-    // Crow.bin 접근 가능 여부 + 최근 접근 시간 기반 추정
+    // crow.db 접근 가능 여부 + 최근 접근 시간 기반 추정 (read-only)
     const stat = await this.tryStatCrowBin();
     if (!stat) return { percentage: 0, icon: '$(error)' };
 
@@ -23,13 +23,21 @@ export class ContextIndicator {
     return { percentage, icon };
   }
 
+  /** read-only stat(): ~/.crow-memory/crow.db (fallback ~/.zoo-code/crow/crow.bin) */
   private async tryStatCrowBin(): Promise<{ atimeMs: number } | null> {
     try {
-      const crowBinPath = path.join(os.homedir(), '.zoo-code', 'crow', 'crow.bin');
-      return fs.statSync(crowBinPath);
-    } catch {
-      return null;
-    }
+      const crowDb = path.join(os.homedir(), '.crow-memory', 'crow.db');
+      if (fs.existsSync(crowDb)) {
+        return fs.statSync(crowDb);
+      }
+    } catch { /* fall through */ }
+    try {
+      const legacyBin = path.join(os.homedir(), '.zoo-code', 'crow', 'crow.bin');
+      if (fs.existsSync(legacyBin)) {
+        return fs.statSync(legacyBin);
+      }
+    } catch { /* ignore */ }
+    return null;
   }
 }
 
@@ -68,51 +76,33 @@ export class ExplainLessSuggestor {
 
 /**
  * SessionResume — WebviewPanel 대신 TreeView 데이터 제공을 위한 클래스
- * Crow Memory 또는 로컬 파일에서 이전 세션 요약 정보를 가져온다.
+ * 로컬 파일(~/.zoo-code/session-history.json + yocto 디렉토리)에서 이전 세션 요약을 가져온다.
+ * (Crow Memory HTTP recall 제거 — standalone Crow Memory는 Zoo Code MCP로만 접근)
  */
 export class SessionResume {
   private sessions: SessionSummary[] = [];
 
-  /** 세션 요약을 불러온다 (Crow recall 또는 로컬 파일에서) */
+  /** 세션 요약을 불러온다 (로컬 파일에서만) */
   async refresh(): Promise<SessionSummary[]> {
     const loaded: SessionSummary[] = [];
 
-    // 1) Crow Memory recall 시도
+    // 1) 로컬 세션 히스토리 파일
     try {
-      const resp = await fetch(ConfigService.getCrowUrl('/recall?query=session+summary&register=context&limit=10'));
-      if (resp.ok) {
-        const data: any = await resp.json();
-        if (Array.isArray(data)) {
-          loaded.push(...data.map((item: any) => this.toSessionSummary(item)));
-        } else if (data.results && Array.isArray(data.results)) {
-          loaded.push(...data.results.map((item: any) => this.toSessionSummary(item)));
-        } else if (data.summary) {
-          loaded.push(this.toSessionSummary(data));
+      const historyPath = path.join(os.homedir(), '.zoo-code', 'session-history.json');
+      if (fs.existsSync(historyPath)) {
+        const raw = fs.readFileSync(historyPath, 'utf-8');
+        const parsed: any = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          loaded.push(...parsed.map((item: any) => this.toSessionSummary(item)));
+        } else if (parsed.sessionId) {
+          loaded.push(this.toSessionSummary(parsed));
         }
       }
     } catch {
-      // Crow 연결 실패 — 로컬 파일로 fallback
+      // 파일 읽기 실패
     }
 
-    // 2) 로컬 세션 히스토리 파일
-    if (loaded.length === 0) {
-      try {
-        const historyPath = path.join(os.homedir(), '.zoo-code', 'session-history.json');
-        if (fs.existsSync(historyPath)) {
-          const raw = fs.readFileSync(historyPath, 'utf-8');
-          const parsed: any = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            loaded.push(...parsed.map((item: any) => this.toSessionSummary(item)));
-          } else if (parsed.sessionId) {
-            loaded.push(this.toSessionSummary(parsed));
-          }
-        }
-      } catch {
-        // 파일 읽기 실패
-      }
-    }
-
-    // 3) YOLO yocto 디렉토리에서 세션 폴더 스캔 (fallback)
+    // 2) YOLO yocto 디렉토리에서 세션 폴더 스캔 (fallback)
     if (loaded.length === 0) {
       try {
         const yoctoDir = path.join(os.homedir(), '.zoo-code', 'yocto');

@@ -1,17 +1,40 @@
 // VibeZoo: MCP 설정 읽기/쓰기 전담 서비스
-// Task 4 — global MCP 설정과 무관하게 항상 .roo/mcp.json을 최신 상태로 유지
+// Canonical 6-tool stdio 엔트리만 발행한다 (§7.3, B3/B9).
+// - stdio: command + args ["serve-stdio"] + env + timeout 120 + alwaysAllow(6 vz_* tools)
+// - legacy 키(url/type/transport/global/autoStart/autoStartCommand/autoApprove 등) 완전 제거
+// - 기존 사용자 설정 중 disabled / disabledTools / 커스텀 env 키만 보존
+// - 모든 쓰기는 AtomicFs.writeJsonAtomicSync (BOM-free, sibling tmp + rename)
 
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import * as vscode from 'vscode';
-import { ConfigService } from '../config/ConfigService';
+import { readJsonSafeSync, writeJsonAtomicSync } from '../platform/AtomicFs';
 import { getGlobalMcpSettingsPath } from '../platform/VscodePaths';
-import type { McpServerDefinition, McpSettings } from '../types';
+import type { McpSettings, StdioMcpServerDefinition } from '../types';
+
+/** Canonical 6 vz_* 도구 (alwaysAllow 고정값, §7.3) */
+export const VZ_CANONICAL_TOOLS: readonly string[] = [
+  'vz_code_graph',
+  'vz_refactor',
+  'vz_audit',
+  'vz_whiteboard',
+  'vz_inspect_file',
+  'vz_web',
+];
+
+/** vibezoo 엔트리에서 반드시 제거되는 레거시 키 (§7.3 merger rule 4) */
+const LEGACY_KEYS = [
+  'url', 'type', 'headers', 'oauth', 'transport',
+  'global', 'autoStart', 'autoStartCommand', 'autoApprove',
+] as const;
+
+/** 보존 허용 키 (canonical 외 사용자 설정) */
+const PRESERVED_KEYS = ['disabled', 'disabledTools'] as const;
 
 export class McpConfigService {
   /**
    * OS별 Zoo Code global MCP 설정 파일 경로 반환.
-   * 참고 전용 — 이 파일을 수정하지는 않음.
+   * `zoo-code.customStoragePath` 설정을 존중한다 (§7.3).
    */
   getGlobalMcpSettingsPath(): string {
     return getGlobalMcpSettingsPath();
@@ -19,7 +42,7 @@ export class McpConfigService {
 
   /**
    * Global MCP 설정 파일 읽기 (읽기 전용, 참고 목적).
-   * 파일이 없거나 파싱 실패 시 null 반환.
+   * 파일이 없거나 파싱 실패 시 null 반환 (BOM 허용).
    */
   readGlobalMcp(): McpSettings | null {
     try {
@@ -27,8 +50,10 @@ export class McpConfigService {
       if (!fs.existsSync(globalPath)) {
         return null;
       }
-      const raw = fs.readFileSync(globalPath, 'utf-8');
-      const parsed: McpSettings = JSON.parse(raw);
+      const parsed = readJsonSafeSync<McpSettings>(globalPath);
+      if (!parsed || typeof parsed !== 'object' || !parsed.mcpServers) {
+        return null;
+      }
       return parsed;
     } catch (err: any) {
       console.warn(`[McpConfigService] Global MCP 설정 읽기 실패: ${err.message}`);
@@ -37,53 +62,67 @@ export class McpConfigService {
   }
 
   /**
-   * 글로벌 Zoo Code `mcp_settings.json`에 지정된 서버 정의를 **항상** 작성.
-   * writeProjectMcp()와 동일한 병합 로직으로, 기존 사용자 정의 MCP 서버 보존.
+   * 글로벌 Zoo Code `mcp_settings.json`에 canonical stdio vibezoo 엔트리를 작성.
+   *
+   * B3: 항상 전체 canonical 정의(항상 항상 alwaysAllow 6개 포함)로 시작하므로
+   *     기존 엔트리 병합 과정에서 alwaysAllow가 누락되지 않는다.
+   * B9: buildAutoStartCommand 제거 — stdio 엔트리는 더 이상 셸 런처를 참조하지 않는다.
    *
    * @param serverKey - 서버 식별자 (기본: 'vibezoo')
-   * @param definition - MCP 서버 정의
+   * @param definition - MCP 서버 정의 (생략 시 canonical stdio 기본값)
    */
   writeGlobalMcp(
     serverKey: string = 'vibezoo',
-    definition?: McpServerDefinition,
+    definition?: StdioMcpServerDefinition,
   ): void {
     const globalPath = this.getGlobalMcpSettingsPath();
     const dir = path.dirname(globalPath);
     fs.mkdirSync(dir, { recursive: true });
 
-    if (!definition) {
-      definition = this.buildDefaultDefinition();
+    const canonical = definition ?? this.buildDefaultDefinition();
+
+    // 기존 글로벌 설정 읽기 (없거나 깨졌으면 빈 객체)
+    const existing = readJsonSafeSync<any>(globalPath) ?? {};
+    const existingServers: Record<string, any> =
+      existing.mcpServers && typeof existing.mcpServers === 'object'
+        ? existing.mcpServers
+        : {};
+
+    // 기존 vibezoo 엔트리에서 보존할 키만 추출 (disabled / disabledTools / 커스텀 env)
+    const oldEntry = existingServers[serverKey];
+    const mergedDef: Record<string, any> = { ...canonical };
+
+    if (oldEntry && typeof oldEntry === 'object') {
+      for (const key of PRESERVED_KEYS) {
+        if (oldEntry[key] !== undefined) {
+          mergedDef[key] = oldEntry[key];
+        }
+      }
+      // 커스텀 env 키 보존 (EXA_API_KEY, VIBEZOO_VISION_URL, 사용자 지정 VIBEZOO_LANG 등).
+      // VIBEZOO_HOME은 항상 canonical 경로를 사용 (레거시 경로 잔존 방지).
+      const canonicalEnv = canonical.env ?? {};
+      const oldEnv = oldEntry.env && typeof oldEntry.env === 'object' ? oldEntry.env : {};
+      const env: Record<string, any> = { ...canonicalEnv };
+      for (const [k, v] of Object.entries(oldEnv)) {
+        if (k === 'VIBEZOO_HOME') continue;
+        env[k] = v;
+      }
+      mergedDef.env = env;
     }
 
-    // 기존 글로벌 설정 읽기
-    let existing: any = {};
-    if (fs.existsSync(globalPath)) {
-      try {
-        const raw = fs.readFileSync(globalPath, 'utf-8');
-        if (raw.trim()) existing = JSON.parse(raw);
-      } catch { existing = {}; }
+    // legacy 키가 정의에 섞여 들어온 경우 최종 방어적 제거
+    for (const key of LEGACY_KEYS) {
+      delete mergedDef[key];
     }
+    // alwaysAllow는 canonical 6개로 고정 (퇴역 도구명 자동 제거)
+    mergedDef.alwaysAllow = [...VZ_CANONICAL_TOOLS];
 
-    const existingServers: Record<string, any> = existing.mcpServers || {};
-
-    // 기존 서버 정의가 있으면 병합
-    // 기존 설정(url, autoStartCommand 등)을 모두 우선 보존
-    // — url/autoStartCommand를 강제 덮어쓰지 않음 (사용자 설정 보호)
-    if (existingServers[serverKey]) {
-      const existingDef = { ...existingServers[serverKey] };
-      definition = {
-        ...definition,                   // 새 기본값 먼저 (alwaysAllow 등 추가분)
-        ...existingDef,                  // 기존 사용자 설정이 모두 우선
-      };
-    }
-
-    // vibezoo 키만 병합 (다른 사용자 정의 서버 보존)
+    // vibezoo 키만 병합 (다른 사용자 정의 서버 — crow-memory 포함 — 보존)
     const merged: McpSettings = {
-      mcpServers: { ...existingServers, [serverKey]: definition },
+      mcpServers: { ...existingServers, [serverKey]: mergedDef as any },
     };
 
-    // 파일 쓰기
-    fs.writeFileSync(globalPath, JSON.stringify(merged, null, 2), 'utf-8');
+    writeJsonAtomicSync(globalPath, merged);
 
     // mtime 갱신 → Zoo Code file watcher 강제 트리거
     try {
@@ -95,8 +134,9 @@ export class McpConfigService {
   }
 
   /**
-   * 프로젝트 `.roo/mcp.json`에 지정된 서버 정의를 **항상** 작성.
-   * global 설정 존재 여부와 무관하게 강제 기록.
+   * 프로젝트 `.roo/mcp.json`에 canonical stdio 엔트리를 작성.
+   * 참고: §7.3/B6에 따라 vibezoo는 글로벌 설정만 사용하도록 정리되므로,
+   * 확장 활성화 경로에서는 cleanProjectMcp()만 호출한다.
    *
    * @param root   - 프로젝트 루트 경로
    * @param serverKey - 서버 식별자 (기본: 'vibezoo')
@@ -105,58 +145,38 @@ export class McpConfigService {
   writeProjectMcp(
     root: string,
     serverKey: string = 'vibezoo',
-    definition?: McpServerDefinition,
+    definition?: StdioMcpServerDefinition,
   ): void {
     const zooMCPDir = path.join(root, '.roo');
     const zooMCPPath = path.join(zooMCPDir, 'mcp.json');
 
-    // 디렉토리 생성
     fs.mkdirSync(zooMCPDir, { recursive: true });
 
-    // 서버 정의가 없으면 ConfigService에서 URL 생성
-    if (!definition) {
-      definition = this.buildDefaultDefinition();
-    }
+    const canonical = definition ?? this.buildDefaultDefinition();
 
     // 기존 설정 읽기 (파일이 없거나 깨졌으면 빈 객체)
-    let existing: any = {};
-    if (fs.existsSync(zooMCPPath)) {
-      try {
-        const raw = fs.readFileSync(zooMCPPath, 'utf-8');
-        if (raw.trim()) {
-          existing = JSON.parse(raw);
-        }
-      } catch (err: any) {
-        console.warn(`[McpConfigService] 기존 mcp.json 파싱 실패 (덮어쓰기): ${err.message}`);
-        existing = {};
-      }
-    }
+    const existing = readJsonSafeSync<any>(zooMCPPath) ?? {};
+    const existingServers: Record<string, any> =
+      existing.mcpServers && typeof existing.mcpServers === 'object'
+        ? existing.mcpServers
+        : {};
 
-    const existingServers: Record<string, any> = existing.mcpServers || {};
-
-    // 기존 서버 정의가 있으면 병합
-    // 사용자 설정(autoStart, autoStartCommand, alwaysAllow 등)은 보존하고
-    // url/transport만 새 정의로 갱신
-    if (existingServers[serverKey]) {
-      const existingDef = { ...existingServers[serverKey] };
-      definition = {
-        ...definition,                   // 새 기본값 먼저
-        ...existingDef,                  // 기존 사용자 설정이 우선
-        url: definition.url,             // url은 항상 새 정의로
-        transport: definition.transport, // transport도 항상 새 정의로
-      };
+    const mergedDef: Record<string, any> = { ...canonical };
+    // legacy 키 방어적 제거
+    for (const key of LEGACY_KEYS) {
+      delete mergedDef[key];
     }
+    mergedDef.alwaysAllow = [...VZ_CANONICAL_TOOLS];
 
     // vibezoo 키만 병합 (다른 사용자 정의 서버 보존)
     const merged: McpSettings = {
       mcpServers: {
         ...existingServers,
-        [serverKey]: definition,
+        [serverKey]: mergedDef as any,
       },
     };
 
-    // 파일 쓰기
-    fs.writeFileSync(zooMCPPath, JSON.stringify(merged, null, 2), 'utf-8');
+    writeJsonAtomicSync(zooMCPPath, merged);
 
     // mtime 갱신 → Zoo Code file watcher 강제 트리거
     try {
@@ -176,14 +196,14 @@ export class McpConfigService {
   mergeProjectMcp(
     root: string,
     serverKey: string = 'vibezoo',
-    definition?: McpServerDefinition,
+    definition?: StdioMcpServerDefinition,
   ): void {
     this.writeProjectMcp(root, serverKey, definition);
   }
 
   /**
-   * 프로젝트 .roo/mcp.json에서 vibezoo 키를 제거.
-   * mcpServers가 빈 객체가 되면 파일 자체를 삭제.
+   * 프로젝트 .roo/mcp.json에서 vibezoo 키를 제거 (shadowing 방지, §7.3 rule 8).
+   * mcpServers가 빈 객체가 되어도 키는 유지한다.
    *
    * @param root      - 프로젝트 루트 경로
    * @param serverKey - 제거할 서버 식별자 (기본: 'vibezoo')
@@ -193,20 +213,21 @@ export class McpConfigService {
     if (!fs.existsSync(mcpPath)) return;
 
     try {
-      const raw = fs.readFileSync(mcpPath, 'utf-8');
-      const config = JSON.parse(raw);
+      const config = readJsonSafeSync<any>(mcpPath);
+      if (!config || typeof config !== 'object') return;
+
       if (config.mcpServers?.[serverKey]) {
         delete config.mcpServers[serverKey];
         // Zoo Code는 mcpServers 키가 비어있어도 반드시 존재해야 함
         if (Object.keys(config.mcpServers).length === 0) {
           config.mcpServers = {};  // delete 대신 빈 객체 유지
         }
-        fs.writeFileSync(mcpPath, JSON.stringify(config, null, 2), 'utf-8');
+        writeJsonAtomicSync(mcpPath, config);
         console.log(`[McpConfigService] ✅ .roo/mcp.json에서 ${serverKey} 제거 완료`);
       } else if (!config.mcpServers) {
         // 파일이 {}로 시작하는 경우 mcpServers 키 초기화
         config.mcpServers = {};
-        fs.writeFileSync(mcpPath, JSON.stringify(config, null, 2), 'utf-8');
+        writeJsonAtomicSync(mcpPath, config);
         console.log(`[McpConfigService] ✅ .roo/mcp.json에 빈 mcpServers 초기화`);
       }
     } catch (err: any) {
@@ -215,58 +236,39 @@ export class McpConfigService {
   }
 
   /**
-   * ConfigService에서 host/port를 읽어 기본 MCP 서버 정의 생성.
+   * Canonical vibezoo stdio 서버 정의 생성 (§7.3 exact shape).
+   * command만 JSON escape되고 shell quote는 절대 사용하지 않는다.
+   * cwd/type 생략 — Zoo Code가 cwd를 workspaceFolders[0]으로 주입하고
+   * command 존재로 stdio를 추론한다.
    */
-  private buildDefaultDefinition(): McpServerDefinition {
-    const host = ConfigService.getHost();
-    const port = ConfigService.getBridgePort();
+  private buildDefaultDefinition(): StdioMcpServerDefinition {
+    const home = process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo');
+    const exeName = process.platform === 'win32' ? 'vibezoo.exe' : 'vibezoo';
     return {
-      url: `http://${host}:${port}/sse`,
-      global: true,
-      autoStart: true,
-      autoStartCommand: this.buildAutoStartCommand(),
-      alwaysAllow: [
-        'search_codebase', 'find_references', 'summarize_architecture',
-        'review_code', 'explain_code', 'analyze_changes', 'review_pr', 'refactor_across_files',
-        'generate_tests', 'analyze_coverage', 'analyze_call_graph', 'map_dependencies',
-        'extract_patterns', 'reverse_engineer', 'analyze_uploaded_file', 'check_uploaded_files',
-        'draw_on_whiteboard', 'get_whiteboard_state',
-        'auto_fix_status', 'retry_build', 'check_intervention',
-        'review_project',
-        'recall_project', 'learn_preference', 'get_preferences',
-        'apply_patch',
-        'ux_coordinator',
-        'vibezoo_feedback', 'vibezoo_setup',
-        'capture_screen', 'fetch_page', 'web_search', 'aggregate_spatial_pixels',
-      ],
+      command: path.join(home, 'bin', exeName),
+      args: ['serve-stdio'],
+      env: {
+        VIBEZOO_HOME: home,
+        VIBEZOO_LANG: 'en',
+      },
+      timeout: 120,
+      alwaysAllow: [...VZ_CANONICAL_TOOLS],
     };
   }
 
   /**
-   * OS별 autoStartCommand 생성.
-   * Crow Memory의 autoStartCommand와 동일한 패턴.
-   */
-  private buildAutoStartCommand(): string {
-    const isWin = process.platform === 'win32';
-    if (isWin) {
-      return 'cd /d "%USERPROFILE%\\mcp-servers\\vibezoo" && start_vibezoo_bridge.bat';
-    }
-    return 'cd ~/mcp-servers/vibezoo && bash start_vibezoo_bridge.sh';
-  }
-
-  /**
-   * 현재 설정 기반 URL이 유효한지 로깅과 함께 확인.
+   * 현재 설정 기반 글로벌 상태 로깅.
    * SelfCheck 등에서 사용.
    */
   logGlobalStatus(): void {
     const global = this.readGlobalMcp();
     if (global?.mcpServers?.vibezoo) {
-      const existing = global.mcpServers.vibezoo;
+      const existing = global.mcpServers.vibezoo as any;
       console.log(
-        `[McpConfigService] Global MCP에 vibezoo 등록됨: ${existing.url} (참고 전용 — 프로젝트 설정에도 기록)`,
+        `[McpConfigService] Global MCP에 vibezoo 등록됨: ${existing.command ?? existing.url ?? '?'} (stdio)`,
       );
     } else {
-      console.log('[McpConfigService] Global MCP에 vibezoo 미등록 (프로젝트 설정에 기록)');
+      console.log('[McpConfigService] Global MCP에 vibezoo 미등록');
     }
   }
 }

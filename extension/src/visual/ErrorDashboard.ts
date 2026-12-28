@@ -6,8 +6,23 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { readJsonSafeSync } from '../platform/AtomicFs';
 
 const REGISTRY_PATH = path.join(os.homedir(), '.vibezoo-errors', 'registry.json');
+
+/**
+ * Full 5-entity HTML escaping (S-SEC3): & < > " '
+ * 웹뷰 낸부 스크립트와 동일 구현을 export하여 확장 측/테스트에서 공유한다.
+ */
+export function escapeHtml(str: unknown): string {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export class ErrorDashboard {
   private panel: vscode.WebviewPanel | null = null;
@@ -76,8 +91,8 @@ export class ErrorDashboard {
   private sendData(): void {
     try {
       if (!fs.existsSync(REGISTRY_PATH)) return;
-      const raw = fs.readFileSync(REGISTRY_PATH, 'utf-8');
-      const data = JSON.parse(raw);
+      const data = readJsonSafeSync(REGISTRY_PATH);
+      if (data === null) return;
       this.panel?.webview.postMessage({ type: 'update', data });
     } catch { /* ignore */ }
   }
@@ -140,8 +155,13 @@ export class ErrorDashboard {
   const vscode = acquireVsCodeApi();
 
   function escapeHtml(str) {
-    if (!str) return '';
-    return String(str).replace(/&/g,'&').replace(/</g,'<').replace(/>/g,'>').replace(/"/g,'"');
+    if (str === null || str === undefined) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function render(data) {
