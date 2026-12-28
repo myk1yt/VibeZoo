@@ -73,6 +73,8 @@ On activation the extension waits about 1.5 seconds, then runs `vibezoo.exe inst
 
 If no binary can be found, VibeZoo shows an error notification with an **Install Native Binary** button (same as `VibeZoo: Install Native Binary` in the Command Palette). You can also point at a specific binary with the `vibezoo.binary.path` setting.
 
+`vibezoo install` also creates `%USERPROFILE%\.vibezoo\config.json` on first install — the default settings file for the 6 tools (web search engines, audit patterns, refactor tuning). It is never overwritten by later installs; edit it freely and validate with `vibezoo config validate`. See [User configuration](#user-configuration) below.
+
 On first activation in a workspace, three starter files are created if they do not already exist:
 
 - `.yoloignore`
@@ -103,6 +105,18 @@ Show me any secret findings and functions over the complexity threshold in my un
 Use vz_whiteboard with action="draw" to draw a three-box flow: Browser -> API -> Database.
 Label each arrow with its protocol, then read the canvas back and describe what you see.
 ```
+
+## User configuration
+
+Everything the tools do can be tuned in `%USERPROFILE%\.vibezoo\config.json` (created by `vibezoo install` on first install, with the built-in defaults). The binary only reads this file — delete it to reset everything to defaults.
+
+- `web` — search engines: add your own (`html_scrape` or `json_api` type), override the built-in exa/ddg by reusing their names, and set `search_order` for fallback chains. Placeholders: `{query}`, `{max_results}`, `{env:NAME}` for credentials. Every engine URL still passes the SSRF deny-list.
+- `audit` — extra `secret_patterns` (your own key formats), `entropy_threshold`, complexity thresholds.
+- `code_graph` — additional `exclude` globs and `max_file_bytes` for parsing.
+- `inspect` — default OCR language and explicit `tesseract_path` / `pdftotext_path`.
+- `refactor` — `fuzzy_threshold` and `backup_keep_days` for old-backup cleanup.
+
+Commands: `vibezoo config default` prints the defaults, `vibezoo config validate` checks your file, and `vibezoo doctor` surfaces config problems as warnings. A commented starting point lives at `native/adapters/config.example.json`.
 
 ## Uninstall
 

@@ -1,6 +1,8 @@
 // VibeZoo native -- built-in self-installer implementation (blueprint §7.2-§7.4).
 #include "install/installer.hpp"
 
+#include "../settings.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -362,7 +364,6 @@ ProbeOutcome probe_binary(const std::filesystem::path& exe) {
     }
     return out;
 }
-
 // Step 3: displaced `vibezoo.exe.old.*` binaries go to the Recycle Bin.
 std::size_t sweep_displaced(const std::filesystem::path& bin_dir, bool dry_run) {
     std::size_t count = 0;
@@ -398,6 +399,35 @@ struct FileOpResult {
     bool changed = false;
     std::size_t item_count = 0;
 };
+
+// Create %VIBEZOO_HOME%\config.json with built-in defaults on first install.
+// NEVER overwrites an existing file (user settings survive reinstalls).
+FileOpResult ensure_user_config(bool dry_run) {
+    FileOpResult r;
+    const std::filesystem::path path = platform::vibezoo_home() / L"config.json";
+    r.path = path_to_utf8(path);
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        r.status = "exists";
+        return r;
+    }
+    if (dry_run) {
+        r.status = "dry-run";
+        r.changed = false;
+        return r;
+    }
+    const std::string text = settings::default_config_json().dump(2) + "\n";
+    if (!platform::atomic_write_text(path, text)) {
+        r.status = "error";
+        r.message = "failed to write config.json";
+        return r;
+    }
+    r.status = "written";
+    r.changed = true;
+    r.item_count = 1;
+    return r;
+}
+
 
 // Canonical stdio entry; omits cwd/type, JSON-escapes command only (nlohmann
 // handles escaping, no shell quotes), preserves custom env keys + user keys,
@@ -1222,6 +1252,9 @@ void print_install_human(const ordered_json& report) {
     const ordered_json& modes = report.at("custom_modes");
     std::printf("  custom_modes: %s -> %s\n", string_field(modes, "status").c_str(),
                 string_field(modes, "path").c_str());
+    const ordered_json& user_cfg = report.at("user_config");
+    std::printf("  user_config: %s -> %s\n", string_field(user_cfg, "status").c_str(),
+                string_field(user_cfg, "path").c_str());
     const ordered_json& clean = report.at("clean_project");
     std::printf("  clean_project: %s -> %s\n", string_field(clean, "status").c_str(),
                 string_field(clean, "path").c_str());
@@ -1651,6 +1684,22 @@ int run_install(const InstallOptions& opts) {
     }
 
     // ---- project .roo/mcp.json hygiene (§7.3 rule 8) ----
+    ordered_json user_cfg = ordered_json::object();
+    user_cfg["path"] = nullptr;
+    user_cfg["status"] = "skipped";
+    user_cfg["error"] = nullptr;
+    std::string user_cfg_status = "skipped";
+    {
+        const FileOpResult fr = ensure_user_config(opts.dry_run);
+        user_cfg_status = fr.status;
+        user_cfg["path"] = fr.path;
+        user_cfg["status"] = fr.status;
+        if (fr.status == "error") {
+            user_cfg["error"] = fr.message;
+            errors.push_back("config.json: " + fr.message);
+        }
+    }
+
     ordered_json clean = ordered_json::object();
     clean["path"] = nullptr;
     clean["status"] = "skipped";
@@ -1714,7 +1763,7 @@ int run_install(const InstallOptions& opts) {
     } else {
         const bool changed = bin_status == "installed" || mcp_status == "written" ||
                              modes_status == "written" || clean_status == "cleaned" ||
-                             other_written;
+                             user_cfg_status == "written" || other_written;
         status = changed ? "installed" : "unchanged";
     }
 
@@ -1729,6 +1778,7 @@ int run_install(const InstallOptions& opts) {
     report["probe"] = std::move(probe);
     report["mcp_settings"] = std::move(mcp);
     report["custom_modes"] = std::move(modes);
+    report["user_config"] = std::move(user_cfg);
     report["clean_project"] = std::move(clean);
     report["other_targets"] = std::move(others);
     report["errors"] = errors;
