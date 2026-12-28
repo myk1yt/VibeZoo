@@ -31,6 +31,16 @@ const LEGACY_KEYS = [
 /** 보존 허용 키 (canonical 외 사용자 설정) */
 const PRESERVED_KEYS = ['disabled', 'disabledTools'] as const;
 
+/**
+ * VS Code UI 언어를 바이너리에 전달하기 위한 주입 지점.
+ * extension activation에서 setMcpUiLanguage(vscode.env.language)로 설정한다.
+ * McpConfigService는 vscode API에 의존하지 않도록 모듈 수준 주입을 사용 (테스트 무영향).
+ */
+let uiLanguage = 'en';
+export function setMcpUiLanguage(lang: string | undefined): void {
+  if (typeof lang === 'string' && lang.length > 0) uiLanguage = lang;
+}
+
 export class McpConfigService {
   /**
    * OS별 Zoo Code global MCP 설정 파일 경로 반환.
@@ -249,7 +259,8 @@ export class McpConfigService {
       args: ['serve-stdio'],
       env: {
         VIBEZOO_HOME: home,
-        VIBEZOO_LANG: 'en',
+        // VS Code UI 언어 (바이너리 카탈로그에 없는 언어는 영어 폰백)
+        VIBEZOO_LANG: uiLanguage,
       },
       timeout: 120,
       alwaysAllow: [...VZ_CANONICAL_TOOLS],

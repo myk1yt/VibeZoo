@@ -165,7 +165,12 @@ export class NativeBinaryManager {
       execFile(
         binary,
         args,
-        { timeout: timeoutMs, windowsHide: true, maxBuffer: MAX_BUFFER_BYTES },
+        {
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: MAX_BUFFER_BYTES,
+          env: { ...process.env, VIBEZOO_LANG: vscode.env.language },
+        },
         (err, stdout, stderr) => {
           const code = (err as any)?.code;
           const killed = !!(err as any)?.killed;

@@ -22,7 +22,7 @@ import { ContextIndicator, ExplainLessSuggestor, EmotionalDetector } from './con
 import { NativeBinaryManager } from './native/NativeBinaryManager';
 import { VisualVibePanels } from './visual/VisualVibePanels';
 import { activateErrorCollection, markErrorsAsSeen, resetErrorRegistry } from './flow/ErrorCollection';
-import { McpConfigService } from './mcp/McpConfigService';
+import { McpConfigService, setMcpUiLanguage } from './mcp/McpConfigService';
 import { ensureWorkspaceTemplates } from './platform/TemplateStore';
 import { showFirstRunNotice } from './ui/FirstRunNotice';
 
@@ -44,6 +44,9 @@ let visualPanels: VisualVibePanels;
 // ── Activate ─────────────────────────────────────────────────
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  // VS Code UI 언어를 바이너리 실행 환경에 전달 (doctor/list-tools/MCP 엔트리 공통)
+  setMcpUiLanguage(vscode.env.language);
+
   // ── 중복 활성화 방지 ─────────────────────────────────────
   const extId = context.extension.id; // "local.vibezoo" 등
   if (_activeExtensions.has(extId)) {
