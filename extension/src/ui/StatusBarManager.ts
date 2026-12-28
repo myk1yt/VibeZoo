@@ -165,9 +165,9 @@ export class StatusBarManager {
 
   /** 상태바 텍스트 구성 (네이티브 stdio — 포트 없음) */
   private _composeText(): string {
-    if (this._guardMode === 'active') return '$(zap) VibeZoo Guard';
+    if (this._guardMode === 'active') return '🐾 VibeZoo Guard';
     if (this._guardMode === 'warning') return '$(warning) VibeZoo';
-    let text = '$(zap) VibeZoo';
+    let text = '🐾 VibeZoo';
     if (this._cimActive) {
       text = '$(eye) VibeZoo';
     }

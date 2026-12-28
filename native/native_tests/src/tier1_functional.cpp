@@ -3,6 +3,8 @@
 #include <string>
 
 #include "harness.hpp"
+#include "platform/crypto_hash.hpp"
+#include "vision/ssa_engine.hpp"
 
 namespace {
 
@@ -355,6 +357,58 @@ int main() {
         }
         VZ_CHECK_MSG(ms_ok, "timestamp rendered as epoch ms: " + read_text.substr(0, 300));
         logf("[tier1] whiteboard draw+read: %lld ms\n", sw.elapsed_ms());
+    }
+
+    // ---- vz_whiteboard: canvasRaster screenshot state -> vision block -------
+    {
+        // 64x64 solid red JPEG, base64 data URL (extension canvasRaster shape).
+        vibezoo::vision::RgbImage rgb;
+        rgb.width = 64;
+        rgb.height = 64;
+        rgb.pixels.assign(64u * 64u * 3u, 0);
+        for (std::size_t i = 0; i < 64u * 64u; ++i) rgb.pixels[i * 3] = 255;
+        std::vector<std::uint8_t> jpeg;
+        VZ_CHECK_MSG(vibezoo::vision::encode_jpeg(rgb, 85, jpeg) && !jpeg.empty(),
+                     "64x64 red JPEG encoded");
+        const std::string b64 = vibezoo::crypto::base64_encode(jpeg.data(), jpeg.size());
+        const json state = {{"_source", "canvasState"},
+                            {"type", "screenshot"},
+                            {"image", "data:image/jpeg;base64," + b64},
+                            {"width", 1280},
+                            {"height", 720},
+                            {"timestamp", now_ms}};
+        vztest::write_text(home / ".vibezoo-whiteboard.json", state.dump());
+
+        RpcReply r = vztest::tool_call(s, id++, "vz_whiteboard", {{"action", "read"}});
+        const std::string text = vztest::result_text(r);
+        VZ_CHECK_MSG(!vztest::result_is_error(r), "screenshot read not isError: " + text);
+        VZ_CHECK_MSG(text.find("Canvas: screenshot 1280x720") != std::string::npos,
+                     "screenshot summary: " + text.substr(0, 300));
+        bool has_image_block = false;
+        if (r.ok && r.msg.contains("result") && r.msg["result"].contains("content")) {
+            const json& content = r.msg["result"]["content"];
+            if (content.is_array() && content.size() >= 2) {
+                const json& block = content[1];
+                has_image_block = block.value("type", "") == "image" &&
+                                  block.value("mimeType", "") == "image/jpeg" &&
+                                  block.value("data", "") == b64;
+            }
+        }
+        VZ_CHECK_MSG(has_image_block, "read returns an image content block with the jpeg payload");
+
+        RpcReply r_no = vztest::tool_call(s, id++, "vz_whiteboard",
+                                          {{"action", "read"}, {"include_image", false}});
+        const std::string text_no = vztest::result_text(r_no);
+        bool text_only = false;
+        if (r_no.ok && r_no.msg.contains("result") && r_no.msg["result"].contains("content")) {
+            const json& content_no = r_no.msg["result"]["content"];
+            text_only = content_no.is_array() && content_no.size() == 1;
+        }
+        VZ_CHECK_MSG(!vztest::result_is_error(r_no) && text_only,
+                     "include_image=false returns text only");
+        VZ_CHECK_MSG(text_no.find("Canvas: screenshot 1280x720") != std::string::npos,
+                     "include_image=false keeps the text summary: " + text_no.substr(0, 300));
+        logf("[tier1] whiteboard screenshot read: %lld ms\n", sw.elapsed_ms());
     }
 
     // ---- vz_inspect_file: analyze PNG -------------------------------------

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- VibeZoo paw print: main pad + four toe beans -->
+  <g fill="#4EC9FF">
+    <!-- toe beans -->
+    <ellipse cx="34" cy="42" rx="10" ry="13" transform="rotate(-18 34 42)"/>
+    <ellipse cx="56" cy="30" rx="10" ry="14"/>
+    <ellipse cx="78" cy="30" rx="10" ry="14"/>
+    <ellipse cx="100" cy="42" rx="10" ry="13" transform="rotate(18 100 42)"/>
+    <!-- main pad -->
+    <path d="M64 58 C 44 58, 28 74, 28 92 C 28 106, 42 114, 64 114 C 86 114, 100 106, 100 92 C 100 74, 84 58, 64 58 Z"/>
+  </g>
+</svg>

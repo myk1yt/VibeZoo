@@ -20,6 +20,7 @@
 #include "install/installer.hpp"
 #include "mcp/mcp_stdio.hpp"
 #include "mcp/tool_schemas.hpp"
+#include "platform/crypto_hash.hpp"
 #include "platform/platform.hpp"
 #include "platform/process.hpp"
 #include "settings.hpp"
@@ -1363,6 +1364,69 @@ void suite_whiteboard(const std::filesystem::path& root) {
         const ToolResult r = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ctx);
         VZ_CHECK_MSG(!r.is_error && r.text.find("no drawing commands") != std::string::npos,
                      "non-array commands read cleanly: " + r.text.substr(0, 160));
+    }
+
+    // Raster snapshot state (extension canvasRaster shape): read returns the
+    // image as a vision content block with the data URL's mime type.
+    {
+        vibezoo::vision::RgbImage rgb;
+        rgb.width = 64;
+        rgb.height = 64;
+        rgb.pixels.assign(64u * 64u * 3u, 0);
+        for (std::size_t i = 0; i < 64u * 64u; ++i) rgb.pixels[i * 3] = 255;
+        std::vector<std::uint8_t> jpeg;
+        VZ_CHECK(vibezoo::vision::encode_jpeg(rgb, 85, jpeg) && !jpeg.empty());
+        const std::string b64 = vibezoo::crypto::base64_encode(jpeg.data(), jpeg.size());
+        vibezoo::storage::ipc::ordered_json state =
+            vibezoo::storage::ipc::ordered_json::object();
+        state["_source"] = "canvasState";
+        state["type"] = "screenshot";
+        state["image"] = "data:image/jpeg;base64," + b64;
+        state["width"] = 640;
+        state["height"] = 480;
+        state["timestamp"] = 1700000000000LL;
+        VZ_CHECK(vibezoo::storage::ipc::write_json_file(
+            vibezoo::storage::ipc::whiteboard_path(), state));
+        const ToolResult shot = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ctx);
+        VZ_CHECK_MSG(!shot.is_error, "screenshot state read ok: " + shot.text.substr(0, 200));
+        VZ_CHECK_MSG(shot.text.find("Canvas: screenshot 640x480") != std::string::npos,
+                     "screenshot summary line: " + shot.text.substr(0, 240));
+        VZ_CHECK_MSG(shot.image_base64.has_value(), "screenshot read attaches image block");
+        VZ_CHECK_MSG(shot.image_mime == "image/jpeg",
+                     "jpeg mime from data URL: " + shot.image_mime);
+        if (shot.image_base64) {
+            VZ_CHECK_MSG(*shot.image_base64 == b64,
+                         "image_base64 is the prefix-stripped payload");
+            VZ_CHECK_MSG(shot.image_base64->size() <= 3584u * 1024u,
+                         "inline image is under the 3.5 MiB cap");
+        }
+
+        const ToolResult no_img = vibezoo::tools::handle_whiteboard(
+            {{"action", "read"}, {"include_image", false}}, ctx);
+        VZ_CHECK_MSG(!no_img.is_error && !no_img.image_base64.has_value(),
+                     "include_image=false returns text only");
+        VZ_CHECK_MSG(no_img.text.find("include_image=false") != std::string::npos,
+                     "include_image=false is explained in text");
+
+        // PNG data URL keeps its declared mime.
+        state["image"] = "data:image/png;base64,QUJD";
+        VZ_CHECK(vibezoo::storage::ipc::write_json_file(
+            vibezoo::storage::ipc::whiteboard_path(), state));
+        const ToolResult png = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ctx);
+        VZ_CHECK_MSG(png.image_base64.has_value() && png.image_mime == "image/png" &&
+                         *png.image_base64 == "QUJD",
+                     "png data URL -> image/png + stripped payload");
+
+        // Oversized base64 is omitted from the image block with a text note.
+        state["image"] = "data:image/jpeg;base64," + std::string(3584u * 1024u + 4u, 'A');
+        VZ_CHECK(vibezoo::storage::ipc::write_json_file(
+            vibezoo::storage::ipc::whiteboard_path(), state));
+        const ToolResult big = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ctx);
+        VZ_CHECK_MSG(!big.image_base64.has_value(), "oversized image block omitted");
+        VZ_CHECK_MSG(big.text.find("exceeds the 3.5 MiB inline cap") != std::string::npos,
+                     "oversized omission explained: " + big.text.substr(0, 240));
+        VZ_CHECK_MSG(big.text.find("Canvas: screenshot 640x480") != std::string::npos,
+                     "oversized read still returns the text summary");
     }
 }
 

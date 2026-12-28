@@ -12,6 +12,7 @@
 #include <ctime>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,9 @@ using json = mcp::json;
 using ordered_json = storage::ipc::ordered_json;
 
 constexpr std::size_t kMaxDrawCommands = 1000;
+// Inline image budget: base64 payloads above 3.5 MiB are dropped from the
+// read response (the MCP envelope itself is capped at 4 MiB / Zoo Code 10 MiB).
+constexpr std::size_t kMaxInlineImageBase64Bytes = 3584 * 1024;
 
 std::string format_str(const char* fmt, ...) {
     char buf[512];
@@ -606,8 +610,20 @@ void append_spatial_analysis(const std::vector<ShapeInfo>& shapes, std::string& 
     md += "- Hierarchy: size primary elements at least 1.5x larger than secondary ones.\n";
 }
 
+bool is_base64_payload(std::string_view s) {
+    if (s.empty()) return false;
+    for (const char c : s) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' ||
+                        c == '\n' || c == '\r';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 mcp::ToolResult handle_read(const json& args) {
     const bool analyze = arg_bool(args, "analyze", false);
+    const bool include_image = arg_bool(args, "include_image", true);
     const auto data = storage::ipc::read_whiteboard();
     if (!data || !data->is_object()) {
         return text_result(
@@ -632,24 +648,56 @@ mcp::ToolResult handle_read(const json& args) {
     if (type == "screenshot" || !image.empty()) {
         const double width = number_field(board, nullptr, "width", 0.0);
         const double height = number_field(board, nullptr, "height", 0.0);
+        const int iw = static_cast<int>(std::lround(width));
+        const int ih = static_cast<int>(std::lround(height));
         md += "- Type: screenshot\n";
-        md += format_str("- Resolution: %dx%d\n", static_cast<int>(std::lround(width)),
-                         static_cast<int>(std::lround(height)));
-        std::string prefix = "data:image/png;base64,";
-        std::size_t payload_len = image.size();
-        const std::size_t comma = image.find(',');
-        if (image.rfind("data:", 0) == 0 && comma != std::string::npos) {
-            prefix = image.substr(0, comma + 1);
-            payload_len = image.size() - comma - 1;
+        md += format_str("- Resolution: %dx%d\n", iw, ih);
+        md += format_str("- Canvas: screenshot %dx%d, updated %lld%s, objects: raster snapshot\n",
+                         iw, ih, static_cast<long long>(timestamp),
+                         timestamp > 0 ? " ms" : "");
+        // Data URL prefix: keep the declared image mime (jpeg/png/...), default png.
+        std::string mime = "image/png";
+        std::string payload = image;
+        if (image.rfind("data:", 0) == 0) {
+            const std::size_t comma = image.find(',');
+            if (comma == std::string::npos) {
+                payload.clear();
+            } else {
+                const std::string header = image.substr(5, comma - 5);
+                const std::size_t semi = header.find(';');
+                const std::string declared =
+                    semi == std::string::npos ? header : header.substr(0, semi);
+                if (declared.rfind("image/", 0) == 0) mime = declared;
+                payload = image.substr(comma + 1);
+            }
         }
-        md += format_str("- Image: %s... (%zu base64 chars, ~%zu bytes)\n", prefix.c_str(),
-                         payload_len, payload_len / 4 * 3);
+        const std::size_t payload_len = payload.size();
+        md += format_str("- Image: %s (%zu base64 chars, ~%zu bytes)\n", mime.c_str(), payload_len,
+                         payload_len / 4 * 3);
         if (analyze) {
             md += "\n#### UX Suggestions\n";
             md += "- Screenshot captured: save it as PNG and call vz_inspect_file(analyze) for "
                   "spatial stats or OCR.\n";
         }
-        return text_result(md);
+        mcp::ToolResult result = text_result(md);
+        if (!include_image) {
+            md += "- Inline image: omitted (include_image=false)\n";
+        } else if (!is_base64_payload(payload)) {
+            md += "- Inline image omitted: image payload is not valid base64\n";
+        } else if (payload_len > kMaxInlineImageBase64Bytes) {
+            md += format_str(
+                "- Inline image omitted: %zu base64 chars exceeds the 3.5 MiB inline cap\n",
+                payload_len);
+        } else if (md.size() + payload_len + 1024 > mcp::kMaxResponseBytes) {
+            md += "- Inline image omitted: response would exceed the 4 MiB MCP cap\n";
+        } else {
+            md += format_str("- Inline image: attached (%s, %zu base64 chars)\n", mime.c_str(),
+                             payload_len);
+            result.image_base64 = std::move(payload);
+            result.image_mime = mime;
+        }
+        result.text = md;
+        return result;
     }
 
     const ordered_json* commands = nullptr;

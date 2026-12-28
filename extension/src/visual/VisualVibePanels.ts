@@ -59,6 +59,10 @@ const WEBVIEW_CSP =
 
 const WATCH_INTERVAL_MS = 500;
 const STATE_DEBOUNCE_MS = 300;
+/** Canvas raster snapshot: JPEG q0.85, longest edge capped at 1280px, 500ms debounce */
+const RASTER_DEBOUNCE_MS = 500;
+const RASTER_MAX_EDGE = 1280;
+const RASTER_JPEG_QUALITY = 0.85;
 const RESIZE_DEBOUNCE_MS = 100;
 const CAPTURE_READ_DELAY_MS = 500;
 const CAPTURE_TIMEOUT_MS = 60000;
@@ -348,8 +352,11 @@ export class VisualVibePanels {
 
     this.whiteboardPanel.webview.onDidReceiveMessage((message) => {
       switch (message.type) {
+        case 'canvasRaster':
+          this.handleCanvasRaster(message.dataUrl, message.width, message.height);
+          break;
         case 'canvasState':
-          this.handleCanvasState(message.commands);
+          // Vector-command state writes are retired: the model reads the raster snapshot.
           break;
         case 'captureScreenshot':
           this.handleCaptureScreenshot();
@@ -367,12 +374,21 @@ export class VisualVibePanels {
     return this.whiteboardPanel;
   }
 
-  /** 사용자 캔버스 상태 저장 (무한 루프 방지를 위해 _source 마커 포함) */
-  private handleCanvasState(commands: DrawCommand[]): void {
+  /**
+   * 캔버스 래스터 스냅샷을 스크린샷 형태 상태로 저장.
+   * _source:"canvasState" 마커로 파일 감시 에코 루프를 차단한다.
+   */
+  private handleCanvasRaster(dataUrl: unknown, width: unknown, height: unknown): void {
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
+    const toDim = (v: unknown): number =>
+      typeof v === 'number' && isFinite(v) && v > 0 ? Math.round(v) : 0;
     const data: WatchFileContent = {
       _source: 'canvasState',
+      type: 'screenshot',
+      image: dataUrl,
+      width: toDim(width),
+      height: toDim(height),
       timestamp: Date.now(),
-      commands,
     };
     try {
       writeJsonAtomicSync(WB_FILE(), data);
@@ -765,6 +781,7 @@ export class VisualVibePanels {
 
   var canvas = new fabric.Canvas('c', {
     isDrawingMode: true,
+    selection: true,
     width: window.innerWidth,
     height: window.innerHeight,
     backgroundColor: '#1e1e1e',
@@ -794,9 +811,42 @@ export class VisualVibePanels {
   }
   var sendStateDebounced = debounce(sendState, ${STATE_DEBOUNCE_MS});
 
-  canvas.on('object:added', sendStateDebounced);
-  canvas.on('object:modified', sendStateDebounced);
-  canvas.on('object:removed', sendStateDebounced);
+  // ── 래스터 스냅샷 (JPEG q0.85, 최장변 ${RASTER_MAX_EDGE}px 상한, 디바운스) ──
+  function rasterMultiplier() {
+    var maxEdge = Math.max(canvas.getWidth(), canvas.getHeight());
+    if (!maxEdge || maxEdge <= ${RASTER_MAX_EDGE}) return 1;
+    return ${RASTER_MAX_EDGE} / maxEdge;
+  }
+  function sendRaster() {
+    if (!vscode) return;
+    var dataUrl = null;
+    try {
+      dataUrl = canvas.toDataURL({
+        format: 'jpeg',
+        quality: ${RASTER_JPEG_QUALITY},
+        multiplier: rasterMultiplier(),
+      });
+    } catch (err) {
+      return;
+    }
+    if (!dataUrl) return;
+    vscode.postMessage({
+      type: 'canvasRaster',
+      dataUrl: dataUrl,
+      width: canvas.getWidth(),
+      height: canvas.getHeight(),
+    });
+  }
+  var sendRasterDebounced = debounce(sendRaster, ${RASTER_DEBOUNCE_MS});
+
+  function notifyCanvasChange() {
+    sendStateDebounced();
+    sendRasterDebounced();
+  }
+
+  canvas.on('object:added', notifyCanvasChange);
+  canvas.on('object:modified', notifyCanvasChange);
+  canvas.on('object:removed', notifyCanvasChange);
 
   // ── 공통 이미지 추가 함수 ──
   function addImageToCanvas(url) {
@@ -805,7 +855,7 @@ export class VisualVibePanels {
       img.scaleToWidth(Math.min(canvas.width * ${IMAGE_SCALE_FACTOR}, ${IMAGE_MAX_WIDTH}));
       canvas.add(img);
       canvas.renderAll();
-      sendStateDebounced();
+      notifyCanvasChange();
     });
   }
 
@@ -944,7 +994,7 @@ export class VisualVibePanels {
     });
     if (needsRender) {
       canvas.renderAll();
-      sendStateDebounced();
+      notifyCanvasChange();
     }
   }
 
@@ -999,7 +1049,7 @@ export class VisualVibePanels {
       case 'draw': canvas.isDrawingMode = true; break;
       case 'rect': canvas.isDrawingMode = false; addRect(); break;
       case 'text': canvas.isDrawingMode = false; addText(); break;
-      case 'select': canvas.isDrawingMode = false; break;
+      case 'select': canvas.isDrawingMode = false; canvas.selection = true; break;
     }
   }
 
@@ -1012,19 +1062,18 @@ export class VisualVibePanels {
   }
 
   function deleteSelected() {
-    var active = canvas.getActiveObject();
-    if (active) {
-      canvas.remove(active);
-      canvas.discardActiveObject();
-      canvas.renderAll();
-      sendStateDebounced();
-    }
+    var actives = canvas.getActiveObjects();
+    if (!actives || actives.length === 0) return;
+    actives.forEach(function(obj) { canvas.remove(obj); });
+    canvas.discardActiveObject();
+    canvas.requestRenderAll();
+    notifyCanvasChange();
   }
 
   function clearAll() {
     canvas.clear();
     canvas.backgroundColor = '#1e1e1e';
-    sendStateDebounced();
+    notifyCanvasChange();
   }
 
   // Delete / Backspace 키
@@ -1038,6 +1087,7 @@ export class VisualVibePanels {
   window.addEventListener('resize', debounce(function() {
     canvas.setWidth(window.innerWidth);
     canvas.setHeight(window.innerHeight);
+    notifyCanvasChange();
   }, ${RESIZE_DEBOUNCE_MS}));
 </script>
 </body></html>`;

@@ -45,7 +45,7 @@ inline constexpr ToolDefinition kToolDefinitions[] = {
     {
         "vz_whiteboard",
         "Bidirectional visual canvas bridge and native screen capture via VS Code IPC.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["draw","read","capture"]},"commands":{"type":"string","default":""},"analyze":{"type":"boolean","default":false},"source":{"type":"string","enum":["screen","dropzone","file"],"default":"screen"}},"required":["action"],"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["draw","read","capture"]},"commands":{"type":"string","default":""},"analyze":{"type":"boolean","default":false},"source":{"type":"string","enum":["screen","dropzone","file"],"default":"screen"},"include_image":{"type":"boolean","default":true}},"required":["action"],"additionalProperties":false})",
         "draw,read,capture",
     },
     {

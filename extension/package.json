@@ -98,7 +98,7 @@
         {
           "id": "vibezoo-sidebar",
           "title": "%viewsContainer.vibezoo-sidebar.title%",
-          "icon": "$(zap)"
+          "icon": "media/paw.svg"
         }
       ]
     },
@@ -266,5 +266,6 @@
   "dependencies": {
     "minimatch": "^10.2.5"
   },
-  "l10n": "./l10n"
+  "l10n": "./l10n",
+  "icon": "media/icon.png"
 }

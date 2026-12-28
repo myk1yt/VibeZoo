@@ -21,20 +21,26 @@ process.env.APPDATA = path.join(SANDBOX, 'AppData', 'Roaming');
 // ── vscode mock (extension modules are compiled against 'vscode') ─────
 let openDialogResult = undefined;
 
+let lastWebviewPanel = null;
+
 function makeWebviewPanel() {
   const messages = [];
-  return {
+  const handlers = [];
+  const panel = {
     messages,
+    handlers,
     webview: {
       html: '',
       postMessage: (m) => { messages.push(m); return Promise.resolve(true); },
       asWebviewUri: (u) => ({ toString: () => `vscode-webview:${u.fsPath}` }),
-      onDidReceiveMessage: () => ({ dispose() {} }),
+      onDidReceiveMessage: (cb) => { handlers.push(cb); return { dispose() {} }; },
     },
     reveal: () => {},
     dispose: () => {},
     onDidDispose: (cb) => ({ dispose() {} }),
   };
+  lastWebviewPanel = panel;
+  return panel;
 }
 
 const vscodeMock = {
@@ -435,6 +441,41 @@ async function main() {
     for (const t of ['polygon', 'rect', 'circle', 'line', 'text', 'arrow', 'freehand', 'clear', 'image']) {
       assert.ok(html.includes(`case '${t}'`), `missing Fabric type handler: ${t}`);
     }
+  });
+
+  await test('VisualVibePanels: canvasRaster writes screenshot-shaped state atomically; canvasState no longer writes', () => {
+    const wbPath = path.join(SANDBOX, '.vibezoo-whiteboard.json');
+    if (fs.existsSync(wbPath)) fs.unlinkSync(wbPath);
+    const panels = new VisualVibePanels();
+    panels.openWhiteboard();
+    const panel = lastWebviewPanel;
+    assert.ok(panel && panel.handlers.length === 1, 'webview message handler registered');
+    const send = panel.handlers[0];
+
+    const jpegUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+    send({ type: 'canvasRaster', dataUrl: jpegUrl, width: 1280, height: 720 });
+
+    assert.ok(fs.existsSync(wbPath), 'state file written');
+    const state = readJson(wbPath);
+    assert.strictEqual(state._source, 'canvasState');
+    assert.strictEqual(state.type, 'screenshot');
+    assert.strictEqual(state.image, jpegUrl);
+    assert.strictEqual(state.width, 1280);
+    assert.strictEqual(state.height, 720);
+    assert.ok(Number.isInteger(state.timestamp) && state.timestamp > 1e12, 'int64 ms timestamp');
+    assert.ok(!('commands' in state), 'state file carries no vector commands');
+    assert.ok(noTempLeftovers(SANDBOX), 'atomic write leaves no temp leftovers');
+
+    // Vector path must no longer touch the state file.
+    const before = fs.readFileSync(wbPath, 'utf-8');
+    send({ type: 'canvasState', commands: [{ type: 'rect', props: { left: 1, top: 1, width: 2, height: 2 } }] });
+    assert.strictEqual(fs.readFileSync(wbPath, 'utf-8'), before, 'canvasState no longer writes the state file');
+
+    const html = panels.whiteboardHtml();
+    assert.ok(html.includes("type: 'canvasRaster'"), 'webview posts canvasRaster');
+    assert.ok(html.includes('toDataURL('), 'webview rasterizes the canvas');
+    assert.ok(html.includes('getActiveObjects'), 'deleteSelected removes all active objects');
+    panels.dispose();
   });
 
   await test('VisualVibePanels: capture is shell-free execFile with env-based path (S-SEC3)', () => {
