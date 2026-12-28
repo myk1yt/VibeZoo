@@ -628,6 +628,28 @@ export class GuardGitManager {
     };
   }
 
+  /**
+   * Self-heal stale 'error' states: the ACL on disk is the ground truth.
+   * enable() historically marked every root 'error' on any exception, which
+   * could leave the UI stuck at Error even though protection was applied.
+   */
+  async reconcileErrors(): Promise<void> {
+    let changed = false;
+    for (const [gitDir, state] of Array.from(this.stateMap.entries())) {
+      if (state !== 'error') continue;
+      try {
+        if (await this.acl.checkProtection(gitDir)) {
+          this.stateMap.set(gitDir, 'active');
+          this.startWatcher(gitDir);
+          changed = true;
+        }
+      } catch {
+        /* still failing — keep 'error' */
+      }
+    }
+    if (changed) this.notifyListeners();
+  }
+
   private notifyListeners(): void {
     const overall = this.computeOverallState();
     const summary = { overall, paths: new Map(this.stateMap) };

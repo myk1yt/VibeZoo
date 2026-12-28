@@ -530,6 +530,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               );
             }
           }
+          // enable()이 과거 예외로 'error'를 남겼어도 ACL 실측으로 회복
+          await guardGit.reconcileErrors();
         }
       } catch (err: any) {
         console.warn('[VibeZoo] Guard.git 활성화 실패 (비치명적):', err);

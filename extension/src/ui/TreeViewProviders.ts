@@ -138,8 +138,7 @@ export class ActiveSubagentsProvider implements vscode.TreeDataProvider<NativeTr
     if (nodes.length === 0) {
       const placeholder = new vscode.TreeItem(vscode.l10n.t('Waiting for VibeZoo...'), vscode.TreeItemCollapsibleState.None);
       placeholder.description = vscode.l10n.t('Native binary status will be displayed here');
-      placeholder.iconPath = undefined;
-      placeholder.label = vscode.l10n.t('$(sync~spin) Waiting for VibeZoo...');
+      placeholder.iconPath = new vscode.ThemeIcon('sync~spin');
       placeholder.tooltip = vscode.l10n.t('VibeZoo Native status and the 6 vz_* tools will be shown here.');
       return Promise.resolve([placeholder as any]);
     }
@@ -170,9 +169,13 @@ class NativeTreeItem extends vscode.TreeItem {
     this.description = node.detail || node.status;
 
     if (node.kind === 'engine') {
-      const statusIcon = this.node.status === 'running' ? '$(check)' : '$(error)';
-      const statusText = this.node.status === 'running' ? 'Connected' : 'Disconnected';
-      this.label = `${statusIcon} ${node.name}`;
+      const running = this.node.status === 'running';
+      this.label = node.name;
+      this.iconPath = new vscode.ThemeIcon(
+        running ? 'check' : 'error',
+        running ? new vscode.ThemeColor('testing.iconPassed') : new vscode.ThemeColor('testing.iconFailed')
+      );
+      const statusText = running ? 'Connected' : 'Disconnected';
       this.description = statusText;
       this.tooltip = new vscode.MarkdownString(
         `**VibeZoo Native (C++20)**\n\nTransport: stdio (zero ports)\nStatus: ${statusText}\nTools: 6 core vz_* tools\n\nClick to run foundation diagnostics.`
@@ -189,10 +192,12 @@ class NativeTreeItem extends vscode.TreeItem {
       const stateLabel = node.status === 'running' ? 'Active'
         : node.status === 'error' ? 'Warning'
         : 'Inactive';
-      const statusIcon = node.status === 'running' ? '$(shield)'
-        : node.status === 'error' ? '$(error)'
-        : '$(circle-slash)';
-      this.label = `${statusIcon} Guard.git`;
+      this.label = 'Guard.git';
+      this.iconPath = new vscode.ThemeIcon(
+        node.status === 'running' ? 'shield'
+        : node.status === 'error' ? 'warning'
+        : 'circle-slash'
+      );
       this.description = node.detail;
       this.tooltip = new vscode.MarkdownString(
         `**Guard.git**\n\nStatus: ${stateLabel}\n.git directory: Protected\n\nClick to toggle Guard.git on/off.`
@@ -206,12 +211,12 @@ class NativeTreeItem extends vscode.TreeItem {
     }
 
     // 개별 vz_* 도구 노드
-    const iconMap: Record<string, string> = {
-      idle: '$(symbol-method)',
-      running: '$(sync~spin)',
-      error: '$(error)',
-    };
-    this.label = `${iconMap[node.status] || '$(symbol-method)'} ${node.name}`;
+    this.label = node.name;
+    this.iconPath = new vscode.ThemeIcon(
+      node.status === 'running' ? 'sync~spin'
+      : node.status === 'error' ? 'error'
+      : 'symbol-method'
+    );
     this.description = (node.actions && node.actions.length > 0)
       ? node.actions.join(', ')
       : (node.detail || '');
