@@ -399,8 +399,28 @@ std::optional<std::string> read_credential_exa_key() {
     }
     std::string out;
     if (cred->CredentialBlob != nullptr && cred->CredentialBlobSize > 0) {
-        // credential blobs are bytes; interpret as UTF-8/ASCII secret text
-        out.assign(reinterpret_cast<const char*>(cred->CredentialBlob), cred->CredentialBlobSize);
+        // cmdkey stores the password as UTF-16LE; CredWrite callers may store
+        // raw bytes. Prefer UTF-16 when the blob looks like wide chars.
+        const auto* bytes = reinterpret_cast<const char*>(cred->CredentialBlob);
+        const DWORD size = cred->CredentialBlobSize;
+        if (size % 2 == 0) {
+            const auto* wide = reinterpret_cast<const wchar_t*>(cred->CredentialBlob);
+            const int wide_len = static_cast<int>(size / sizeof(wchar_t));
+            bool looks_utf16 = wide_len > 0;
+            for (int i = 0; i < wide_len && looks_utf16; ++i) {
+                if (wide[i] > 0x7F) looks_utf16 = false;
+            }
+            if (looks_utf16) {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, wide, wide_len, nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    out.resize(static_cast<std::size_t>(n));
+                    WideCharToMultiByte(CP_UTF8, 0, wide, wide_len, out.data(), n, nullptr, nullptr);
+                }
+            }
+        }
+        if (out.empty()) {
+            out.assign(bytes, size);
+        }
     }
     ::CredFree(cred);
     if (out.empty()) return std::nullopt;
