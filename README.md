@@ -1,15 +1,13 @@
 # VibeZoo
 
-**VibeZoo — the capability layer for Zoo Code: AST-precise refactoring, diff security audits, an AI-shared whiteboard, and .git deletion protection. One native binary, 6 MCP tools, zero daemons.**
-
-VibeZoo는 Zoo Code를 위한 기능 확장 레이어입니다. AST 정밀 리팩토링, diff 보안 감사, AI와 함께 그리는 화이트보드, `.git` 삭제 보호를 네이티브 바이너리 하나(`vibezoo.exe`)와 MCP 도구 6개로 제공하며, 백그라운드 데몬이나 포트를 열지 않습니다.
+**VibeZoo — the capability layer for Zoo Code: AST-precise refactoring, diff security audits, an AI-shared whiteboard that vision models can actually read, and multimodal file inspection. One native binary, 6 MCP tools, zero daemons.**
 
 ## What it is
 
 VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code companion extension.
 
 - The binary is an MCP server over **stdio**. Zoo Code launches it on demand, and every tool call runs in-process. No HTTP server, no port, no background process.
-- The extension wires the binary into Zoo Code on first run, and adds Guard.git, Yocto snapshots, the Error Dashboard, and the Whiteboard panel to VS Code.
+- The extension renders the whiteboard canvas, shows tool status in the sidebar, and keeps the binary, MCP entry, and custom modes current on first run.
 - Zoo Code itself is not modified.
 
 ## What Zoo Code gets
@@ -21,18 +19,17 @@ VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code c
 | `vz_code_graph` | `outline`, `references`, `call_graph`, `dependencies`, `impact` | Before touching a symbol: find where it is defined, who calls it, and the full blast radius of a refactor |
 | `vz_refactor` | `patch`, `rename_symbol` | Apply SEARCH/REPLACE edits across files in one transaction, or rename a symbol with AST precision. `dry_run` defaults to true; every write is backed up and rolled back on failure |
 | `vz_audit` | `file`, `diff` | Before a commit: scan changed lines (or a whole file) for secrets by entropy and flag high-complexity functions |
-| `vz_whiteboard` | `draw`, `read`, `capture` | Ask the AI to sketch an architecture or flow, read the canvas back, or capture the screen into the whiteboard |
-| `vz_inspect_file` | `list_uploads`, `analyze` | Inspect an image, PDF, DOCX, or text file: image SSA statistics, OCR, document text, encoding detection |
+| `vz_whiteboard` | `draw`, `read`, `capture` | Sketch architecture or flows with the AI, read the canvas back as an image, or capture the screen into the whiteboard |
+| `vz_inspect_file` | `list_uploads`, `analyze` | Inspect an image, PDF, DOCX, or text file: image statistics, OCR, document text, encoding detection |
 | `vz_web` | `search`, `fetch` | Look up documentation or fetch a page as stripped Markdown. SSRF-hardened, localhost blocked |
 
 ### VS Code companion features
 
-- **Guard.git**: watches the `.git` directory and blocks deletion or tampering while the AI works. Integrity checks run on a schedule; see the `vibezoo.guard.*` settings.
+- **Whiteboard panel**: pen, shapes, text, and image paste on a Fabric.js canvas. The canvas is rasterized to a lossless PNG and `vz_whiteboard(action="read")` saves it to `~/.vibezoo/whiteboard/latest.png` and returns the path, so vision models open the image directly and read your handwriting.
+- **Tools & Status sidebar**: one view listing the native engine, the 6 `vz_*` tools, and their live state.
 - **Yocto snapshot rewind**: saves a snapshot of changed files under `~/.zoo-code/yocto` on save. `VibeZoo: Instant Rewind` (`Ctrl+Shift+Z`) restores them.
-- **6 custom modes**: Orchestrator + Crow, Project Research, Architect, Code, Debug, and Ask. `vibezoo install --tools zoo-code` merges them into Zoo Code's `custom_modes.yaml` with VibeZoo tool priority enabled.
 - **Error Dashboard**: collects MCP tool failures into `~/.vibezoo-errors/registry.json` and shows them in a webview panel (`VibeZoo: Open Error Dashboard`).
-- **Whiteboard and UI Preview panels**: the canvas that `vz_whiteboard` draws on, plus a live UI preview panel.
-- **Sidebar views**: Active Subagents, YOLO History, and Session Resume.
+- **6 custom modes**: Orchestrator + Crow, Project Research, Architect, Code, Debug, and Ask. `vibezoo install --tools zoo-code` merges them into Zoo Code's `custom_modes.yaml` with VibeZoo tool priority enabled.
 
 ## Requirements
 
@@ -43,37 +40,47 @@ VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code c
 | git | Recommended on `PATH`. `vz_audit(action="diff")` and `vz_code_graph(git_diff=true)` use it |
 | tesseract | Optional, on `PATH`. OCR for `vz_inspect_file`; skipped when missing |
 | pdftotext | Optional, on `PATH` (Poppler). PDF text extraction; skipped when missing |
-| EXA_API_KEY | Optional. Exa web search key for `vz_web`; without it `vz_web` falls back to DuckDuckGo |
+| EXA_API_KEY | Optional. Exa web search key for `vz_web` — an environment variable or a Windows Credential Manager entry named `VibeZoo:EXA_API_KEY`. Without it, `vz_web` falls back to DuckDuckGo |
 
 macOS and Linux are not supported in v0.17. The extension declares `"os": ["win32"]` so it will not install on other platforms.
 
 ## Install
 
-### Option A: VS Code Marketplace
+There is no Marketplace listing. Install from the GitHub release in one of two ways.
 
-Install **VibeZoo** from the Extensions view (`Ctrl+Shift+X`). The `win32-x64` package bundles `bin/vibezoo.exe`, so nothing else needs to be downloaded. Restart VS Code when the install finishes.
+### Option A: let Zoo Code install it (recommended)
 
-### Option B: Manual
+Paste this into a Zoo Code chat:
 
-1. Download `vibezoo.exe` from the GitHub releases page, or copy `native/build/vibezoo.exe` from a local build.
-2. Register the binary with Zoo Code:
+```text
+Install VibeZoo for me:
+1. Download the latest vibezoo.exe from https://github.com/myk1yt/VibeZoo/releases/latest
+2. Run it once with: vibezoo.exe install --tools zoo-code
+3. Download the latest vibezoo-win32-x64-0.17.0.vsix from the same release
+4. Run: code --install-extension vibezoo-win32-x64-0.17.0.vsix
+5. When both succeed, tell me to reload the VS Code window.
+```
+
+### Option B: manual
+
+1. Download `vibezoo-win32-x64-0.17.0.vsix` and `vibezoo.exe` from the [latest release](https://github.com/myk1yt/VibeZoo/releases/latest).
+2. Install the extension:
    ```powershell
-   .\vibezoo.exe install --tools zoo-code
+   code --install-extension vibezoo-win32-x64-0.17.0.vsix
    ```
-   This copies the binary to `%USERPROFILE%\.vibezoo\bin\vibezoo.exe`, adds the `vibezoo` MCP server to Zoo Code's global `mcp_settings.json` (stdio, `serve-stdio`, the 6 tools in `alwaysAllow`), merges the 6 custom modes into `custom_modes.yaml`, and removes stale VibeZoo entries from project `.roo/mcp.json` files.
-3. Restart VS Code.
-4. Install the extension from the Marketplace, or from a local VSIX:
-   ```powershell
-   code --install-extension vibezoo-0.17.0-win32-x64.vsix
-   ```
+3. Restart VS Code. On activation the extension runs `vibezoo.exe install --tools zoo-code --json`, which copies the bundled binary to `%USERPROFILE%\.vibezoo\bin\vibezoo.exe`, registers the `vibezoo` MCP server in Zoo Code's global `mcp_settings.json` (stdio, `serve-stdio`, the 6 tools in `alwaysAllow`), and merges the 6 custom modes into `custom_modes.yaml`.
+
+If you prefer to install without the extension, download `vibezoo.exe` alone and run:
+
+```powershell
+.\vibezoo.exe install --tools zoo-code
+```
 
 ### First run
 
-On activation the extension waits about 1.5 seconds, then runs `vibezoo.exe install --tools zoo-code --json` so the binary, MCP entry, and modes stay current. The "VibeZoo ready" notification appears only when that succeeds.
+The "VibeZoo ready" notification appears only when the first-run install succeeds. If no binary can be found, VibeZoo shows an error notification with an **Install Native Binary** button (same as `VibeZoo: Install Native Binary` in the Command Palette). You can also point at a specific binary with the `vibezoo.binary.path` setting.
 
-If no binary can be found, VibeZoo shows an error notification with an **Install Native Binary** button (same as `VibeZoo: Install Native Binary` in the Command Palette). You can also point at a specific binary with the `vibezoo.binary.path` setting.
-
-`vibezoo install` also creates `%USERPROFILE%\.vibezoo\config.json` on first install — the default settings file for the 6 tools (web search engines, audit patterns, refactor tuning). It is never overwritten by later installs; edit it freely and validate with `vibezoo config validate`. See [User configuration](#user-configuration) below.
+`vibezoo install` creates `%USERPROFILE%\.vibezoo\config.json` on first install — the user settings file for the 6 tools (web search engines, audit patterns, refactor tuning). It is never overwritten by later installs; edit it freely and validate with `vibezoo config validate`. See [User configuration](#user-configuration) below.
 
 On first activation in a workspace, three starter files are created if they do not already exist:
 
@@ -99,11 +106,19 @@ Run vz_audit with action="diff" and base_ref="HEAD".
 Show me any secret findings and functions over the complexity threshold in my uncommitted changes.
 ```
 
-**3. Draw on the whiteboard**
+**3. Sketch on the whiteboard and iterate visually**
 
 ```text
-Use vz_whiteboard with action="draw" to draw a three-box flow: Browser -> API -> Database.
-Label each arrow with its protocol, then read the canvas back and describe what you see.
+Open the whiteboard (vz_whiteboard action="capture" source="dropzone" or the VibeZoo panel),
+draw a three-box flow with action="draw": Browser -> API -> Database, then call action="read"
+and open the Image file it returns. Tell me what the diagram says and what to fix.
+```
+
+**4. Read my handwriting**
+
+```text
+I drew on the VibeZoo whiteboard. Call vz_whiteboard with action="read",
+open the Image file path in the response, and transcribe what I wrote.
 ```
 
 ## User configuration
@@ -116,7 +131,7 @@ Everything the tools do can be tuned in `%USERPROFILE%\.vibezoo\config.json` (cr
 - `inspect` — default OCR language and explicit `tesseract_path` / `pdftotext_path`.
 - `refactor` — `fuzzy_threshold` and `backup_keep_days` for old-backup cleanup.
 
-Commands: `vibezoo config default` prints the defaults, `vibezoo config validate` checks your file, and `vibezoo doctor` surfaces config problems as warnings. A commented starting point lives at `native/adapters/config.example.json`.
+Commands: `vibezoo --help` shows every command, `vibezoo config default` prints the defaults, `vibezoo config validate` checks your file, and `vibezoo doctor` surfaces config problems as warnings. A commented starting point lives at `native/adapters/config.example.json`.
 
 ## Uninstall
 
@@ -126,7 +141,7 @@ Commands: `vibezoo config default` prints the defaults, `vibezoo config validate
    ```
    This removes the `vibezoo` entry from Zoo Code's `mcp_settings.json` and the six VibeZoo custom modes from `custom_modes.yaml` (backups are kept next to each file). The `vibezoo.exe` copy in `%USERPROFILE%\.vibezoo\bin` is left in place; delete that folder if you no longer need it.
 2. Uninstall the **VibeZoo** extension from the Extensions view in VS Code.
-3. Optional cleanup: delete `%USERPROFILE%\.zoo-code\yocto` (snapshots) and `%USERPROFILE%\.vibezoo-errors` (error registry), and remove the `.yoloignore` and `.zoo` starter files from your projects.
+3. Optional cleanup: delete `%USERPROFILE%\.zoo-code\yocto` (snapshots), `%USERPROFILE%\.vibezoo-errors` (error registry), and `%USERPROFILE%\.vibezoo`, and remove the `.yoloignore` and `.zoo` starter files from your projects.
 
 ## Troubleshooting
 
@@ -139,7 +154,7 @@ Run `VibeZoo: Install Native Binary` from the Command Palette, or set `vibezoo.b
 vibezoo.exe doctor --json
 ```
 
-The report covers the binary, install location, MCP settings, custom modes, workspace `.zoo/config.json`, optional tools, and network. `VibeZoo: Self Check` in VS Code shows the same picture from inside the editor.
+The report covers the binary, install location, MCP settings, custom modes, workspace `.zoo/config.json`, user `config.json`, optional tools, and network. `VibeZoo: Self Check` in VS Code shows the same picture from inside the editor.
 
 **`vz_web` fails behind a corporate proxy**
 Set the proxy before starting VS Code:
@@ -153,8 +168,8 @@ The variable accepts `http://host:port` and `http://user:pass@host:port`. Withou
 **OCR or PDF text extraction returns nothing**
 Install `tesseract` and/or `pdftotext` (Poppler) and put them on `PATH`. Both are optional; everything else in `vz_inspect_file` works without them.
 
-**Do I need Semble?**
-No. VibeZoo v0.17 is self-contained: one binary, six MCP tools, no external indexer or search service.
+**The model says the whiteboard is empty or unreadable**
+The whiteboard state lives in `~/.vibezoo-whiteboard.json`, written by the extension panel (raster) or by `vz_whiteboard` itself. Open the VibeZoo whiteboard panel in VS Code so the extension loads, draw something, then call `vz_whiteboard(action="read")` again. The response's `Image file:` line points to a PNG that vision models can open directly.
 
 **A stale `vibezoo` entry in a project `.roo/mcp.json` shadows the global config**
 Both `vibezoo.exe install --tools zoo-code` and the extension remove VibeZoo entries from project `.roo/mcp.json`. If you manage that file by hand, delete the `vibezoo` server object.
@@ -162,14 +177,19 @@ Both `vibezoo.exe install --tools zoo-code` and the extension remove VibeZoo ent
 ## For contributors
 
 ```powershell
+# Native binary (CMake, C++20, MSVC)
+tools\build_native.bat build   # build
+tools\build_native.bat test    # ctest (build first; this only runs tests)
+
+# Extension
 cd extension
 npm install
 npm run compile
 npm test
-npm run package:win32-x64   # copies native/build/vibezoo.exe into bin/ and builds a win32-x64 VSIX
+npm run package:win32-x64   # copies native/build/vibezoo.exe into bin/ and builds the VSIX
 ```
 
-The native project lives in `native/` (CMake, C++20). Vendored third-party licenses are listed in [native/third_party/README.md](native/third_party/README.md).
+Vendored third-party licenses are listed in [native/third_party/README.md](native/third_party/README.md).
 
 ## License
 
