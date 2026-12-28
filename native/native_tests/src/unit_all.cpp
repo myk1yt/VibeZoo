@@ -9,6 +9,7 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <windows.h>
@@ -591,6 +592,92 @@ void suite_code_graph(const std::filesystem::path& root) {
     VZ_CHECK_MSG(tr.text.find("firstLine") != std::string::npos, "handler outline firstLine");
     VZ_CHECK_MSG(tr.text.find("L2-4") != std::string::npos,
                  "handler outline exact range L2-4: " + tr.text.substr(0, 400));
+
+    const auto python = dir / "verify_shape.py";
+    vztest::write_text(python,
+                       "#!/usr/bin/env python3\n"
+                       "\"\"\"Regression fixture.\"\"\"\n"
+                       "import sys\n"
+                       "\n"
+                       "def sha256(path):\n"
+                       "    return path\n"
+                       "\n"
+                       "def source_for(rel):\n"
+                       "    return rel\n"
+                       "\n"
+                       "def parse_manifest(path):\n"
+                       "    return path\n"
+                       "\n"
+                       "def main(argv):\n"
+                       "    def check(name, ok, detail=\"\"):\n"
+                       "        return name\n"
+                       "    return check(str(len(argv))) + str(sha256(\"x\"))\n"
+                       "\n"
+                       "if __name__ == \"__main__\":\n"
+                       "    sys.exit(main(sys.argv))\n");
+    const auto python_entries = engine.outline(python);
+    VZ_CHECK_MSG(python_entries.size() == 5,
+                 "python outline lists four module functions and one nested function: " +
+                     std::to_string(python_entries.size()));
+    const auto python_name = [&](std::string_view name) {
+        return std::find_if(python_entries.begin(), python_entries.end(), [&](const auto& entry) {
+            return entry.name == name;
+        });
+    };
+    for (const auto& [name, start, end] :
+         std::vector<std::tuple<std::string, std::size_t, std::size_t>>{
+             {"sha256", 5, 6}, {"source_for", 8, 9}, {"parse_manifest", 11, 12},
+             {"main", 14, 17}, {"check", 15, 16}}) {
+        const auto found = python_name(name);
+        VZ_CHECK_MSG(found != python_entries.end(), "python outline contains " + name);
+        if (found != python_entries.end()) {
+            VZ_CHECK_MSG(found->start_line == start && found->end_line == end,
+                         "python outline range for " + name + ": " +
+                             std::to_string(found->start_line) + "-" +
+                             std::to_string(found->end_line));
+            VZ_CHECK_MSG(found->signature.starts_with("def " + name),
+                         "python outline signature for " + name + ": " + found->signature);
+        }
+    }
+    VZ_CHECK_MSG(std::none_of(python_entries.begin(), python_entries.end(),
+                             [](const auto& entry) { return entry.kind == "namespace"; }),
+                 "python outline never synthesizes a namespace from a function name");
+    const auto python_outline = vibezoo::tools::handle_code_graph(
+        {{"action", "outline"}, {"target_path", python.string()}, {"max_tokens", 4000}}, ctx);
+    VZ_CHECK_MSG(!python_outline.is_error && python_outline.text.find("namespace") == std::string::npos &&
+                     python_outline.text.find("`check` L15-16") != std::string::npos,
+                 "python handler outline includes nested check with exact range: " + python_outline.text);
+
+    vztest::write_text(dir / "single.ts",
+                       "export function helper(): number { return 1; }\n"
+                       "export function mainEntry(): number { return helper(); }\n");
+    vztest::write_text(dir / "sibling.ts",
+                       "export function siblingOnly(): number { return 2; }\n");
+    const auto single_graph = vibezoo::tools::handle_code_graph(
+        {{"action", "call_graph"}, {"target_path", (dir / "single.ts").string()},
+         {"depth", 2}, {"max_tokens", 4000}},
+        ctx);
+    VZ_CHECK_MSG(!single_graph.is_error && single_graph.text.find("Files scanned: 1") != std::string::npos &&
+                     single_graph.text.find("`mainEntry` -> `helper`") != std::string::npos &&
+                     single_graph.text.find("siblingOnly") == std::string::npos &&
+                     single_graph.text.find("firstLine") == std::string::npos,
+                 "single-file call_graph confines scan and prints caller -> callee: " + single_graph.text);
+    const auto dead_heading = single_graph.text.find("### Unreferenced functions");
+    const auto files_line = single_graph.text.find("Files scanned:");
+    const std::string dead = dead_heading == std::string::npos || files_line == std::string::npos
+                                 ? std::string{}
+                                 : single_graph.text.substr(dead_heading, files_line - dead_heading);
+    VZ_CHECK_MSG(dead.find("`mainEntry`") != std::string::npos && dead.find("`helper`") == std::string::npos,
+                 "single-file unreferenced list contains only in-file unreferenced functions: " + dead);
+
+    const auto python_graph = vibezoo::tools::handle_code_graph(
+        {{"action", "call_graph"}, {"target_path", python.string()},
+         {"depth", 2}, {"max_tokens", 4000}},
+        ctx);
+    VZ_CHECK_MSG(!python_graph.is_error && python_graph.text.find("Files scanned: 1") != std::string::npos &&
+                     python_graph.text.find("`main` -> `sha256`") != std::string::npos &&
+                     python_graph.text.find("`sha256` -> `main`") == std::string::npos,
+                 "python module calls do not leak into the first function scope: " + python_graph.text);
 
     {
         const std::filesystem::path config_home = root / "code_graph_config_home";
@@ -1223,6 +1310,12 @@ void suite_whiteboard(const std::filesystem::path& root) {
         {{"action", "draw"}, {"commands", commands.dump()}}, ctx);
     VZ_CHECK_MSG(!draw.is_error, "9-type draw accepted: " + draw.text.substr(0, 300));
     VZ_CHECK_MSG(draw.text.find("Commands: 9") != std::string::npos, "9 commands counted");
+    const std::string whiteboard_action =
+        "Action: open requested (signal written to ~/.vibezoo-whiteboard-action.json; the "
+        "VibeZoo VS Code extension renders it)";
+    VZ_CHECK_MSG(draw.text.find(whiteboard_action) != std::string::npos,
+                 "draw success explains that the extension renders the signal: " + draw.text);
+    VZ_CHECK_MSG(whiteboard_action.size() < 200, "whiteboard action message stays under 200 chars");
 
     const ToolResult read = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ctx);
     VZ_CHECK_MSG(!read.is_error, "read after draw");

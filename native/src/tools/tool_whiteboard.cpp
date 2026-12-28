@@ -292,7 +292,8 @@ mcp::ToolResult handle_draw(const json& args) {
     }
     md += "\n- Canvas: ~/.vibezoo-whiteboard.json (_source=mcp, timestamp=" +
           std::to_string(canvas.timestamp) + ")\n";
-    md += "- Action: open (VibeZoo Whiteboard) via ~/.vibezoo-whiteboard-action.json\n";
+    md += "- Action: open requested (signal written to ~/.vibezoo-whiteboard-action.json; the "
+          "VibeZoo VS Code extension renders it)\n";
     return text_result(md);
 }
 
@@ -754,7 +755,8 @@ mcp::ToolResult capture_screen(bool analyze) {
     md += format_str("- PNG: %zu bytes (%zu base64 chars)\n", png.size(),
                      shot.image_base64.size());
     md += "- Saved: ~/.vibezoo-whiteboard.json (type=screenshot, _source=mcp)\n";
-    md += "- Action: open (VibeZoo Whiteboard)\n";
+    md += "- Action: open requested (signal written to ~/.vibezoo-whiteboard-action.json; the "
+          "VibeZoo VS Code extension renders it)\n";
     if (analyze) {
         std::string error;
         const std::string report = build_screenshot_analysis_impl(png, error);

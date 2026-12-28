@@ -486,14 +486,20 @@ mcp::ToolResult run(const mcp::json& args, mcp::ServerContext& ctx) {
     const auto root = resolve_workspace_root(target.empty() ? std::nullopt
                                                              : std::optional<std::string>(target));
     const auto& configured = settings::instance().code_graph;
+    bool target_is_file = false;
+    if (!target.empty()) {
+        const fs::path confined = confine_to_directory(root, platform::path_from_utf8(target));
+        std::error_code ec;
+        target_is_file = fs::is_regular_file(platform::path_for_io(confined), ec);
+    }
     std::size_t skipped_oversized = 0;
     ast::WalkOptions walk_options;
     walk_options.exclude = configured.exclude;
     walk_options.max_file_bytes = configured.max_file_bytes;
     walk_options.skipped_oversized = &skipped_oversized;
     auto files = target_files(root, target, walk_options);
-    if (action == "dependencies" || action == "call_graph" || action == "impact") {
-        // These actions need the whole import/call graph.
+    if (action == "dependencies" || action == "impact" ||
+        (action == "call_graph" && !target_is_file)) {
         files = ast::walk_workspace(root, "", true, {}, &walk_options);
     }
     std::string text;

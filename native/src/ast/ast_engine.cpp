@@ -169,8 +169,7 @@ TSNode find_declared_name(TSNode node) {
                             "template_function", "struct_declarator", "array_declarator"})) {
             if (TSNode name = find_declarator_name(child); !ts_node_is_null(name)) return name;
         }
-        if (type_in(child, {"template_declaration", "function_definition", "declaration",
-                            "class_specifier", "struct_specifier"})) {
+        if (type_in(child, {"template_declaration", "decorated_definition"})) {
             if (TSNode name = find_declared_name(child); !ts_node_is_null(name)) return name;
         }
     }
@@ -215,6 +214,7 @@ constexpr std::initializer_list<std::string_view> kScopeTypes = {
 };
 
 std::string scope_name_of(TSNode scope, std::string_view source) {
+    if (node_type(scope) == "module") return {};
     if (type_in(scope, {"lexical_declaration", "variable_declaration"})) {
         for (TSNode n = ts_node_named_child(scope, 0); !ts_node_is_null(n);
              n = ts_node_next_named_sibling(n)) {
@@ -279,7 +279,8 @@ std::string signature_of(TSNode node, std::string_view source) {
         if (brace != std::string_view::npos) end = brace;
         if (newline != std::string_view::npos && newline < end) end = newline;
     }
-    while (end > start && (source[end - 1] == ' ' || source[end - 1] == '\t' || source[end - 1] == '\r')) --end;
+    while (end > start && (source[end - 1] == ' ' || source[end - 1] == '\t' ||
+                           source[end - 1] == '\r' || source[end - 1] == '\n')) --end;
     return std::string(source.substr(start, end - start));
 }
 
@@ -317,7 +318,7 @@ void collect_outline(TSNode node, std::string_view source, std::vector<OutlineEn
         return;
     }
     if (type_in(node, kFunctionTypes) || type_in(node, kClassTypes) ||
-        type_in(node, {"type_alias_declaration", "type_item", "namespace_definition", "module",
+        type_in(node, {"type_alias_declaration", "type_item", "namespace_definition",
                        "enum_declaration", "enum_item"})) {
         TSNode name = find_declared_name(node);
         if (!ts_node_is_null(name)) {
@@ -334,7 +335,7 @@ void collect_outline(TSNode node, std::string_view source, std::vector<OutlineEn
             e.end_line = end_line_inclusive(node);
             e.signature = signature_of(node, source);
             out.push_back(std::move(e));
-            return;
+            if (t != "function_definition" || node_type(child_by_name(node, "body")) != "block") return;
         }
     }
     const std::uint32_t count = ts_node_named_child_count(node);
