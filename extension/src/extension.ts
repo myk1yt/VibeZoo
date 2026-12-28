@@ -2,7 +2,7 @@
 // Zoo Code 소스 코드를 전혀 수정하지 않는 독립 동반자 확장.
 // Native C++20 단일 바이너리(vibezoo.exe) 기준으로 재구성 (§8.3):
 //   - eager activate() < 25ms: StatusBar + NativeBinaryManager(동기 서브프로세스 0) + 명령/트리 등록
-//   - deferred 1500ms: ensureInstalledAndConfigured, Guard.git, VisualVibePanels, ErrorCollection
+//   - deferred 1500ms: ensureInstalledAndConfigured, VisualVibePanels, ErrorCollection
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -15,8 +15,7 @@ import { activateProjectDetector } from './flow/ProjectDetector';
 import { ProjectTreeScanner } from './flow/ProjectTreeScanner';
 import { YoctoManager } from './safety/YoctoManager';
 import { ConfigService } from './config/ConfigService';
-import { GuardGitManager } from './safety/GuardGitManager';
-import { setGuardGitManager, setReinstallBinaryFn, SelfChecker } from './safety/SelfCheck';
+import { setReinstallBinaryFn, SelfChecker } from './safety/SelfCheck';
 import { GitStashManager } from './safety/GitStashManager';
 import { ContextIndicator, ExplainLessSuggestor, EmotionalDetector } from './context/ContextIntelligence';
 import { NativeBinaryManager } from './native/NativeBinaryManager';
@@ -33,7 +32,6 @@ let statusBar: StatusBarManager;
 let yocto: YoctoManager | undefined;
 let gitStash: GitStashManager | undefined;
 let yoloSafetyInitialized = false;
-let guardGit: GuardGitManager | undefined;
 let treeScanner: ProjectTreeScanner;
 let contextIndicator: ContextIndicator;
 let explainLess: ExplainLessSuggestor;
@@ -102,24 +100,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // ── TreeView Providers ──────────────────────────────────
   const subagentsProvider = new ActiveSubagentsProvider();
   subagentsProvider.setNativeBinaryManager(nativeBinaryManager);
-  // Guard 노드는 항상 표시 (기본 OFF — 클릭 시 lazy 활성화)
-  subagentsProvider.setGuardGitStatus('inactive');
-
-  /** GuardGitManager lazy 생성 (기본 OFF 상태에서 클릭으로 켤 때 사용) */
-  const ensureGuardGit = async (): Promise<GuardGitManager | undefined> => {
-    if (guardGit) return guardGit;
-    await vscode.workspace
-      .getConfiguration('vibezoo')
-      .update('guard.enabled', true, vscode.ConfigurationTarget.Global);
-    guardGit = new GuardGitManager();
-    guardGit.bindStatusBar(statusBar);
-    setGuardGitManager(guardGit);
-    guardGit.onChange((summary) => {
-      subagentsProvider.setGuardGitStatus(summary.overall);
-    });
-    await guardGit.activate(context, yocto ?? null);
-    return guardGit;
-  };
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('vibezoo.activeSubagents', subagentsProvider)
   );
@@ -419,31 +399,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // ── Guard.git 명령어 등록 ──────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand('vibezoo.toggleGuardGit', async () => {
-      const g = await ensureGuardGit();
-      if (!g) {
-        vscode.window.showWarningMessage(vscode.l10n.t('VibeZoo: Guard.git is not initialized.'));
-        return;
-      }
-      if (g.isEnabled()) {
-        const result = await g.disable();
-        if (result.success) {
-          vscode.window.showInformationMessage(vscode.l10n.t('🛡️ Guard.git: Protection disabled.'));
-        } else {
-          vscode.window.showErrorMessage(vscode.l10n.t('Guard.git disable failed: {0}', result.error || 'Unknown error'));
-        }
-      } else {
-        const result = await g.enable();
-        if (result.success) {
-          vscode.window.showInformationMessage(vscode.l10n.t('🛡️ Guard.git: .git directory is now protected.'));
-        } else {
-          vscode.window.showErrorMessage(vscode.l10n.t('Guard.git enable failed: {0}', result.error || 'Unknown error'));
-        }
-      }
-    })
-  );
 
   // ── Deferred 1500ms (§8.3): 무거운 초기화 ────────────────
   setTimeout(() => {
@@ -499,26 +454,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         console.warn('[VibeZoo] TreeScanner 초기화 실패 (비치명적):', err?.message);
       }
 
-      // 6) Guard.git 활성화 (설정된 경우 — 기본 OFF)
-      try {
-        if (ConfigService.getGuardEnabled()) {
-          const g = await ensureGuardGit();
-          if (g && ConfigService.getGuardAutoEnable()) {
-            const result = await g.enable();
-            if (!result.success) {
-              console.warn('[Guard.git] 자동 활성화 실패:', result.error);
-              vscode.window.showWarningMessage(
-                vscode.l10n.t('Guard.git auto-activation failed: {0}', result.error || 'Unknown error')
-              );
-            }
-          }
-          // enable()이 과거 예외로 'error'를 남겼어도 ACL 실측으로 회복
-          await guardGit?.reconcileErrors();
-        }
-      } catch (err: any) {
-        console.warn('[VibeZoo] Guard.git 활성화 실패 (비치명적):', err);
-      }
-
       // 7) VisualVibePanels 파일 감시 시작
       try {
         visualPanels.activate();
@@ -570,10 +505,6 @@ export function deactivate(): void {
 
   treeScanner?.dispose();
   yocto?.dispose();
-  // Guard.git ACL 원복
-  guardGit?.disable().catch(err =>
-    console.warn('[Guard.git] deactivate 원복 실패:', err)
-  );
   visualPanels?.dispose();
   statusBar?.dispose();
 }

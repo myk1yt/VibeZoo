@@ -10,17 +10,16 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import { SessionSummary, GuardGitState, NativeToolSummary, DoctorReport } from '../types';
+import { NativeToolSummary, DoctorReport } from '../types';
 import { NativeBinaryManager } from '../native/NativeBinaryManager';
-import { getGuardGitManager } from '../safety/SelfCheck';
 
 // ── Native Status Tree ──────────────────────────────────────
 
-/** 네이티브 상태 트리 노드 (엔진 / 개별 도구 / Guard.git) */
+/** 네이티브 상태 트리 노드 (엔진 / 개별 도구) */
 export interface NativeStatusNode {
   id: string;
   name: string;
-  kind: 'engine' | 'tool' | 'guard';
+  kind: 'engine' | 'tool';
   status: 'idle' | 'running' | 'error';
   detail?: string;
   actions?: string[];
@@ -110,25 +109,6 @@ export class ActiveSubagentsProvider implements vscode.TreeDataProvider<NativeTr
     }
   }
 
-  /** Guard.git 상태 업데이트 */
-  setGuardGitStatus(state: GuardGitState): void {
-    const nodeId = '_guard_git';
-    // 항상 노드 표시 (inactive여도 유지)
-    const guardManager = getGuardGitManager();
-    const pathCount = guardManager?.getProtectedPathCount() ?? 1;
-    this.nodes.set(nodeId, {
-      id: nodeId,
-      name: 'Guard.git',
-      kind: 'guard',
-      status: state === 'active' ? 'running' : state === 'warning' ? 'error' : 'idle',
-      detail: state === 'active' ? `.git Protected (${pathCount} roots)`
-        : state === 'warning' ? '⚠️ .git Compromised'
-        : state === 'error' ? 'Error'
-        : 'Off — Click to enable',
-    });
-    this._onDidChangeTreeData.fire(undefined);
-  }
-
   getTreeItem(element: NativeTreeItem): vscode.TreeItem {
     return element;
   }
@@ -143,9 +123,9 @@ export class ActiveSubagentsProvider implements vscode.TreeDataProvider<NativeTr
       return Promise.resolve([placeholder as any]);
     }
     const items = nodes.map((node) => new NativeTreeItem(node));
-    // 엔진 → Guard → 도구 이름순 정렬
+    // 엔진 → 도구 이름순 정렬
     items.sort((a, b) => {
-      const rank = (id: string) => (id === '_native' ? 0 : id === '_guard_git' ? 1 : 2);
+      const rank = (id: string) => (id === '_native' ? 0 : 1);
       const diff = rank(a.node.id) - rank(b.node.id);
       if (diff !== 0) return diff;
       return a.node.name.localeCompare(b.node.name);
@@ -184,28 +164,6 @@ class NativeTreeItem extends vscode.TreeItem {
       this.command = {
         command: 'vibezoo.verifyFoundation',
         title: 'Check Foundation',
-      };
-      return;
-    }
-
-    if (node.kind === 'guard') {
-      const stateLabel = node.status === 'running' ? 'Active'
-        : node.status === 'error' ? 'Warning'
-        : 'Inactive';
-      this.label = 'Guard.git';
-      this.iconPath = new vscode.ThemeIcon(
-        node.status === 'running' ? 'shield'
-        : node.status === 'error' ? 'warning'
-        : 'circle-slash'
-      );
-      this.description = node.detail;
-      this.tooltip = new vscode.MarkdownString(
-        `**Guard.git**\n\nStatus: ${stateLabel}\n.git directory: Protected\n\nClick to toggle Guard.git on/off.`
-      );
-      this.contextValue = 'guardGit';
-      this.command = {
-        command: 'vibezoo.toggleGuardGit',
-        title: 'Toggle Guard.git',
       };
       return;
     }

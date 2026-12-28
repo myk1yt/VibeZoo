@@ -91,10 +91,6 @@ export class NotificationThrottle {
   }
 }
 
-// ── Guard Mode (I_instability) ───────────────────────────────
-
-export type GuardMode = 'active' | 'warning' | 'safe';
-
 // ── StatusBarManager ─────────────────────────────────────────
 
 export class StatusBarManager {
@@ -106,7 +102,6 @@ export class StatusBarManager {
   private _crowConnected: boolean = false;
   private _cimActive: boolean = false;
   private _yoloActive: boolean = false;
-  private _guardMode: GuardMode = 'safe';
 
   /** P4: 에러 카운트 표시 */
   private _errorCount: number = 0;
@@ -153,9 +148,6 @@ export class StatusBarManager {
     if (this._yoloActive) {
       tooltip += ' | YOLO: ON';
     }
-    const guardLabel = this._guardMode === 'active' ? '🛡️ Guard: Active' :
-      this._guardMode === 'warning' ? '⚠️ Guard: Warning' : '';
-    if (guardLabel) tooltip += ` | ${guardLabel}`;
     // ★ Task 6: 마지막 에러가 있으면 tooltip에 표시
     if (this._lastError) {
       tooltip += `\n❌ Last Error: ${this._lastError}`;
@@ -165,8 +157,6 @@ export class StatusBarManager {
 
   /** 상태바 텍스트 구성 (네이티브 stdio — 포트 없음) */
   private _composeText(): string {
-    if (this._guardMode === 'active') return '🐾 VibeZoo Guard';
-    if (this._guardMode === 'warning') return '$(warning) VibeZoo';
     let text = '🐾 VibeZoo';
     if (this._cimActive) {
       text = '$(eye) VibeZoo';
@@ -239,25 +229,6 @@ export class StatusBarManager {
     }
     this.item.tooltip = this._composeTooltip();
     this.item.show();
-  }
-
-  /** Guard Mode 설정 (I_instability) */
-  setGuardMode(mode: GuardMode): void {
-    this._guardMode = mode;
-    this._refreshDisplay();
-    // Guard active 시 배경색 변경
-    if (mode === 'active') {
-      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-    } else if (mode === 'warning') {
-      this.item.backgroundColor = undefined;
-    } else {
-      this.item.backgroundColor = undefined;
-    }
-  }
-
-  /** 현재 Guard Mode 반환 */
-  get guardMode(): GuardMode {
-    return this._guardMode;
   }
 
   /** 권장 모드 제안 (5초 후 자동 복구) */
