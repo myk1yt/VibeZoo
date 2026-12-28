@@ -4,6 +4,8 @@
 
 #include "harness.hpp"
 #include "platform/crypto_hash.hpp"
+#include "platform/platform.hpp"
+#include "storage/ipc_state.hpp"
 #include "vision/ssa_engine.hpp"
 
 namespace {
@@ -377,7 +379,11 @@ int main() {
                             {"width", 1280},
                             {"height", 720},
                             {"timestamp", now_ms}};
-        vztest::write_text(home / ".vibezoo-whiteboard.json", state.dump());
+        // The spawned binary scopes the whiteboard state to its workspace root
+        // (cwd), i.e. <VIBEZOO_HOME>/workspaces/<key>/whiteboard.json.
+        const std::filesystem::path wb_state =
+            vibezoo::storage::ipc::whiteboard_path(vibezoo::platform::path_to_utf8(ws));
+        vztest::write_text(wb_state, state.dump());
 
         RpcReply r = vztest::tool_call(s, id++, "vz_whiteboard", {{"action", "read"}});
         const std::string text = vztest::result_text(r);

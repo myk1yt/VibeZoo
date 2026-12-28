@@ -13,6 +13,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as crypto from 'crypto';
 import { McpConfigService, VZ_CANONICAL_TOOLS } from '../mcp/McpConfigService';
 import { SelfCheckReport, SelfCheckItem } from '../types';
 import { NativeBinaryManager } from '../native/NativeBinaryManager';
@@ -346,7 +347,17 @@ export class SelfChecker {
     };
 
     try {
-      const wbFile = path.join(os.homedir(), '.vibezoo-whiteboard.json');
+      // Workspace-scoped like VisualVibePanels; legacy home file as fallback.
+      const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      let wbFile: string;
+      if (ws) {
+        const norm = ws.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+        const key = crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
+        wbFile = path.join(process.env.VIBEZOO_HOME || os.homedir(), 'workspaces', key,
+          'whiteboard.json');
+      } else {
+        wbFile = path.join(os.homedir(), '.vibezoo-whiteboard.json');
+      }
       if (!fs.existsSync(wbFile)) {
         base.status = 'passed';
         base.message = '화이트보드 파일 없음 (신규 상태)';

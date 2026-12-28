@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <ctime>
 #include <sstream>
 
+#include "platform/crypto_hash.hpp"
 #include "platform/platform.hpp"
 
 #include "mcp/mcp_stdio.hpp"
@@ -17,6 +19,20 @@ namespace {
 
 std::filesystem::path home_file(std::wstring_view name) {
     return platform::home_dir() / name;
+}
+
+// Per-workspace IPC directory. The key must match the extension's
+// workspaceKey() exactly: lowercase, backslashes, no trailing separator.
+std::filesystem::path workspace_ipc_dir(const std::string& workspace_root) {
+    std::string norm = workspace_root;
+    std::replace(norm.begin(), norm.end(), '/', '\\');
+    while (!norm.empty() && norm.back() == '\\') norm.pop_back();
+    std::transform(norm.begin(), norm.end(), norm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::vector<std::uint8_t> digest =
+        crypto::sha256(reinterpret_cast<const std::uint8_t*>(norm.data()), norm.size());
+    const std::string key = crypto::hex_encode(digest.data(), 8);  // 16 hex chars
+    return platform::vibezoo_home() / L"workspaces" / platform::path_from_utf8(key);
 }
 
 std::int64_t now_ms() { return platform::now_epoch_ms(); }
@@ -156,9 +172,25 @@ std::int64_t coerce_timestamp_ms(const ordered_json& j) {
 }
 
 // ---------------------------------------------------------------------------
-std::filesystem::path whiteboard_path() { return home_file(L".vibezoo-whiteboard.json"); }
+std::string workspace_key(const std::string& workspace_root) {
+    if (workspace_root.empty()) return {};
+    std::string norm = workspace_root;
+    std::replace(norm.begin(), norm.end(), '/', '\\');
+    while (!norm.empty() && norm.back() == '\\') norm.pop_back();
+    std::transform(norm.begin(), norm.end(), norm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::vector<std::uint8_t> digest =
+        crypto::sha256(reinterpret_cast<const std::uint8_t*>(norm.data()), norm.size());
+    return crypto::hex_encode(digest.data(), 8);  // 16 hex chars
+}
 
-bool write_whiteboard_canvas(const WhiteboardCanvas& canvas) {
+std::filesystem::path whiteboard_path(const std::string& workspace_root) {
+    if (workspace_root.empty()) return home_file(L".vibezoo-whiteboard.json");
+    return workspace_ipc_dir(workspace_root) / L"whiteboard.json";
+}
+
+bool write_whiteboard_canvas(const WhiteboardCanvas& canvas,
+                             const std::string& workspace_root) {
     ordered_json j = ordered_json::object();
     j["_source"] = canvas.source.empty() ? "mcp" : canvas.source;
     j["timestamp"] = canvas.timestamp > 0 ? canvas.timestamp : now_ms();
@@ -170,10 +202,11 @@ bool write_whiteboard_canvas(const WhiteboardCanvas& canvas) {
         cmds.push_back(item);
     }
     j["commands"] = cmds;
-    return write_json_file(whiteboard_path(), j);
+    return write_json_file(whiteboard_path(workspace_root), j);
 }
 
-bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot) {
+bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot,
+                                 const std::string& workspace_root) {
     ordered_json j = ordered_json::object();
     j["_source"] = "mcp";
     j["timestamp"] = shot.timestamp > 0 ? shot.timestamp : now_ms();
@@ -181,13 +214,18 @@ bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot) {
     j["image"] = "data:image/png;base64," + shot.image_base64;
     j["width"] = shot.width;
     j["height"] = shot.height;
-    return write_json_file(whiteboard_path(), j);
+    return write_json_file(whiteboard_path(workspace_root), j);
 }
 
-std::optional<ordered_json> read_whiteboard() { return read_json_file(whiteboard_path()); }
+std::optional<ordered_json> read_whiteboard(const std::string& workspace_root) {
+    return read_json_file(whiteboard_path(workspace_root));
+}
 
 // ---------------------------------------------------------------------------
-std::filesystem::path whiteboard_action_path() { return home_file(L".vibezoo-whiteboard-action.json"); }
+std::filesystem::path whiteboard_action_path(const std::string& workspace_root) {
+    if (workspace_root.empty()) return home_file(L".vibezoo-whiteboard-action.json");
+    return workspace_ipc_dir(workspace_root) / L"whiteboard-action.json";
+}
 std::filesystem::path ui_action_path() { return home_file(L".vibezoo-ui-action.json"); }
 std::filesystem::path dropzone_action_path() { return home_file(L".vibezoo-dropzone-action.json"); }
 

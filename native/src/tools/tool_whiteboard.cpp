@@ -198,7 +198,7 @@ bool validate_props(const ordered_json& props, std::size_t index, std::string& e
     return true;
 }
 
-mcp::ToolResult handle_draw(const json& args) {
+mcp::ToolResult handle_draw(const json& args, const std::string& workspace_root) {
     const std::string commands_text = arg_string(args, "commands");
     if (commands_text.empty()) {
         return error_result(
@@ -271,17 +271,18 @@ mcp::ToolResult handle_draw(const json& args) {
     canvas.source = "mcp";
     canvas.timestamp = platform::now_epoch_ms();
     canvas.commands = std::move(commands);
-    if (!storage::ipc::write_whiteboard_canvas(canvas)) {
-        return error_result("vz_whiteboard(draw): failed to write ~/.vibezoo-whiteboard.json");
+    if (!storage::ipc::write_whiteboard_canvas(canvas, workspace_root)) {
+        return error_result("vz_whiteboard(draw): failed to write the whiteboard state file");
     }
     storage::ipc::ActionMessage action;
     action.action = "open";
     action.title = "VibeZoo Whiteboard";
     action.message = format_str("Drew %zu shapes", count);
     action.timestamp = canvas.timestamp;
-    if (!storage::ipc::write_action(storage::ipc::whiteboard_action_path(), action)) {
+    if (!storage::ipc::write_action(storage::ipc::whiteboard_action_path(workspace_root),
+                                    action)) {
         return error_result(
-            "vz_whiteboard(draw): failed to write ~/.vibezoo-whiteboard-action.json");
+            "vz_whiteboard(draw): failed to write the whiteboard action signal");
     }
 
     std::string md = "### Whiteboard Drawing\n";
@@ -296,10 +297,11 @@ mcp::ToolResult handle_draw(const json& args) {
         }
         md += ")";
     }
-    md += "\n- Canvas: ~/.vibezoo-whiteboard.json (_source=mcp, timestamp=" +
-          std::to_string(canvas.timestamp) + ")\n";
-    md += "- Action: open requested (signal written to ~/.vibezoo-whiteboard-action.json; the "
-          "VibeZoo VS Code extension renders it)\n";
+    md += "\n- Canvas: " +
+          platform::path_to_utf8(storage::ipc::whiteboard_path(workspace_root)) +
+          " (_source=mcp, timestamp=" + std::to_string(canvas.timestamp) + ")\n";
+    md += "- Action: open requested (signal written to the workspace action file; the VS Code "
+          "window of this workspace renders it)\n";
     return text_result(md);
 }
 
@@ -623,14 +625,14 @@ bool is_base64_payload(std::string_view s) {
     return true;
 }
 
-mcp::ToolResult handle_read(const json& args) {
+mcp::ToolResult handle_read(const json& args, const std::string& workspace_root) {
     const bool analyze = arg_bool(args, "analyze", false);
     const bool include_image = arg_bool(args, "include_image", true);
-    const auto data = storage::ipc::read_whiteboard();
+    const auto data = storage::ipc::read_whiteboard(workspace_root);
     if (!data || !data->is_object()) {
         return text_result(
-            "### Whiteboard State\n- Whiteboard is empty (no readable "
-            "~/.vibezoo-whiteboard.json).\n");
+            "### Whiteboard State\n- Whiteboard is empty (no readable whiteboard state for "
+            "this workspace).\n");
     }
     const ordered_json& board = *data;
     std::string md = "### Whiteboard State\n";
@@ -824,7 +826,7 @@ std::string build_screenshot_analysis_impl(const std::vector<std::uint8_t>& png,
     return report;
 }
 
-mcp::ToolResult capture_screen(bool analyze) {
+mcp::ToolResult capture_screen(bool analyze, const std::string& workspace_root) {
     std::vector<std::uint8_t> png;
     if (!platform::capture_screen_png(png) || png.empty()) {
         return error_result(
@@ -840,26 +842,28 @@ mcp::ToolResult capture_screen(bool analyze) {
     shot.width = probe.width;
     shot.height = probe.height;
     shot.image_base64 = crypto::base64_encode(png.data(), png.size());
-    if (!storage::ipc::write_whiteboard_screenshot(shot)) {
+    if (!storage::ipc::write_whiteboard_screenshot(shot, workspace_root)) {
         return error_result(
-            "vz_whiteboard(capture): failed to write ~/.vibezoo-whiteboard.json");
+            "vz_whiteboard(capture): failed to write the whiteboard state file");
     }
     storage::ipc::ActionMessage action;
     action.action = "open";
     action.title = "VibeZoo Whiteboard";
     action.message = format_str("Screen captured %dx%d", probe.width, probe.height);
     action.timestamp = shot.timestamp;
-    if (!storage::ipc::write_action(storage::ipc::whiteboard_action_path(), action)) {
+    if (!storage::ipc::write_action(storage::ipc::whiteboard_action_path(workspace_root),
+                                    action)) {
         return error_result(
-            "vz_whiteboard(capture): failed to write ~/.vibezoo-whiteboard-action.json");
+            "vz_whiteboard(capture): failed to write the whiteboard action signal");
     }
     std::string md = "### Screen Capture\n";
     md += format_str("- Captured: %dx%d px\n", probe.width, probe.height);
     md += format_str("- PNG: %zu bytes (%zu base64 chars)\n", png.size(),
                      shot.image_base64.size());
-    md += "- Saved: ~/.vibezoo-whiteboard.json (type=screenshot, _source=mcp)\n";
-    md += "- Action: open requested (signal written to ~/.vibezoo-whiteboard-action.json; the "
-          "VibeZoo VS Code extension renders it)\n";
+    md += "- Saved: " + platform::path_to_utf8(storage::ipc::whiteboard_path(workspace_root)) +
+          " (type=screenshot, _source=mcp)\n";
+    md += "- Action: open requested (signal written to the workspace action file; the VS Code "
+          "window of this workspace renders it)\n";
     if (analyze) {
         std::string error;
         const std::string report = build_screenshot_analysis_impl(png, error);
@@ -902,14 +906,15 @@ mcp::ToolResult capture_dropzone() {
     return text_result(md);
 }
 
-mcp::ToolResult capture_file_picker() {
+mcp::ToolResult capture_file_picker(const std::string& workspace_root) {
     storage::ipc::ActionMessage action;
     action.action = "open_file_picker";
     action.title = "VibeZoo Image File Picker";
     action.timestamp = platform::now_epoch_ms();
-    if (!storage::ipc::write_action(storage::ipc::whiteboard_action_path(), action)) {
+    if (!storage::ipc::write_action(storage::ipc::whiteboard_action_path(workspace_root),
+                                    action)) {
         return error_result(
-            "vz_whiteboard(capture): failed to write ~/.vibezoo-whiteboard-action.json");
+            "vz_whiteboard(capture): failed to write the whiteboard action signal");
     }
     std::string md = "### File Picker\n";
     md += "- Action: open_file_picker (VibeZoo Image File Picker)\n";
@@ -926,15 +931,16 @@ std::string build_screenshot_analysis(const std::vector<std::uint8_t>& png, std:
 }
 
 mcp::ToolResult handle_whiteboard(const json& args, mcp::ServerContext& ctx) {
-    (void)ctx;
+    const std::string workspace_root = ctx.workspace_root;
     const std::string action = arg_string(args, "action");
-    if (action == "draw") return handle_draw(args);
-    if (action == "read") return handle_read(args);
+    if (action == "draw") return handle_draw(args, workspace_root);
+    if (action == "read") return handle_read(args, workspace_root);
     if (action == "capture") {
         const std::string source = arg_string(args, "source", "screen");
-        if (source == "screen") return capture_screen(arg_bool(args, "analyze", false));
+        if (source == "screen") return capture_screen(arg_bool(args, "analyze", false),
+                                                      workspace_root);
         if (source == "dropzone") return capture_dropzone();
-        if (source == "file") return capture_file_picker();
+        if (source == "file") return capture_file_picker(workspace_root);
         return error_result("vz_whiteboard(capture): unknown source '" + source +
                             "' (use screen|dropzone|file)");
     }

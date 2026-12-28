@@ -169,7 +169,7 @@ The variable accepts `http://host:port` and `http://user:pass@host:port`. Withou
 Install `tesseract` and/or `pdftotext` (Poppler) and put them on `PATH`. Both are optional; everything else in `vz_inspect_file` works without them.
 
 **The model says the whiteboard is empty or unreadable**
-The whiteboard state lives in `~/.vibezoo-whiteboard.json`, written by the extension panel (raster) or by `vz_whiteboard` itself. Open the VibeZoo whiteboard panel in VS Code so the extension loads, draw something, then call `vz_whiteboard(action="read")` again. The response's `Image file:` line points to a PNG that vision models can open directly.
+The whiteboard state is scoped per workspace at `%USERPROFILE%\.vibezoo\workspaces\<key>\whiteboard.json` (legacy fallback: `~/.vibezoo-whiteboard.json`), written by the extension panel (raster) or by `vz_whiteboard` itself. Open the VibeZoo whiteboard panel in the same VS Code window, draw something, then call `vz_whiteboard(action="read")` again. The response's `Image file:` line points to a PNG that vision models can open directly. Only the window of the workspace that invoked the tool opens the panel.
 
 **A stale `vibezoo` entry in a project `.roo/mcp.json` shadows the global config**
 Both `vibezoo.exe install --tools zoo-code` and the extension remove VibeZoo entries from project `.roo/mcp.json`. If you manage that file by hand, delete the `vibezoo` server object.

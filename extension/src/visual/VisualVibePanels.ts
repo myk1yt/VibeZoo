@@ -19,13 +19,35 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { writeJsonAtomicSync, readJsonSafeSync, DEFAULT_MAX_JSON_BYTES } from '../platform/AtomicFs';
 import { ErrorDashboard } from './ErrorDashboard';
 
 // ── 상수 ──────────────────────────────────────────────────
-const WB_FILE = () => path.join(os.homedir(), '.vibezoo-whiteboard.json');
-const WB_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-whiteboard-action.json');
+// Whiteboard IPC is scoped per workspace: <VIBEZOO_HOME>/workspaces/<key>/
+// where <key> = sha256(normalized root) first 16 hex chars. The normalization
+// (lowercase, backslashes, no trailing separator) MUST match the native
+// workspace_key() in native/src/storage/ipc_state.cpp.
+const workspaceKey = (root: string): string => {
+  const norm = root.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  return crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
+};
+const vibezooHome = (): string => process.env.VIBEZOO_HOME || os.homedir();
+const workspaceRoot = (): string | undefined =>
+  vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+const WB_FILE = (): string => {
+  const ws = workspaceRoot();
+  return ws
+    ? path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'whiteboard.json')
+    : path.join(os.homedir(), '.vibezoo-whiteboard.json');
+};
+const WB_ACTION_FILE = (): string => {
+  const ws = workspaceRoot();
+  return ws
+    ? path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'whiteboard-action.json')
+    : path.join(os.homedir(), '.vibezoo-whiteboard-action.json');
+};
 const UI_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-ui-action.json');
 const DZ_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-dropzone-action.json');
 const UPLOADS_DIR = () => path.join(os.homedir(), '.vibezoo-uploads');
@@ -133,6 +155,7 @@ export class VisualVibePanels {
   private readonly homedir: string;
   private _activated = false;
   private _watching = false;
+  private _watchPaths: string[] | undefined;
   private _lastCommandsHash = '';
   /** Whiteboard가 아직 열리지 않았을 때 대기 중인 드로잉 명령 */
   private _pendingDrawCommands: DrawCommand[] | null = null;
@@ -222,6 +245,7 @@ export class VisualVibePanels {
     const wbAction = WB_ACTION_FILE();
     const uiAction = UI_ACTION_FILE();
     const dzAction = DZ_ACTION_FILE();
+    this._watchPaths = [wbFile, wbAction, uiAction, dzAction];
 
     const lastWbMtime = { current: this.getCurrentMtime(wbFile) };
     const lastActionMtime = { current: this.getCurrentMtime(wbAction) };
@@ -320,10 +344,12 @@ export class VisualVibePanels {
 
   private stopWatching(): void {
     if (!this._watching) return;
-    try { fs.unwatchFile(WB_FILE()); } catch { /* ignore */ }
-    try { fs.unwatchFile(WB_ACTION_FILE()); } catch { /* ignore */ }
-    try { fs.unwatchFile(UI_ACTION_FILE()); } catch { /* ignore */ }
-    try { fs.unwatchFile(DZ_ACTION_FILE()); } catch { /* ignore */ } // ★ BUG FIX: dropzone unwatch 누락
+    const paths = this._watchPaths ??
+      [WB_FILE(), WB_ACTION_FILE(), UI_ACTION_FILE(), DZ_ACTION_FILE()];
+    for (const p of paths) {
+      try { fs.unwatchFile(p); } catch { /* ignore */ }
+    }
+    this._watchPaths = undefined;
     this._watching = false;
     log('File watching stopped');
   }

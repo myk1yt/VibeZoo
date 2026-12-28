@@ -30,7 +30,11 @@ bool write_json_file(const std::filesystem::path& path, const ordered_json& j);
 std::int64_t coerce_timestamp_ms(const ordered_json& j);
 
 // ---------------------------------------------------------------------------
-// #1 ~/.vibezoo-whiteboard.json (canvas | screenshot)
+// #1 whiteboard state (canvas | screenshot)
+// Scoped per workspace: <VIBEZOO_HOME>/workspaces/<key>/whiteboard.json where
+// <key> = first 16 hex chars of sha256 over the normalized workspace root.
+// An empty workspace_root falls back to the legacy home-level file so both
+// sides resolve the same path.
 // ---------------------------------------------------------------------------
 struct DrawCommand {
     std::string type;  // polygon|rect|circle|line|text|arrow|freehand|clear|image
@@ -50,13 +54,18 @@ struct WhiteboardScreenshot {
     std::string image_base64;  // bare base64; writer wraps in data:image/png;base64,
 };
 
-std::filesystem::path whiteboard_path();
-bool write_whiteboard_canvas(const WhiteboardCanvas& canvas);
-bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot);
-std::optional<ordered_json> read_whiteboard();  // raw tolerant read (Phase-3 parses)
+std::string workspace_key(const std::string& workspace_root);
+std::filesystem::path whiteboard_path(const std::string& workspace_root = {});
+bool write_whiteboard_canvas(const WhiteboardCanvas& canvas,
+                             const std::string& workspace_root = {});
+bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot,
+                                 const std::string& workspace_root = {});
+std::optional<ordered_json> read_whiteboard(
+    const std::string& workspace_root = {});  // raw tolerant read (Phase-3 parses)
 
 // ---------------------------------------------------------------------------
-// #2 ~/.vibezoo-whiteboard-action.json
+// #2 whiteboard action signal — workspace-scoped like the state file so only
+// the VS Code window of the invoking workspace opens the panel.
 // #3 ~/.vibezoo-ui-action.json
 // #4 ~/.vibezoo-dropzone-action.json
 // ---------------------------------------------------------------------------
@@ -69,7 +78,7 @@ struct ActionMessage {
     std::int64_t timestamp = 0;
 };
 
-std::filesystem::path whiteboard_action_path();
+std::filesystem::path whiteboard_action_path(const std::string& workspace_root = {});
 std::filesystem::path ui_action_path();
 std::filesystem::path dropzone_action_path();
 bool write_action(const std::filesystem::path& path, const ActionMessage& msg);

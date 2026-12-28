@@ -1312,11 +1312,41 @@ void suite_whiteboard(const std::filesystem::path& root) {
     VZ_CHECK_MSG(!draw.is_error, "9-type draw accepted: " + draw.text.substr(0, 300));
     VZ_CHECK_MSG(draw.text.find("Commands: 9") != std::string::npos, "9 commands counted");
     const std::string whiteboard_action =
-        "Action: open requested (signal written to ~/.vibezoo-whiteboard-action.json; the "
-        "VibeZoo VS Code extension renders it)";
+        "Action: open requested (signal written to the workspace action file; the VS Code "
+        "window of this workspace renders it)";
     VZ_CHECK_MSG(draw.text.find(whiteboard_action) != std::string::npos,
                  "draw success explains that the extension renders the signal: " + draw.text);
     VZ_CHECK_MSG(whiteboard_action.size() < 200, "whiteboard action message stays under 200 chars");
+
+    // Workspace scoping: the signal + state go to <VIBEZOO_HOME>/workspaces/<key>/
+    // and the key is case/separator insensitive. The legacy home signal from the
+    // earlier default draw must stay byte-identical.
+    {
+        const std::filesystem::path legacy = vibezoo::storage::ipc::whiteboard_action_path();
+        std::string legacy_before;
+        if (std::filesystem::exists(legacy)) {
+            legacy_before = vztest::read_text(legacy);
+        }
+        ServerContext ws_ctx;
+        ws_ctx.workspace_root = "D:/Temp/Ws1";
+        const ToolResult ws_draw = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"}, {"commands", "[{\"type\":\"rect\",\"props\":{\"left\":1," 
+                                          "\"top\":1,\"width\":2,\"height\":2}}]"}},
+            ws_ctx);
+        VZ_CHECK_MSG(!ws_draw.is_error, "workspace-scoped draw accepted: " + ws_draw.text);
+        VZ_CHECK_MSG(std::filesystem::exists(vibezoo::storage::ipc::whiteboard_action_path(
+                         "D:/Temp/Ws1")),
+                     "workspace action signal written under workspaces/<key>");
+        VZ_CHECK_MSG(std::filesystem::exists(
+                         vibezoo::storage::ipc::whiteboard_path("d:\\temp\\WS1\\")),
+                     "workspace state path matches case/separator-insensitive key");
+        VZ_CHECK_MSG(vztest::read_text(legacy) == legacy_before,
+                     "legacy home action signal untouched by workspace-scoped draw");
+        const ToolResult ws_read = vibezoo::tools::handle_whiteboard({{"action", "read"}},
+                                                                     ws_ctx);
+        VZ_CHECK_MSG(!ws_read.is_error && ws_read.text.find("Objects: 1") != std::string::npos,
+                     "workspace-scoped read sees the workspace canvas");
+    }
 
     const ToolResult read = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ctx);
     VZ_CHECK_MSG(!read.is_error, "read after draw");

@@ -1,17 +1,28 @@
 // Live smoke: vz_whiteboard read must save the decoded canvas to
 // <VIBEZOO_HOME>/whiteboard/latest.png and report the path in text.
+// The whiteboard state itself is workspace-scoped: the spawned server takes
+// its workspace root from cwd, so we spawn inside a sandbox workspace and
+// write the state to <VIBEZOO_HOME>/workspaces/<sha256(root)>/whiteboard.json
+// using the same normalization as the native workspace_key().
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 const exe = path.resolve(process.argv[2] || 'native/build/vibezoo.exe');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vz-wb-smoke-'));
+const ws = path.join(home, 'ws');
+fs.mkdirSync(ws, { recursive: true });
+const norm = ws.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+const key = crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
 // 1x1 red PNG
 const pngB64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const stateDir = path.join(home, 'workspaces', key);
+fs.mkdirSync(stateDir, { recursive: true });
 fs.writeFileSync(
-  path.join(home, '.vibezoo-whiteboard.json'),
+  path.join(stateDir, 'whiteboard.json'),
   JSON.stringify({
     _source: 'canvasState',
     type: 'screenshot',
@@ -23,7 +34,8 @@ fs.writeFileSync(
 );
 
 const child = spawn(exe, ['serve-stdio'], {
-  // The whiteboard IPC file lives at <USERPROFILE>/.vibezoo-whiteboard.json and
+  cwd: ws,
+  // The whiteboard IPC files live under <VIBEZOO_HOME>/workspaces/<key>/ and
   // the saved image at <VIBEZOO_HOME>/whiteboard/: redirect both into the sandbox.
   env: { ...process.env, VIBEZOO_HOME: home, USERPROFILE: home },
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -43,6 +55,19 @@ send({
   params: { name: 'vz_whiteboard', arguments: { action: 'read' } },
 });
 await new Promise((r) => setTimeout(r, 800));
+send({
+  jsonrpc: '2.0',
+  id: 3,
+  method: 'tools/call',
+  params: {
+    name: 'vz_whiteboard',
+    arguments: {
+      action: 'draw',
+      commands: '[{"type":"rect","props":{"left":1,"top":1,"width":4,"height":4}}]',
+    },
+  },
+});
+await new Promise((r) => setTimeout(r, 800));
 child.stdin.end();
 await new Promise((r) => setTimeout(r, 300));
 
@@ -57,6 +82,7 @@ const reply = out
 const text = reply?.result?.content?.[0]?.text ?? '';
 const imgBlock = reply?.result?.content?.[1];
 const file = path.join(home, 'whiteboard', 'latest.png');
+const actionFile = path.join(stateDir, 'whiteboard-action.json');
 const checks = [
   ['text reports Image file path', text.includes('Image file:') && text.includes('latest.png')],
   ['file exists on disk', fs.existsSync(file)],
@@ -65,6 +91,14 @@ const checks = [
     fs.existsSync(file) && fs.statSync(file).size === Buffer.from(pngB64, 'base64').length,
   ],
   ['image block attached', imgBlock?.type === 'image' && imgBlock?.mimeType === 'image/png'],
+  [
+    'draw wrote the action signal into the workspace dir',
+    fs.existsSync(actionFile),
+  ],
+  [
+    'legacy home action signal untouched',
+    !fs.existsSync(path.join(home, '.vibezoo-whiteboard-action.json')),
+  ],
 ];
 let fail = 0;
 for (const [name, ok] of checks) {
