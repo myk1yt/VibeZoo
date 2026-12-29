@@ -309,6 +309,35 @@ endwhile()
 if(NOT _vz_embedded_body STREQUAL _vz_modes_text)
   message(FATAL_ERROR "templates_embedded.hpp drifted from native/adapters/vibezoo_mode.yaml; regenerate the raw strings")
 endif()
+
+# ---------------------------------------------------------------------------
+# Embedded search-tool-discipline skill (MCP resource). Single source of truth:
+# native/resources/skills/search-tool-discipline/SKILL.md, embedded verbatim
+# into src/mcp/skill_embedded.hpp and exposed read-only as
+# skill://search-tool-discipline/SKILL.md. Configure aborts on content drift
+# or if the source file's SHA-256 leaves the pinned spec value.
+# ---------------------------------------------------------------------------
+set(_vz_skill_md "${CMAKE_CURRENT_SOURCE_DIR}/resources/skills/search-tool-discipline/SKILL.md")
+if(NOT EXISTS "${_vz_skill_md}")
+  message(FATAL_ERROR "search-tool-discipline skill missing: ${_vz_skill_md}")
+endif()
+file(READ "${_vz_skill_md}" _vz_skill_text)
+file(SHA256 "${_vz_skill_md}" _vz_skill_hash)
+if(NOT _vz_skill_hash STREQUAL "33e1665cd5ebfaa6ffa099e612cbdbae3973a73f049150c39eab988dcf98107b")
+  message(FATAL_ERROR "search-tool-discipline SKILL.md SHA-256 drifted (${_vz_skill_hash}); update the pinned hash and re-verify")
+endif()
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/mcp/skill_embedded.hpp" _vz_skill_embedded)
+string(FIND "${_vz_skill_embedded}" "R\"VZSKILL(" _vz_sk_open)
+string(FIND "${_vz_skill_embedded}" ")VZSKILL\"" _vz_sk_close)
+if(_vz_sk_open EQUAL -1 OR _vz_sk_close EQUAL -1 OR _vz_sk_close LESS _vz_sk_open)
+  message(FATAL_ERROR "skill_embedded.hpp has an unterminated R\"VZSKILL(...)VZSKILL\" block")
+endif()
+math(EXPR _vz_sk_body_start "${_vz_sk_open} + 10")  # skip R"VZSKILL( (10 chars)
+math(EXPR _vz_sk_body_len "${_vz_sk_close} - ${_vz_sk_body_start}")
+string(SUBSTRING "${_vz_skill_embedded}" ${_vz_sk_body_start} ${_vz_sk_body_len} _vz_sk_body)
+if(NOT _vz_sk_body STREQUAL _vz_skill_text)
+  message(FATAL_ERROR "skill_embedded.hpp drifted from resources/skills/search-tool-discipline/SKILL.md; regenerate the raw string")
+endif()
 if(WIN32)
   list(APPEND VIBEZOO_SOURCES src/platform/platform_win32.cpp)
 else()

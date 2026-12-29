@@ -259,7 +259,19 @@ int main() {
                          r.msg["result"][key].is_array() && r.msg["result"][key].empty(),
                      std::string(method) + " -> empty " + key);
     };
-    expect_empty_list("resources/list", "resources", 8);
+    // resources/list exposes exactly the bundled search-tool-discipline skill.
+    {
+        RpcReply r = vztest::rpc_roundtrip(s, {{"jsonrpc", "2.0"},
+                                               {"id", 8},
+                                               {"method", "resources/list"},
+                                               {"params", json::object()}});
+        VZ_CHECK_MSG(r.ok && r.msg.contains("result") && r.msg["result"].contains("resources") &&
+                         r.msg["result"]["resources"].is_array() &&
+                         r.msg["result"]["resources"].size() == 1 &&
+                         r.msg["result"]["resources"][0].value("uri", "") ==
+                             "skill://search-tool-discipline/SKILL.md",
+                     "resources/list -> exactly the bundled skill resource");
+    }
     expect_empty_list("resources/templates/list", "resourceTemplates", 9);
     expect_empty_list("prompts/list", "prompts", 10);
     {

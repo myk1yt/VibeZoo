@@ -432,6 +432,52 @@ int main() {
         logf("[tier1] whiteboard screenshot read: %lld ms\n", sw.elapsed_ms());
     }
 
+    // ---- MCP resources: bundled search-tool-discipline skill --------------
+    {
+        RpcReply lr = vztest::rpc_roundtrip(s, {{"jsonrpc", "2.0"},
+                                                {"id", id++},
+                                                {"method", "resources/list"},
+                                                {"params", json::object()}});
+        VZ_CHECK_MSG(lr.ok && !vztest::result_is_error(lr), "resources/list succeeds");
+        const json& resources = lr.msg["result"]["resources"];
+        VZ_CHECK_MSG(resources.is_array() && resources.size() == 1, "exactly 1 resource listed");
+        const json& res0 = resources[0];
+        VZ_CHECK_MSG(res0.value("uri", "") == "skill://search-tool-discipline/SKILL.md",
+                     "resource uri is the skill URI");
+        VZ_CHECK_MSG(res0.value("name", "") == "search-tool-discipline", "resource name");
+        VZ_CHECK_MSG(res0.value("mimeType", "") == "text/markdown", "resource mimeType");
+        VZ_CHECK_MSG(res0.value("description", "").find("blind retries") != std::string::npos,
+                     "resource description present");
+
+        RpcReply rr = vztest::rpc_roundtrip(
+            s, {{"jsonrpc", "2.0"},
+                {"id", id++},
+                {"method", "resources/read"},
+                {"params", {{"uri", "skill://search-tool-discipline/SKILL.md"}}}});
+        VZ_CHECK_MSG(rr.ok && !vztest::result_is_error(rr), "resources/read succeeds");
+        const json& contents = rr.msg["result"]["contents"];
+        VZ_CHECK_MSG(contents.is_array() && contents.size() == 1, "exactly 1 content block");
+        VZ_CHECK_MSG(contents[0].value("mimeType", "") == "text/markdown", "content mimeType");
+        const std::string body = contents[0].value("text", "");
+        const std::vector<std::uint8_t> digest = vibezoo::crypto::sha256(body);
+        VZ_CHECK_MSG(vibezoo::crypto::hex_encode(digest.data(), digest.size()) ==
+                         "33e1665cd5ebfaa6ffa099e612cbdbae3973a73f049150c39eab988dcf98107b",
+                     "served body SHA-256 matches the pinned spec hash");
+        VZ_CHECK_MSG(body.find("vz_web(action: \"search\", query: ..., "
+                               "engine: \"auto\"|\"exa\"|\"ddg\", max_results: 10)") !=
+                         std::string::npos,
+                     "served body carries the vz_web §15 profile");
+
+        RpcReply bad = vztest::rpc_roundtrip(s, {{"jsonrpc", "2.0"},
+                                                 {"id", id++},
+                                                 {"method", "resources/read"},
+                                                 {"params", {{"uri", "skill://nope/x.md"}}}});
+        VZ_CHECK_MSG(bad.ok && bad.msg.contains("error") &&
+                         bad.msg["error"].value("code", 0) == -32602,
+                     "unknown resource uri rejected with -32602");
+        logf("[tier1] mcp resources: %lld ms\n", sw.elapsed_ms());
+    }
+
     // ---- vz_inspect_file: analyze PNG -------------------------------------
     {
         RpcReply r = vztest::tool_call(s, id++, "vz_inspect_file",

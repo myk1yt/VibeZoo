@@ -1,0 +1,5 @@
+# Byte-critical embedded resources: the CMake configure step verifies the
+# embedded copy byte-for-byte and the skill against a pinned SHA-256, so
+# autocrlf must never rewrite these files.
+native/resources/skills/search-tool-discipline/SKILL.md -text
+native/src/mcp/skill_embedded.hpp -text

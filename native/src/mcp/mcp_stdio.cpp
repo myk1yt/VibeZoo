@@ -2,8 +2,10 @@
 #include "mcp/mcp_stdio.hpp"
 
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "mcp/skill_embedded.hpp"
 #include "mcp/tool_schemas.hpp"
 
 namespace vibezoo::mcp {
@@ -20,7 +22,20 @@ constexpr std::string_view kInstructions =
     "canvas and native screen capture via VS Code IPC files. vz_inspect_file: "
     "multimodal file/image/document analysis. vz_web: SSRF-hardened web "
     "search and page fetch. Workspace root = process cwd (Zoo Code sets it to "
-    "workspaceFolders[0]); all file access is confined to it.";
+    "workspaceFolders[0]); all file access is confined to it. Before using any "
+    "vz_* tool (especially vz_web search/fetch), read the bundled skill resource "
+    "skill://search-tool-discipline/SKILL.md and follow it. It defines the "
+    "mandatory Exa result budget (max_results: 10 for engine \"exa\"/\"auto\"; "
+    "\"ddg\" exempt), the untrusted-content guard, and the search discipline "
+    "rules.";
+
+// Read-only MCP resource: the bundled search-tool-discipline skill.
+constexpr std::string_view kSkillResourceUri = "skill://search-tool-discipline/SKILL.md";
+constexpr std::string_view kSkillResourceName = "search-tool-discipline";
+constexpr std::string_view kSkillResourceDescription =
+    "Prevents tool abuse and hallucination during research source discovery "
+    "(web search, GitHub/HF MCP, document and corpus search). Enforces simple "
+    "queries, narrow-first targeting, and prevents blind retries.";
 
 bool is_supported_protocol(std::string_view v) {
     for (const std::string_view p : kSupportedProtocols) {
@@ -286,7 +301,9 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
 
         json result = json::object();
         result["protocolVersion"] = protocol;  // ZC-3: echo client's version
-        result["capabilities"] = json::object();
+        json capabilities = json::object();
+        capabilities["resources"] = json::object();  // read-only list/read
+        result["capabilities"] = std::move(capabilities);
         json server_info = json::object();
         server_info["name"] = "vibezoo";
         server_info["version"] = VIBEZOO_VERSION;
@@ -310,8 +327,31 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
     }
 
     if (method == "resources/list") {
+        json res = json::object();
+        res["uri"] = kSkillResourceUri;
+        res["name"] = kSkillResourceName;
+        res["description"] = kSkillResourceDescription;
+        res["mimeType"] = "text/markdown";
         json result = json::object();
-        result["resources"] = json::array();
+        result["resources"] = json::array({std::move(res)});
+        return make_result_response(id, std::move(result));
+    }
+
+    if (method == "resources/read") {
+        const auto uri_it = params.find("uri");
+        if (uri_it == params.end() || !uri_it->is_string()) {
+            return make_error_response(id, -32602, "Invalid params: missing uri");
+        }
+        const std::string uri = uri_it->get<std::string>();
+        if (uri != kSkillResourceUri) {
+            return make_error_response(id, -32602, "Invalid params: unknown resource uri");
+        }
+        json content = json::object();
+        content["uri"] = kSkillResourceUri;
+        content["mimeType"] = "text/markdown";
+        content["text"] = std::string(kSearchToolDisciplineSkill);
+        json result = json::object();
+        result["contents"] = json::array({std::move(content)});
         return make_result_response(id, std::move(result));
     }
 
