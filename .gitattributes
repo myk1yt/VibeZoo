@@ -3,3 +3,10 @@
 # autocrlf must never rewrite these files.
 native/resources/skills/search-tool-discipline/SKILL.md -text
 native/src/mcp/skill_embedded.hpp -text
+
+# Vendored third_party sources are byte-pinned by CMake SHA-256 checks
+# (nlohmann/json, stb, miniz, tree-sitter): runner images and contributors
+# with autocrlf=true must never rewrite line endings on checkout.
+native/third_party/** -text
+# Vendored minified webview assets, loaded byte-exact by the extension.
+extension/media/*.min.js -text
