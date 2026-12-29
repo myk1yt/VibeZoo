@@ -47,9 +47,10 @@ inline constexpr ToolDefinition kToolDefinitions[] = {
     {
         "vz_whiteboard",
         "Bidirectional visual canvas bridge and native screen capture via VS Code IPC. "
-        "read saves the canvas image to a file under the VIBEZOO_HOME whiteboard dir "
-        "(latest.png, or latest.jpg for JPEG rasters) and returns the path plus an MCP "
-        "image block; open the file with your vision tool to see it.",
+        "read saves the canvas image to a file under the workspace-scoped whiteboard dir "
+        "(<VIBEZOO_HOME>/workspaces/<key>/whiteboard/, or the legacy <VIBEZOO_HOME>/whiteboard/ "
+        "without a workspace; latest.png, or latest.jpg for JPEG rasters) and returns the path "
+        "plus an MCP image block; open the file with your vision tool to see it.",
         R"({"type":"object","properties":{"action":{"type":"string","enum":["draw","read","capture"],"description":"draw renders commands on the canvas; read returns the canvas snapshot; capture grabs screen/dropzone/file."},"commands":{"type":"string","default":"","description":"JSON array of drawing commands (draw only). Allowed types: rect, circle, line, arrow, text, polygon, freehand, image, clear. Example: [{\"type\":\"rect\",\"props\":{\"left\":10,\"top\":10,\"width\":120,\"height\":60,\"fill\":\"#fff\"}}]. Image objects must use data:image/ URIs."},"analyze":{"type":"boolean","default":false,"description":"Add OCR/SSA analysis to a screen capture (capture only; read is spatial layout)."},"source":{"type":"string","enum":["screen","dropzone","file"],"default":"screen","description":"capture source: screen, dropzone upload panel, or OS file picker."},"include_image":{"type":"boolean","default":true,"description":"Attach the raster image to the read response (set false for text only)."}},"required":["action"],"additionalProperties":false})",
         "draw,read,capture",
     },

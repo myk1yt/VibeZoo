@@ -804,13 +804,14 @@ mcp::ToolResult handle_read(const json& args, const std::string& workspace_root)
 
     const std::string type = string_field(board, nullptr, "type");
     std::string image = string_field(board, nullptr, "image");
-    if (image.empty()) {
-        // Raster snapshots written with the separate raster_base64 field.
-        const std::string raster = string_field(board, nullptr, "raster_base64");
-        if (!raster.empty()) {
-            image = raster.rfind("data:", 0) == 0 ? raster
-                                                  : "data:image/png;base64," + raster;
-        }
+    // Precedence: a raster snapshot written after a capture (type retagged to
+    // canvasState by the extension) is the live canvas and must win over the
+    // stale capture image. A fresh capture keeps type "screenshot" and its
+    // image stays authoritative.
+    const std::string raster = string_field(board, nullptr, "raster_base64");
+    if (!raster.empty() && (image.empty() || type != "screenshot")) {
+        image = raster.rfind("data:", 0) == 0 ? raster
+                                              : "data:image/png;base64," + raster;
     }
     if (type == "screenshot" || !image.empty()) {
         const double width = number_field(board, nullptr, "width", 0.0);

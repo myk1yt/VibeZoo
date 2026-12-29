@@ -228,6 +228,9 @@ std::vector<SecretRule> builtin_secret_rules() {
     };
     add("AWS access key", R"((?:AKIA|ASIA)[0-9A-Z]{16})", {"AKIA", "ASIA"});
     add("GitHub fine-grained token", R"(github_pat_[A-Za-z0-9_]{22,})", {"github_pat_"});
+    add("AWS secret access key",
+        R"((?:aws_secret_access_key|aws_session_token)\s*[:=]\s*["']?[A-Za-z0-9/+=]{40})",
+        {"aws_secret_access_key", "aws_session_token"});
     add("GitHub token", R"(gh[pousr]_[A-Za-z0-9]{36})", {"gh"});
     add("Anthropic key", R"(\bsk-ant-[A-Za-z0-9_-]{20,})", {"sk-ant-"});
     add("OpenAI key", R"(\bsk-[A-Za-z0-9_-]{20,})", {"sk-"}, SecretRule::Kind::kOpenAiKey);

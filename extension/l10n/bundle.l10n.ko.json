@@ -219,5 +219,6 @@
   ".roo/mcp.json detected": ".roo/mcp.json 감지",
   "project settings file": "프로젝트 설정 파일",
   "{0} project detected": "{0} 프로젝트 감지",
-  "{0}/... (collapsed: explore as needed)": "{0}/... (접힘: 필요시 탐색 요망)"
+  "{0}/... (collapsed: explore as needed)": "{0}/... (접힘: 필요시 탐색 요망)",
+  "vz_code_graph missing from alwaysAllow": "alwaysAllow에 vz_code_graph가 없습니다"
 }

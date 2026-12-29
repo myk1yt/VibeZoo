@@ -333,6 +333,19 @@ export class McpConfigService {
       backupPath = `${targetPath}.bak.${stamp}.${attempt++}`;
     }
     fs.copyFileSync(targetPath, backupPath);
+    // Prune: keep at most 10 backups per target so activation-time syncs
+    // cannot accumulate .bak files indefinitely.
+    try {
+      const dir = path.dirname(targetPath);
+      const prefix = path.basename(targetPath) + '.bak.';
+      const olds = fs.readdirSync(dir)
+        .filter((f) => f.startsWith(prefix))
+        .map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+        .sort((a, b) => b.t - a.t);
+      for (const { f } of olds.slice(10)) {
+        fs.unlinkSync(path.join(dir, f));
+      }
+    } catch { /* pruning is best-effort */ }
     return backupPath;
   }
 

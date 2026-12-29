@@ -88,7 +88,7 @@ const reply = out
 
 const text = reply?.result?.content?.[0]?.text ?? '';
 const imgBlock = reply?.result?.content?.[1];
-const file = path.join(home, 'whiteboard', 'latest.png');
+const file = path.join(stateDir, 'whiteboard', 'latest.png');
 const actionFile = path.join(stateDir, 'whiteboard-action.json');
 const checks = [
   ['text reports Image file path', text.includes('Image file:') && text.includes('latest.png')],

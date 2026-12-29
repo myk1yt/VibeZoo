@@ -86,7 +86,11 @@ export function dropzoneCsp(cspSource: string, nonce: string): string {
 }
 /** UI Preview: nonce 스크립트 + 샌드박스 srcdoc iframe만. */
 export function uiPreviewCsp(cspSource: string, nonce: string): string {
-  return `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:; frame-src 'self' data: blob:;`;
+  // 'unsafe-inline' is required for the sandboxed srcdoc iframe: about:srcdoc
+  // documents inherit this CSP (CSP3 local-scheme rule) and AI-generated
+  // preview code carries no nonce. The iframe is sandboxed without
+  // allow-same-origin, so the inline script cannot reach extension state.
+  return `default-src 'none'; script-src 'nonce-${nonce}' 'unsafe-inline'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:; frame-src 'self' data: blob:;`;
 }
 /** Diagram: Mermaid v10이 필요한 만큼만 격리 허용 — CDN은 이 패널에만 남는다. */
 export function diagramCsp(cspSource: string, nonce: string): string {
@@ -682,6 +686,9 @@ export class VisualVibePanels {
 
     const next: Record<string, any> = {
       ...base,
+      // A canvas edit supersedes any previous capture: retag so native read
+      // prefers this fresh raster over the stale screenshot image (FIX-057).
+      type: 'canvasState',
       _writer: 'canvasRaster',
       raster_base64: dataUrl,
       width: toDim(width),
@@ -892,7 +899,7 @@ export class VisualVibePanels {
 
       let realSource = sourcePath;
       try {
-        realSource = fs.realpathSync(sourcePath);
+        realSource = fs.realpathSync.native(sourcePath);
       } catch { /* keep original */ }
       if (isSensitiveSourcePath(sourcePath) || isSensitiveSourcePath(realSource)) {
         throw new Error(vscode.l10n.t('Drop rejected: protected system or credential location.'));

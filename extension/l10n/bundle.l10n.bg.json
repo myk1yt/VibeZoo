@@ -219,5 +219,6 @@
   ".roo/mcp.json detected": ".roo/mcp.json detected",
   "project settings file": "project settings file",
   "{0} project detected": "{0} project detected",
-  "{0}/... (collapsed: explore as needed)": "{0}/... (collapsed: explore as needed)"
+  "{0}/... (collapsed: explore as needed)": "{0}/... (collapsed: explore as needed)",
+  "vz_code_graph missing from alwaysAllow": "vz_code_graph липсва в alwaysAllow"
 }

@@ -354,6 +354,24 @@ Match fuzzy_match(const std::string& text, const std::vector<std::string>& searc
                                                    index.lines.begin() + static_cast<std::ptrdiff_t>(start + count));
                 const double score = line_set_similarity(search, candidate);
                 if (score < threshold) continue;
+                // Reject prefix collisions: if every non-empty search line is
+                // just the beginning of a longer candidate line with extra
+                // non-whitespace content, this is a different statement
+                // (e.g. "return 1" inside "return 123;"), not a fuzzy match.
+                {
+                    bool all_prefix = true;
+                    for (std::size_t k = 0; k < search.size() && k < candidate.size(); ++k) {
+                        const std::string& s = search[k];
+                        if (s.empty()) continue;
+                        const std::string& c = candidate[k];
+                        if (c.size() <= s.size() || c.compare(0, s.size(), s) != 0 ||
+                            c.find_first_not_of(" \t", s.size()) == std::string::npos) {
+                            all_prefix = false;
+                            break;
+                        }
+                    }
+                    if (all_prefix) continue;
+                }
                 const std::size_t begin = index.offsets[start];
                 const std::size_t end = begin + join_lines(candidate).size();
                 if (overlaps_modified(begin, end, modified)) continue;
