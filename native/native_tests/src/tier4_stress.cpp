@@ -109,7 +109,8 @@ int main() {
     std::string err;
     VZ_CHECK_MSG(vztest::do_initialize(s, 1, &err), "initialize: " + err);
 
-    // ---- schema bytes < 6000 ---------------------------------------------
+    // ---- schema bytes < 16 KiB (parameter-description budget; the ----
+    // static_assert in tool_schemas.hpp is the source of truth) -------------
     {
         RpcReply r = vztest::rpc_roundtrip(s, {{"jsonrpc", "2.0"},
                                                {"id", 2},
@@ -117,8 +118,8 @@ int main() {
                                                {"params", json::object()}});
         VZ_CHECK_MSG(r.ok && r.msg["result"]["tools"].size() == 6, "tools/list 6 tools");
         const std::string bytes = r.msg["result"]["tools"].dump();
-        VZ_CHECK_MSG(bytes.size() < 6000,
-                     "schema bytes < 6000 (got " + std::to_string(bytes.size()) + ")");
+        VZ_CHECK_MSG(bytes.size() < 16384,
+                     "schema bytes < 16384 (got " + std::to_string(bytes.size()) + ")");
         logf("[tier4] tools/list schema bytes: %zu\n", bytes.size());
     }
 

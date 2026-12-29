@@ -25,42 +25,43 @@ inline constexpr ToolDefinition kToolDefinitions[] = {
         "vz_code_graph",
         "Tree-sitter structural intelligence: outline, references, call graph, dependencies, "
         "and refactor blast radius (impact).",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["outline","references","call_graph","dependencies","impact"]},"target_path":{"type":"string","default":""},"symbol":{"type":"string","default":""},"depth":{"type":"integer","default":2},"max_tokens":{"type":"integer","default":800},"include_external":{"type":"boolean","default":false},"git_diff":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["outline","references","call_graph","dependencies","impact"],"description":"Operation: outline lists symbols in a file; references finds symbol uses; call_graph maps callers/callees; dependencies lists imports; impact measures refactor blast radius."},"target_path":{"type":"string","default":"","description":"File or directory to analyze. Empty means the workspace root; dependencies and impact always span the workspace."},"symbol":{"type":"string","default":"","description":"Symbol name: required for references; optional filter for call_graph and impact."},"depth":{"type":"integer","default":2,"description":"Call-graph recursion depth (1-10)."},"max_tokens":{"type":"integer","default":800,"description":"Output cap in tokens (64-100000)."},"include_external":{"type":"boolean","default":false,"description":"Include dependencies located outside the workspace."},"git_diff":{"type":"boolean","default":false,"description":"Limit impact analysis to files changed versus HEAD."}},"required":["action"],"additionalProperties":false})",
         "outline,references,call_graph,dependencies,impact",
     },
     {
         "vz_refactor",
         "Transactional multi-file fuzzy patcher and AST-safe symbol renaming with backup "
         "and rollback.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["patch","rename_symbol"]},"path":{"type":"string","default":""},"diff":{"type":"string","default":""},"edits":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"diff":{"type":"string"}},"required":["path","diff"],"additionalProperties":false}},"symbol":{"type":"string","default":""},"new_name":{"type":"string","default":""},"target_path":{"type":"string","default":""},"file_patterns":{"type":"string","default":""},"dry_run":{"type":"boolean","default":true}},"required":["action"],"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["patch","rename_symbol"],"description":"patch applies SEARCH/REPLACE diff blocks; rename_symbol renames a symbol with AST precision."},"path":{"type":"string","default":"","description":"Target file for a single patch. Use edits[] for multiple files."},"diff":{"type":"string","default":"","description":"SEARCH/REPLACE diff text for a single patch."},"edits":{"type":"array","description":"Multi-file patch list; applied in one transaction.","items":{"type":"object","properties":{"path":{"type":"string","description":"File to patch, relative to the workspace."},"diff":{"type":"string","description":"SEARCH/REPLACE diff text for this file."}},"required":["path","diff"],"additionalProperties":false}},"symbol":{"type":"string","default":"","description":"Symbol to rename (rename_symbol)."},"new_name":{"type":"string","default":"","description":"New name for rename_symbol."},"target_path":{"type":"string","default":"","description":"Directory the patch is confined to."},"file_patterns":{"type":"string","default":"","description":"Comma-separated globs limiting rename_symbol scope, e.g. src/**/*.ts."},"dry_run":{"type":"boolean","default":true,"description":"Preview the unified diff only; no files are written."}},"required":["action"],"additionalProperties":false})",
         "patch,rename_symbol",
     },
     {
         "vz_audit",
         "Sub-50ms static quality gate: cyclomatic complexity, entropy-based secret scanning, "
         "and diff-scoped audit.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["file","diff"]},"file_path":{"type":"string","default":""},"base_ref":{"type":"string","default":""},"severity":{"type":"string","enum":["all","high","medium"],"default":"all"},"run_linter":{"type":"boolean","default":false},"target_path":{"type":"string","default":""}},"required":["action"],"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["file","diff"],"description":"file audits a whole file; diff audits only changed lines."},"file_path":{"type":"string","default":"","description":"File to audit."},"base_ref":{"type":"string","default":"","description":"Git ref for a committed-range diff (diff base..HEAD). Leave empty to audit uncommitted changes (staged + unstaged vs HEAD)."},"severity":{"type":"string","enum":["all","high","medium"],"default":"all","description":"Minimum severity to report."},"run_linter":{"type":"boolean","default":false,"description":"Also run the configured linter."},"target_path":{"type":"string","default":"","description":"Directory subtree to audit, or the confine root for diff mode."}},"required":["action"],"additionalProperties":false})",
         "file,diff",
     },
     {
         "vz_whiteboard",
         "Bidirectional visual canvas bridge and native screen capture via VS Code IPC. "
-        "read saves the canvas image to a file (~/.vibezoo/whiteboard/latest.png) and returns "
-        "the path plus an MCP image block; open the file with your vision tool to see it.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["draw","read","capture"]},"commands":{"type":"string","default":""},"analyze":{"type":"boolean","default":false},"source":{"type":"string","enum":["screen","dropzone","file"],"default":"screen"},"include_image":{"type":"boolean","default":true}},"required":["action"],"additionalProperties":false})",
+        "read saves the canvas image to a file under the VIBEZOO_HOME whiteboard dir "
+        "(latest.png, or latest.jpg for JPEG rasters) and returns the path plus an MCP "
+        "image block; open the file with your vision tool to see it.",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["draw","read","capture"],"description":"draw renders commands on the canvas; read returns the canvas snapshot; capture grabs screen/dropzone/file."},"commands":{"type":"string","default":"","description":"JSON array of drawing commands (draw only); image objects must use data:image/ URIs."},"analyze":{"type":"boolean","default":false,"description":"Add OCR/SSA analysis to a screen capture (capture only; read is spatial layout)."},"source":{"type":"string","enum":["screen","dropzone","file"],"default":"screen","description":"capture source: screen, dropzone upload panel, or OS file picker."},"include_image":{"type":"boolean","default":true,"description":"Attach the raster image to the read response (set false for text only)."}},"required":["action"],"additionalProperties":false})",
         "draw,read,capture",
     },
     {
         "vz_inspect_file",
         "Multimodal file inspector: image SSA stats and OCR, DOCX, PDF, and multi-encoding "
         "text.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["list_uploads","analyze"]},"file_path":{"type":"string","default":""},"detail":{"type":"string","enum":["auto","low","high"],"default":"auto"},"ocr":{"type":"boolean","default":true},"ocr_lang":{"type":"string","default":"auto"},"include_image":{"type":"boolean","default":true},"track_dropzone":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["list_uploads","analyze"],"description":"list_uploads lists the workspace dropzone history; analyze inspects a file."},"file_path":{"type":"string","default":"","description":"File to analyze."},"detail":{"type":"string","enum":["auto","low","high"],"default":"auto","description":"SSA detail level for images."},"ocr":{"type":"boolean","default":true,"description":"Run OCR on images (skipped when tesseract is missing)."},"ocr_lang":{"type":"string","default":"auto","description":"OCR language code; auto uses the configured default."},"include_image":{"type":"boolean","default":true,"description":"Attach the image as a vision content block."},"track_dropzone":{"type":"boolean","default":false,"description":"Record the file in the workspace dropzone upload session."}},"required":["action"],"additionalProperties":false})",
         "list_uploads,analyze",
     },
     {
         "vz_web",
         "SSRF-hardened web search and noise-stripped HTML-to-Markdown page fetch.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["search","fetch"]},"query":{"type":"string","default":""},"max_results":{"type":"integer","default":5},"engine":{"type":"string","default":"auto"},"url":{"type":"string","default":""},"max_length":{"type":"integer","default":50000}},"required":["action"],"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["search","fetch"],"description":"search queries a web engine; fetch downloads a page as Markdown."},"query":{"type":"string","default":"","description":"Search query (search only)."},"max_results":{"type":"integer","default":5,"description":"Result count cap. Mandatory 10 for engine exa/auto (billing); ddg is exempt."},"engine":{"type":"string","default":"auto","description":"Search engine: auto, exa, ddg, or a custom engine name from config.json."},"url":{"type":"string","default":"","description":"Page URL to fetch (fetch only)."},"max_length":{"type":"integer","default":50000,"description":"Fetch output cap in characters."}},"required":["action"],"additionalProperties":false})",
         "search,fetch",
     },
 };
@@ -84,7 +85,10 @@ constexpr std::size_t total_schema_bytes() {
 }
 
 static_assert(kToolCount == 6, "exactly 6 vz_* tools (blueprint §1.2)");
-static_assert(total_schema_bytes() < 4800, "total schema payload < 4.8 KiB minified (blueprint §5)");
+// Payload budget raised from the blueprint's 4.8 KiB: per-parameter descriptions
+// (host UI renders them where GitHub-style MCP servers show help text) take
+// precedence; the wire envelope itself is capped at 4 MiB (ZC-8).
+static_assert(total_schema_bytes() < 16384, "total schema payload < 16 KiB minified");
 static_assert(is_valid_tool_name(kToolDefinitions[0].name), "invalid tool name");
 static_assert(is_valid_tool_name(kToolDefinitions[1].name), "invalid tool name");
 static_assert(is_valid_tool_name(kToolDefinitions[2].name), "invalid tool name");

@@ -88,10 +88,45 @@ ChildToolResult call_tool_with_home(const std::filesystem::path& home,
 // ---------------------------------------------------------------------------
 // platform: atomic write + read-back, UTF-8 Korean path round-trip
 // ---------------------------------------------------------------------------
+// Recursively require a non-empty string description on every schema node that
+// declares a type (covers nested edits[].items properties too).
+void check_schema_descriptions(const vibezoo::mcp::json& props, const std::string& prefix) {
+    for (const auto& [key, value] : props.items()) {
+        if (!value.is_object()) continue;
+        if (value.contains("type") || value.contains("properties")) {
+            VZ_CHECK_MSG(value.value("description", "").size() > 0,
+                         prefix + key + " has a non-empty string description");
+        }
+        if (value.contains("properties")) {
+            check_schema_descriptions(value["properties"], prefix + key + ".");
+        }
+        if (value.contains("items") && value["items"].is_object() &&
+            value["items"].contains("properties")) {
+            check_schema_descriptions(value["items"]["properties"], prefix + key + "[].");
+        }
+    }
+}
+
 void suite_platform(const std::filesystem::path& root) {
     const std::filesystem::path dir = root / "platform";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+
+    // Every frozen tool schema must be valid minified JSON and carry a
+    // description on each parameter (host UIs render them as help text).
+    {
+        for (const auto& def : vibezoo::mcp::kToolDefinitions) {
+            const auto parsed = vibezoo::mcp::json::parse(def.input_schema, nullptr, false);
+            if (parsed.is_discarded()) {
+                VZ_CHECK_MSG(false, std::string(def.name) + " input_schema is valid JSON");
+                continue;
+            }
+            VZ_CHECK_MSG(parsed.value("type", "") == "object" &&
+                             parsed.contains("properties") && parsed.contains("required"),
+                         std::string(def.name) + " schema has object/properties/required");
+            check_schema_descriptions(parsed["properties"], std::string(def.name) + ".");
+        }
+    }
 
     const std::filesystem::path settings_dir = dir / "settings";
     std::filesystem::create_directories(settings_dir, ec);

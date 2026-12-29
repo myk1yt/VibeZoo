@@ -39,7 +39,7 @@ setTimeout(() => {
     if (tools.length !== 6) fail.push("toolcount=" + tools.length);
     for (const n of expected) if (!tools.some(t => t.name === n)) fail.push("missing " + n);
     const schemaBytes = Buffer.byteLength(JSON.stringify(tools), "utf8");
-    if (schemaBytes > 6000) fail.push("schemaBytes=" + schemaBytes);
+    if (schemaBytes > 16384) fail.push("schemaBytes=" + schemaBytes);
     if (!call?.result?.content?.[0]?.text || call.result.isError) fail.push("outline");
     if (!nulErr) fail.push("nul-reject");
     if (ping?.result === undefined) fail.push("post-hostile-ping");
