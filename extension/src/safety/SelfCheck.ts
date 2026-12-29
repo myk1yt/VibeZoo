@@ -13,10 +13,10 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import * as crypto from 'crypto';
 import { McpConfigService, VZ_CANONICAL_TOOLS } from '../mcp/McpConfigService';
 import { SelfCheckReport, SelfCheckItem } from '../types';
 import { NativeBinaryManager } from '../native/NativeBinaryManager';
+import { workspaceKey, vibezooHome } from '../shared/workspaceKey';
 
 // ── AlarmMonitor ──────────────────────────────────────────────
 
@@ -352,13 +352,7 @@ export class SelfChecker {
       const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       let wbFile: string;
       if (ws) {
-        let real = ws;
-        try { real = fs.realpathSync.native(ws); } catch { /* keep lexical root */ }
-        const norm = real.replace(/[A-Z]/g, (c) => c.toLowerCase())
-          .replace(/\//g, '\\').replace(/\\+$/, '');
-        const key = crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
-        wbFile = path.join(process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo'),
-          'workspaces', key, 'whiteboard.json');
+        wbFile = path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'whiteboard.json');
       } else {
         wbFile = path.join(os.homedir(), '.vibezoo-whiteboard.json');
       }
