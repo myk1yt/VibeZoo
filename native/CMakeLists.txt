@@ -236,6 +236,7 @@ set(VIBEZOO_SOURCES
   src/web/charset.cpp
   src/web/html_markdown.cpp
   src/ast/ast_engine.cpp
+  src/ast/import_resolver.cpp
   src/ast/workspace_walker.cpp
   src/tools/tool_code_graph.cpp
   src/tools/tool_refactor.cpp

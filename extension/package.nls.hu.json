@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Active Subagents",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "YOLO biztonsági háló engedélyezése (yocto biztonsági mentés + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "Instant Rewind gyorsbillentyű",
   "vibezoo.build.silentMode.description": "Terminál elrejtése sikeres build esetén (Silent Build)",
-  "vibezoo.context.showFreshness.description": "Crow Context frissesség megjelenítése az állapotsoron",
-  "vibezoo.session.autoResume.description": "Előző munkamenet összegzésének automatikus megjelenítése indításkor",
   "vibezoo.visual.whiteboardEnabled.description": "Whiteboard funkció engedélyezése",
   "vibezoo.visual.uiPreviewEnabled.description": "UI Preview funkció engedélyezése",
-  "vibezoo.emotion.detectionEnabled.description": "Érzelemjel-detektálás engedélyezése (folyamatos elutasítási mintázat elemzés)",
   "vibezoo.errorCollection.enabled.description": "MCP eszközhibák automatikus gyűjtésének engedélyezése",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "Maximális hibabejegyzések száma a registry.json-ben"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }

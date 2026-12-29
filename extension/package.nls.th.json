@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Active Subagents",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "เปิดใช้งานเครือข่ายความปลอดภัย YOLO (สำรอง yocto + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "ทางลัด Instant Rewind",
   "vibezoo.build.silentMode.description": "ซ่อนเทอร์มินัลเมื่อ build สำเร็จ (Silent Build)",
-  "vibezoo.context.showFreshness.description": "แสดงความสดของ Crow Context ในแถบสถานะ",
-  "vibezoo.session.autoResume.description": "แสดงสรุปเซสชันก่อนหน้าอัตโนมัติเมื่อเริ่มต้น",
   "vibezoo.visual.whiteboardEnabled.description": "เปิดใช้งานฟีเจอร์ Whiteboard",
   "vibezoo.visual.uiPreviewEnabled.description": "เปิดใช้งานฟีเจอร์ UI Preview",
-  "vibezoo.emotion.detectionEnabled.description": "เปิดใช้งานการตรวจจับสัญญาณอารมณ์ (วิเคราะห์รูปแบบการปฏิเสธต่อเนื่อง)",
   "vibezoo.errorCollection.enabled.description": "เปิดใช้งานการรวบรวมข้อผิดพลาดของเครื่องมือ MCP อัตโนมัติ",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "จำนวนรายการข้อผิดพลาดสูงสุดใน registry.json"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }

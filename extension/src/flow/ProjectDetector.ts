@@ -14,9 +14,9 @@ interface ProjectModeMapping {
 }
 
 const MODE_MAP: ProjectModeMapping[] = [
-  { filePattern: '.zoo/config.json', targetMode: 'code_plus_crow', priority: 100, description: '.zoo/config.json 감지' },
-  { filePattern: 'AGENTS.md', targetMode: 'code_plus_crow', priority: 85, description: 'AGENTS.md 감지' },
-  { filePattern: '.roo/mcp.json', targetMode: 'code_plus_crow', priority: 80, description: '.roo/mcp.json 감지' },
+  { filePattern: '.zoo/config.json', targetMode: 'orchestrator-crow', priority: 100, description: '.zoo/config.json detected' },
+  { filePattern: 'AGENTS.md', targetMode: 'orchestrator-crow', priority: 85, description: 'AGENTS.md detected' },
+  { filePattern: '.roo/mcp.json', targetMode: 'orchestrator-crow', priority: 80, description: '.roo/mcp.json detected' },
 ];
 
 export function activateProjectDetector(
@@ -51,7 +51,7 @@ async function detectAndSuggest(
     if (fs.existsSync(configPath)) {
       const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
       if (config.defaultMode) {
-        onModeSuggested(config.defaultMode, '프로젝트 설정 파일');
+        onModeSuggested(config.defaultMode, vscode.l10n.t('project settings file'));
         return;
       }
     }
@@ -64,7 +64,7 @@ async function detectAndSuggest(
   for (const mapping of sorted) {
     const filePath = path.join(rootPath, mapping.filePattern);
     if (fs.existsSync(filePath)) {
-      onModeSuggested(mapping.targetMode, mapping.description);
+      onModeSuggested(mapping.targetMode, vscode.l10n.t(mapping.description));
       return;
     }
   }
@@ -72,7 +72,7 @@ async function detectAndSuggest(
   // 프로젝트 타입 기반 기본값
   const projectType = await detectProjectTypeFromFiles(rootPath);
   if (projectType) {
-    onModeSuggested('code', `${projectType} 프로젝트 감지`);
+    onModeSuggested('code', vscode.l10n.t('{0} project detected', projectType));
   }
 }
 

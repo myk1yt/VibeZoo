@@ -30,6 +30,16 @@ namespace {
 using mcp::ToolError;
 namespace fs = std::filesystem;
 
+// Single VIBEZOO_HOME path rule (FIX-025): backups live under VIBEZOO_HOME
+// when set (sandbox isolation), else the user profile.
+fs::path backup_root_dir() {
+    const fs::path base = [] {
+        const auto env = platform::getenv_utf8("VIBEZOO_HOME");
+        return (env && !env->empty()) ? platform::path_from_utf8(*env) : platform::home_dir();
+    }();
+    return base / ".vibezoo-backup";
+}
+
 struct PendingEdit {
     fs::path path;
     std::string before;  // raw bytes (BOM included when present)
@@ -802,7 +812,7 @@ std::string timestamp(const char* format) {
 
 void cleanup_old_backups(std::int64_t keep_days) {
     if (keep_days <= 0 || keep_days > 36500) return;
-    const auto root = platform::home_dir() / ".vibezoo-backup";
+    const auto root = backup_root_dir();
     std::error_code ec;
     if (!fs::is_directory(root, ec)) return;
     const auto age = std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
@@ -829,7 +839,6 @@ fs::path refactor_lock_path(const fs::path& root) {
 }
 
 std::vector<Backup> commit_all(const std::vector<PendingEdit>& edits, const fs::path& root) {
-    const auto home = platform::home_dir();
     const auto lock_dir = platform::vibezoo_home();
     std::error_code ec;
     fs::create_directories(lock_dir, ec);
@@ -843,7 +852,7 @@ std::vector<Backup> commit_all(const std::vector<PendingEdit>& edits, const fs::
                             platform::path_to_utf8(edit.path));
         }
     }
-    const auto day = home / ".vibezoo-backup" / timestamp("%Y-%m-%d");
+    const auto day = backup_root_dir() / timestamp("%Y-%m-%d");
     const auto stamp = timestamp("%H-%M-%S");
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1057,47 +1066,225 @@ bool valid_new_name(std::string_view name, ast::Grammar grammar) {
     return true;
 }
 
-std::vector<ast::SymbolHit> find_identifier_nodes_in(const ast::AstEngine::Snapshot& snap,
-                                                     std::string_view symbol) {
-    std::vector<ast::SymbolHit> hits;
-    if (!snap) return hits;
-    std::function<void(TSNode)> walk = [&](TSNode node) {
-        const std::string_view type = ts_node_type(node);
-        if (type == "identifier" || type == "property_identifier" ||
-            type == "shorthand_property_identifier" ||
-            type == "shorthand_property_identifier_pattern" ||
-            type == "type_identifier" || type == "field_identifier") {
-            bool excluded = false;
-            for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-                 parent = ts_node_parent(parent)) {
-                const std::string_view parent_type = ts_node_type(parent);
-                if (parent_type == "template_substitution" || parent_type == "interpolation") break;
-                if (parent_type == "comment" || parent_type == "line_comment" ||
-                    parent_type == "block_comment" || parent_type == "string" ||
-                    parent_type == "template_string" || parent_type == "string_literal" ||
-                    parent_type == "interpreted_string_literal" ||
-                    parent_type == "raw_string_literal" || parent_type == "char_literal") {
-                    excluded = true;
-                    break;
-                }
-            }
-            const auto start = ts_node_start_byte(node);
-            const auto end = ts_node_end_byte(node);
-            if (!excluded && end >= start && end <= snap.text->size() &&
-                snap.text->substr(start, end - start) == symbol) {
-                ast::SymbolHit hit;
-                hit.name = std::string(symbol);
-                hit.kind = "usage";
-                hit.start_byte = start;
-                hit.end_byte = end;
-                hits.push_back(std::move(hit));
+struct RenameCounts {
+    std::size_t member_skipped = 0;
+    std::size_t shadow_skipped = 0;
+    std::size_t shorthand_rewritten = 0;
+    std::size_t import_aliased = 0;
+    std::size_t import_skipped = 0;
+};
+
+std::string rename_notes(const RenameCounts& counts) {
+    std::string notes;
+    if (counts.member_skipped > 0) {
+        notes += "- skipped " + std::to_string(counts.member_skipped) +
+                 " member/key occurrences (use a member-aware rename)\n";
+    }
+    if (counts.shadow_skipped > 0) {
+        notes += "- skipped " + std::to_string(counts.shadow_skipped) +
+                 " shadowed inner-scope occurrence(s)\n";
+    }
+    if (counts.shorthand_rewritten > 0) {
+        notes += "- rewrote " + std::to_string(counts.shorthand_rewritten) +
+                 " shorthand property occurrence(s) to `key: newName` (keys preserved)\n";
+    }
+    if (counts.import_aliased > 0) {
+        notes += "- aliased " + std::to_string(counts.import_aliased) +
+                 " external import specifier(s) to keep the imported name bound\n";
+    }
+    if (counts.import_skipped > 0) {
+        notes += "- skipped " + std::to_string(counts.import_skipped) +
+                 " import specifier occurrence(s) that cannot be aliased safely\n";
+    }
+    return notes;
+}
+
+struct ImportSpecifierInfo {
+    bool located = false;
+    bool external = false;
+    bool is_local_alias = false;
+    bool has_alias = false;
+};
+
+// Inspects the import_specifier around a hit: whether the hit is the local
+// binding (the name itself, or an existing `as` alias) and whether the module
+// is external (non-relative). A non-relative import binds a remote export name,
+// so renaming the local symbol requires an `as` alias instead of a bare swap.
+ImportSpecifierInfo inspect_import_specifier(const ast::AstEngine::Snapshot& snap,
+                                             const ast::SymbolHit& hit) {
+    ImportSpecifierInfo info;
+    if (!snap) return info;
+    TSNode node = ts_node_named_descendant_for_byte_range(snap.root(), hit.start_byte, hit.end_byte);
+    while (!ts_node_is_null(node) &&
+           (ts_node_start_byte(node) != hit.start_byte || ts_node_end_byte(node) != hit.end_byte)) {
+        node = ts_node_parent(node);
+    }
+    if (ts_node_is_null(node)) return info;
+    const TSNode specifier = ts_node_parent(node);
+    if (ts_node_is_null(specifier) ||
+        std::string_view(ts_node_type(specifier)) != "import_specifier") {
+        return info;
+    }
+    const TSNode name_node = ts_node_child_by_field_name(specifier, "name", 4);
+    const TSNode alias_node = ts_node_child_by_field_name(specifier, "alias", 5);
+    if (ts_node_is_null(name_node)) return info;
+    info.located = true;
+    info.has_alias = !ts_node_is_null(alias_node);
+    info.is_local_alias = info.has_alias &&
+                          ts_node_start_byte(alias_node) == hit.start_byte &&
+                          ts_node_end_byte(alias_node) == hit.end_byte;
+    std::string module;
+    for (TSNode statement = ts_node_parent(specifier); !ts_node_is_null(statement);
+         statement = ts_node_parent(statement)) {
+        if (std::string_view(ts_node_type(statement)) != "import_statement") continue;
+        const TSNode source = ts_node_child_by_field_name(statement, "source", 6);
+        if (!ts_node_is_null(source)) {
+            const auto start = ts_node_start_byte(source);
+            const auto end = ts_node_end_byte(source);
+            if (end >= start && end <= snap.text->size()) {
+                module = snap.text->substr(start, end - start);
             }
         }
-        const std::uint32_t count = ts_node_named_child_count(node);
-        for (std::uint32_t i = 0; i < count; ++i) walk(ts_node_named_child(node, i));
+        break;
+    }
+    if (module.size() >= 2 && (module.front() == '\'' || module.front() == '"' ||
+                               module.front() == '`') && module.back() == module.front()) {
+        module = module.substr(1, module.size() - 2);
+    }
+    info.external = !module.empty() && module.front() != '.';
+    return info;
+}
+
+struct PlannedRename {
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    std::string replacement;
+};
+
+enum class ImportBinding {
+    kNone,          // not inside an import construct
+    kLocalBinding,  // local name the import introduces: rename in place
+    kExternalName,  // external module export: alias with `as` or skip
+    kRemoteName,    // remote module/name that must not be rewritten
+};
+
+TSNode identifier_node_at(const ast::AstEngine::Snapshot& snap, const ast::SymbolHit& hit) {
+    TSNode node = ts_node_named_descendant_for_byte_range(snap.root(), hit.start_byte, hit.end_byte);
+    while (!ts_node_is_null(node) &&
+           (ts_node_start_byte(node) != hit.start_byte || ts_node_end_byte(node) != hit.end_byte)) {
+        node = ts_node_parent(node);
+    }
+    return node;
+}
+
+bool node_within(TSNode outer, TSNode inner) {
+    return !ts_node_is_null(outer) && !ts_node_is_null(inner) &&
+           ts_node_start_byte(outer) <= ts_node_start_byte(inner) &&
+           ts_node_end_byte(outer) >= ts_node_end_byte(inner);
+}
+
+// TS/JS import specifiers carry node_kind == "import_specifier"; the Python,
+// Go and Rust grammars have no such node, so classify their import hits from
+// the AST shape. Relative imports point at a workspace module that the same
+// rename pass rewrites, so in-place renaming stays correct; absolute/external
+// import names belong to another module and are aliased or skipped.
+ImportBinding classify_import_binding(const ast::AstEngine::Snapshot& snap,
+                                      const ast::SymbolHit& hit,
+                                      std::string_view symbol,
+                                      ast::Grammar grammar) {
+    if (!snap) return ImportBinding::kNone;
+    const TSNode node = identifier_node_at(snap, hit);
+    if (ts_node_is_null(node)) return ImportBinding::kNone;
+    const auto type_of = [](TSNode n) { return std::string_view(ts_node_type(n)); };
+    const auto within_field = [&](TSNode owner, const char* field, std::uint32_t field_len) {
+        return node_within(ts_node_child_by_field_name(owner, field, field_len), node);
     };
-    walk(snap.root());
-    return hits;
+    for (TSNode ancestor = ts_node_parent(node), child = node; !ts_node_is_null(ancestor);
+         child = ancestor, ancestor = ts_node_parent(ancestor)) {
+        const std::string_view type = type_of(ancestor);
+        if (grammar == ast::Grammar::kPython) {
+            if (type == "aliased_import") {
+                return within_field(ancestor, "alias", 5) ? ImportBinding::kLocalBinding
+                                                          : ImportBinding::kRemoteName;
+            }
+            if (type == "import_from_statement") {
+                if (within_field(ancestor, "module_name", 11)) return ImportBinding::kRemoteName;
+                bool relative = false;
+                for (std::uint32_t i = 0; i < ts_node_named_child_count(ancestor); ++i) {
+                    if (type_of(ts_node_named_child(ancestor, i)) == "relative_import") relative = true;
+                }
+                if (relative) return ImportBinding::kLocalBinding;
+                const auto start = ts_node_start_byte(child);
+                const auto end = ts_node_end_byte(child);
+                const bool simple_name = type_of(child) == "dotted_name" && end >= start &&
+                                         end <= snap.text->size() &&
+                                         snap.text->substr(start, end - start) == symbol;
+                return simple_name ? ImportBinding::kExternalName : ImportBinding::kRemoteName;
+            }
+            if (type == "import_statement") return ImportBinding::kRemoteName;
+        } else if (grammar == ast::Grammar::kGo) {
+            if (type == "import_spec") {
+                return within_field(ancestor, "name", 4) ? ImportBinding::kLocalBinding
+                                                         : ImportBinding::kRemoteName;
+            }
+        } else if (grammar == ast::Grammar::kRust) {
+            if (type == "use_as_clause") {
+                return within_field(ancestor, "alias", 5) ? ImportBinding::kLocalBinding
+                                                          : ImportBinding::kRemoteName;
+            }
+            if (type == "use_declaration") {
+                const auto start = ts_node_start_byte(ancestor);
+                if (start > hit.start_byte || hit.start_byte > snap.text->size()) {
+                    return ImportBinding::kRemoteName;
+                }
+                std::string_view prefix(snap.text->data() + start, hit.start_byte - start);
+                const auto use_pos = prefix.rfind("use");
+                if (use_pos != std::string_view::npos) prefix = prefix.substr(use_pos + 3);
+                const auto first = prefix.find_first_not_of(" \t\r\n");
+                prefix = first == std::string_view::npos ? std::string_view{} : prefix.substr(first);
+                if (prefix.starts_with("crate::") || prefix.starts_with("self::") ||
+                    prefix.starts_with("super::")) {
+                    return ImportBinding::kLocalBinding;
+                }
+                // An external use path segment followed by `::` names a remote
+                // module; only the final segment is the imported binding that
+                // `as` can alias.
+                const auto end = ts_node_end_byte(ancestor);
+                if (end < snap.text->size() && hit.end_byte <= end) {
+                    std::string_view tail(snap.text->data() + hit.end_byte,
+                                          end - hit.end_byte);
+                    const auto next = tail.find_first_not_of(" \t\r\n");
+                    if (next != std::string_view::npos && tail.substr(next).starts_with("::")) {
+                        return ImportBinding::kRemoteName;
+                    }
+                }
+                return ImportBinding::kExternalName;
+            }
+        }
+    }
+    return ImportBinding::kNone;
+}
+
+// Member/key contexts beyond node_kind: Python attribute names
+// (`obj.targetName`) and keyword-argument labels (`f(targetName=1)`) are
+// identifiers in that grammar but name members, not the local symbol.
+// Dictionary keys (`{targetName: 1}`) are runtime expressions in Python and
+// stay renamable.
+bool is_member_or_key_identifier(const ast::AstEngine::Snapshot& snap,
+                                 const ast::SymbolHit& hit,
+                                 ast::Grammar grammar) {
+    if (grammar != ast::Grammar::kPython || !snap) return false;
+    const TSNode node = identifier_node_at(snap, hit);
+    if (ts_node_is_null(node)) return false;
+    const TSNode parent = ts_node_parent(node);
+    if (ts_node_is_null(parent)) return false;
+    const std::string_view parent_type(ts_node_type(parent));
+    const auto is_field = [&](const char* field, std::uint32_t len) {
+        return node_within(ts_node_child_by_field_name(parent, field, len), node);
+    };
+    if (parent_type == "attribute") return is_field("attribute", 9);
+    if (parent_type == "keyword_argument") return is_field("name", 4);
+    return false;
 }
 
 mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool dry_run) {
@@ -1116,6 +1303,7 @@ mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool 
     std::vector<PendingEdit> edits;
     std::string preview = "## Rename preview\n";
     std::size_t total = 0;
+    RenameCounts counts;
     for (const auto& path : files) {
         const fs::path confined = confine_to_directory(root, path);
         const auto grammar = ast::grammar_for_extension(platform::path_to_utf8(confined.extension()));
@@ -1129,22 +1317,100 @@ mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool 
         const std::size_t bom_len = bom_prefix_length(before_raw);
         const bool crlf = majority_crlf(std::string_view(before_raw).substr(bom_len));
         std::string after = normalize_newlines(std::string_view(before_raw).substr(bom_len));
-        auto hits = find_identifier_nodes_in(engine.snapshot(confined, after), symbol);
+        // In-memory overload: the AST is parsed from the normalized buffer that
+        // was just read once, so hit offsets and replaced text cannot diverge.
+        const auto hits = engine.find_identifier_nodes(confined, after, symbol);
         if (hits.empty()) continue;
-        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
-            return a.start_byte > b.start_byte;
+        const bool can_alias = grammar == ast::Grammar::kTypescript ||
+                               grammar == ast::Grammar::kTsx ||
+                               grammar == ast::Grammar::kJavascript;
+        // Non-TS grammars spell imports and member accesses as plain
+        // identifier nodes, so one in-memory snapshot is reused to classify
+        // those hits; TS import_specifiers are resolved from the same tree.
+        ast::AstEngine::Snapshot context_snap;
+        bool context_snap_loaded = false;
+        const auto load_context = [&]() -> const ast::AstEngine::Snapshot& {
+            if (!context_snap_loaded) {
+                context_snap = engine.snapshot(confined, after);
+                context_snap_loaded = true;
+            }
+            return context_snap;
+        };
+        std::vector<PlannedRename> planned;
+        planned.reserve(hits.size());
+        for (const auto& hit : hits) {
+            if (hit.shadowed) {
+                ++counts.shadow_skipped;
+                continue;
+            }
+            const std::string& kind = hit.node_kind;
+            if (kind == "property_identifier" || kind == "field_identifier") {
+                ++counts.member_skipped;
+                continue;
+            }
+            if (grammar == ast::Grammar::kPython &&
+                is_member_or_key_identifier(load_context(), hit, grammar)) {
+                ++counts.member_skipped;
+                continue;
+            }
+            std::string replacement = new_name;
+            if (kind == "shorthand_property_identifier" ||
+                kind == "shorthand_property_identifier_pattern") {
+                replacement = symbol + ": " + new_name;
+                ++counts.shorthand_rewritten;
+            } else if (kind == "import_specifier") {
+                const ImportSpecifierInfo info = inspect_import_specifier(load_context(), hit);
+                if (info.located && !info.is_local_alias && info.external) {
+                    if (info.has_alias) {
+                        ++counts.import_skipped;
+                        continue;
+                    }
+                    if (can_alias) {
+                        replacement = symbol + " as " + new_name;
+                        ++counts.import_aliased;
+                    } else {
+                        ++counts.import_skipped;
+                        continue;
+                    }
+                }
+            } else if (grammar != ast::Grammar::kTypescript &&
+                       grammar != ast::Grammar::kTsx &&
+                       grammar != ast::Grammar::kJavascript) {
+                switch (classify_import_binding(load_context(), hit, symbol, grammar)) {
+                    case ImportBinding::kNone:
+                    case ImportBinding::kLocalBinding:
+                        break;
+                    case ImportBinding::kRemoteName:
+                        ++counts.import_skipped;
+                        continue;
+                    case ImportBinding::kExternalName:
+                        if (grammar == ast::Grammar::kPython || grammar == ast::Grammar::kRust) {
+                            replacement = symbol + " as " + new_name;
+                            ++counts.import_aliased;
+                        } else {
+                            ++counts.import_skipped;
+                            continue;
+                        }
+                        break;
+                }
+            }
+            planned.push_back({hit.start_byte, hit.end_byte, std::move(replacement)});
+        }
+        if (planned.empty()) continue;
+        std::sort(planned.begin(), planned.end(), [](const PlannedRename& a, const PlannedRename& b) {
+            return a.start > b.start;
         });
         std::uint32_t previous = static_cast<std::uint32_t>(after.size());
         std::size_t file_occurrences = 0;
-        for (const auto& hit : hits) {
-            const std::size_t length = hit.end_byte - hit.start_byte;
-            if (hit.end_byte > after.size() ||
-                after.compare(hit.start_byte, length, symbol) != 0) {
+        for (const auto& item : planned) {
+            const std::size_t length = item.end - item.start;
+            if (item.end > after.size() ||
+                after.compare(item.start, length, symbol) != 0) {
                 throw ToolError("rename slice verification failed for " + platform::path_to_utf8(confined));
             }
-            if (hit.end_byte > previous) continue;
-            after.replace(hit.start_byte, length, new_name);
-            previous = hit.start_byte;
+            if (item.end > previous) continue;
+            after.replace(item.start, length, item.replacement);
+            previous = item.start;
             ++file_occurrences;
         }
         if (file_occurrences == 0) continue;
@@ -1156,18 +1422,19 @@ mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool 
                                        normalize_newlines(std::string_view(before_raw).substr(bom_len)),
                                        normalize_newlines(std::string_view(edits.back().after).substr(bom_len)));
     }
-    if (edits.empty()) return {"Rename found 0 identifier occurrences.\n", std::nullopt, "", false};
+    const std::string notes = rename_notes(counts);
+    if (edits.empty()) return {"Rename found 0 identifier occurrences.\n" + notes, std::nullopt, "", false};
     if (!dry_run) {
         const auto backups = commit_all(edits, root);
         std::string text = "Renamed `" + symbol + "` to `" + new_name + "`: " +
                            std::to_string(total) + " occurrence(s) in " +
-                           std::to_string(edits.size()) + " file(s).\n";
+                           std::to_string(edits.size()) + " file(s).\n" + notes;
         for (const auto& backup : backups) text += "- Backup: `" + platform::path_to_utf8(backup.path) + "`\n";
         return {std::move(text), std::nullopt, "", false};
     }
     preview += "\nRename `" + symbol + "` -> `" + new_name + "`: " + std::to_string(total) +
                " occurrence(s) in " + std::to_string(edits.size()) +
-               " file(s); dry run, no files written.\n";
+               " file(s); dry run, no files written.\n" + notes;
     return {truncate_utf8(preview, 512 * 1024), std::nullopt, "", false};
 }
 

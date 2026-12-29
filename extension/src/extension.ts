@@ -2,6 +2,7 @@
 // Zoo Code 소스 코드를 전혀 수정하지 않는 독립 동반자 확장.
 // Native C++20 단일 바이너리(vibezoo.exe) 기준으로 재구성 (§8.3):
 //   - eager activate() < 25ms: StatusBar + NativeBinaryManager(동기 서브프로세스 0) + 명령/트리 등록
+//     + YOLO 안전망(onWillSaveTextDocument 리스너) 동기 등록
 //   - deferred 1500ms: ensureInstalledAndConfigured, VisualVibePanels, ErrorCollection
 
 import * as vscode from 'vscode';
@@ -17,11 +18,10 @@ import { YoctoManager } from './safety/YoctoManager';
 import { ConfigService } from './config/ConfigService';
 import { setReinstallBinaryFn, SelfChecker } from './safety/SelfCheck';
 import { GitStashManager } from './safety/GitStashManager';
-import { ContextIndicator, ExplainLessSuggestor, EmotionalDetector } from './context/ContextIntelligence';
 import { NativeBinaryManager } from './native/NativeBinaryManager';
 import { VisualVibePanels } from './visual/VisualVibePanels';
 import { activateErrorCollection, markErrorsAsSeen, resetErrorRegistry } from './flow/ErrorCollection';
-import { McpConfigService, setMcpUiLanguage } from './mcp/McpConfigService';
+import { McpConfigService, setMcpBinaryPathResolver, setMcpUiLanguage } from './mcp/McpConfigService';
 import { ensureWorkspaceTemplates } from './platform/TemplateStore';
 import { showFirstRunNotice } from './ui/FirstRunNotice';
 
@@ -31,13 +31,17 @@ const _activeExtensions = new Set<string>();
 let statusBar: StatusBarManager;
 let yocto: YoctoManager | undefined;
 let gitStash: GitStashManager | undefined;
-let yoloSafetyInitialized = false;
 let treeScanner: ProjectTreeScanner;
-let contextIndicator: ContextIndicator;
-let explainLess: ExplainLessSuggestor;
-let emotionalDetector: EmotionalDetector;
 let nativeBinaryManager: NativeBinaryManager;
 let visualPanels: VisualVibePanels;
+let subagentsProvider: ActiveSubagentsProvider | undefined;
+let deferredTimer: NodeJS.Timeout | undefined;
+let activeExtensionId: string | undefined;
+
+/** yolo.enabled 설정을 동적으로 조회한다 */
+function isYoloEnabled(): boolean {
+  return vscode.workspace.getConfiguration('vibezoo').get<boolean>('yolo.enabled', true) !== false;
+}
 
 // ── Activate ─────────────────────────────────────────────────
 
@@ -52,8 +56,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return;
   }
   _activeExtensions.add(extId);
+  activeExtensionId = extId;
 
-  const version: string = context.extension?.packageJSON?.version ?? '0.17.0';
+  const version: string = context.extension?.packageJSON?.version ?? 'unknown';
   console.log(`[VibeZoo] 🚀 활성화 시작... (v${version})`);
 
   // ── Eager (<25ms synchronous budget) ─────────────────────
@@ -66,6 +71,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   // NativeBinaryManager — 생성만 하고 동기 서브프로세스는 실행하지 않음
   nativeBinaryManager = new NativeBinaryManager(context);
+  // MCP 엔트리 command는 실제 해석된 바이너리 경로를 사용한다 (FIX-070)
+  setMcpBinaryPathResolver(() => nativeBinaryManager.getBinaryPath());
   setReinstallBinaryFn(async () => {
     console.log('[VibeZoo] SelfCheck → 네이티브 바이너리 재설치 요청');
     return nativeBinaryManager.ensureInstalledAndConfigured();
@@ -79,29 +86,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   treeScanner = new ProjectTreeScanner();
 
-  // ── Wave 2: YOLO Safety Net (lazy onWillSaveTextDocument 프록시) ──
-  const yoloEnabled = vscode.workspace.getConfiguration('vibezoo').get('yolo.enabled', true);
-  const ensureYoloSafetyNet = (): void => {
-    if (!yoloEnabled || yoloSafetyInitialized) return;
-    yoloSafetyInitialized = true;
-    yocto = new YoctoManager();
-    yocto.activate(context);
-    gitStash = new GitStashManager();
-  };
-  context.subscriptions.push(
-    vscode.workspace.onWillSaveTextDocument(() => { ensureYoloSafetyNet(); })
-  );
-
-  // ── Wave 3: Context Intelligence ─────────────────────────
-  contextIndicator = new ContextIndicator();
-  explainLess = new ExplainLessSuggestor();
-  emotionalDetector = new EmotionalDetector();
+  // ── Wave 2: YOLO Safety Net — 리스너를 activate() 시점에 동기 등록 (FIX-019) ──
+  // 실제 백업 I/O는 onWillSaveTextDocument의 e.waitUntil에서 비동기로 처리된다.
+  yocto = new YoctoManager();
+  yocto.activate(context);
+  gitStash = new GitStashManager();
 
   // ── TreeView Providers ──────────────────────────────────
-  const subagentsProvider = new ActiveSubagentsProvider();
+  subagentsProvider = new ActiveSubagentsProvider();
   subagentsProvider.setNativeBinaryManager(nativeBinaryManager);
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('vibezoo.activeSubagents', subagentsProvider)
+    vscode.window.registerTreeDataProvider('vibezoo.activeSubagents', subagentsProvider),
+    // 30초 주기 interval 정리 (deactivate/구독 해제 시 stopHealthCheck)
+    subagentsProvider
   );
 
   // ── Wave 5: Visual Vibe (생성만 — activate는 deferred) ────
@@ -200,13 +197,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.commands.registerCommand('vibezoo.installNative', async () => {
       statusBar.showProgress(vscode.l10n.t('Installing VibeZoo native binary...'));
-      const ok = await nativeBinaryManager.ensureInstalledAndConfigured();
+      let ok = false;
+      try {
+        ok = await nativeBinaryManager.ensureInstalledAndConfigured();
+      } catch (err: any) {
+        console.warn('[VibeZoo] 네이티브 설치 예외:', err?.message);
+      }
       if (ok) {
         vscode.window.showInformationMessage(vscode.l10n.t('✅ VibeZoo: Native binary installed & configured (stdio · 6 tools).'));
         statusBar.setLastError(undefined);
-        subagentsProvider.startHealthCheck();
+        subagentsProvider?.startHealthCheck();
       } else {
-        vscode.window.showErrorMessage(vscode.l10n.t('❌ VibeZoo: Native install failed. Check that vibezoo.exe is available.'));
+        const failure = vscode.l10n.t('❌ VibeZoo: Native install failed. Check that vibezoo.exe is available.');
+        vscode.window.showErrorMessage(failure);
+        // 스피너 해제 + 마지막 에러 표시 (_refreshDisplay 갱신)
+        statusBar.setLastError(failure);
       }
     })
   );
@@ -214,8 +219,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Instant Rewind (선택적 sessionName 인자 — YOLO History TreeItem에서 전달)
   context.subscriptions.push(
     vscode.commands.registerCommand('vibezoo.instantRewind', async (sessionName?: string) => {
-      ensureYoloSafetyNet();
-      if (!yocto) {
+      if (!isYoloEnabled() || !yocto) {
         vscode.window.showWarningMessage(vscode.l10n.t('VibeZoo: YOLO safety net is disabled.'));
         return;
       }
@@ -230,14 +234,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // Toggle YOLO Mode
+  // Toggle YOLO Mode — 실제 ON/OFF 토글 (FIX-073)
   context.subscriptions.push(
     vscode.commands.registerCommand('vibezoo.toggleYolo', async () => {
-      ensureYoloSafetyNet();
-      if (!gitStash) {
+      if (!isYoloEnabled()) {
         vscode.window.showWarningMessage(vscode.l10n.t('VibeZoo: YOLO safety net is disabled.'));
         return;
       }
+      if (!gitStash) return;
+
+      if (gitStash.isInYoloMode()) {
+        const keepLabel = vscode.l10n.t('Keep changes');
+        const restoreLabel = vscode.l10n.t('Restore stash');
+        const choice = await vscode.window.showWarningMessage(
+          vscode.l10n.t('VibeZoo: Exit YOLO mode? Choose how to handle changes made during YOLO.'),
+          { modal: true },
+          keepLabel,
+          restoreLabel
+        );
+        if (choice !== keepLabel && choice !== restoreLabel) {
+          return; // 취소 — YOLO 모드 유지
+        }
+        await gitStash.exitYolo(choice === keepLabel);
+        statusBar.setYoloStatus(false);
+        return;
+      }
+
       const entered = await gitStash.enterYolo();
       if (entered) {
         statusBar.setYoloStatus(true);
@@ -379,7 +401,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.l10n.t('| Key | Function |'),
         '|:---|:---|',
         vscode.l10n.t('| **Ctrl+Shift+Z** | Instant Rewind |'),
-        vscode.l10n.t('| **Ctrl+Shift+R** | Session Resume |'),
         vscode.l10n.t('| **Ctrl+Shift+B** | Open Whiteboard |'),
         '',
         vscode.l10n.t('## Commands (`Ctrl+Shift+P`)'),
@@ -402,7 +423,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         '',
         vscode.l10n.t('## Auto Features'),
         vscode.l10n.t('- 📸 yocto Backup (Real-time save of file changes)'),
-        vscode.l10n.t('- 🛡️ Guard.git (.git directory ACL protection)'),
         vscode.l10n.t('- 🐞 Error Collection (registry.json polling)'),
       ].join('\n');
       const doc = await vscode.workspace.openTextDocument({ content: help, language: 'markdown' });
@@ -412,7 +432,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 
   // ── Deferred 1500ms (§8.3): 무거운 초기화 ────────────────
-  setTimeout(() => {
+  deferredTimer = setTimeout(() => {
+    deferredTimer = undefined;
     void (async () => {
       // 1) 네이티브 바이너리 자동 설치/설정 (install --tools zoo-code --json)
       let installOk = false;
@@ -446,33 +467,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       // 3) Native 상태 트리 주기 갱신 시작
       try {
-        subagentsProvider.startHealthCheck();
+        subagentsProvider?.startHealthCheck();
       } catch (err: any) {
         console.warn('[VibeZoo] Native 상태 갱신 시작 실패 (비치명적):', err?.message);
       }
 
-      // 4) YOLO 세이프티 넷 (Guard.git OFF 시에도 세션 스냅샷 기반 복원은 동작)
-      try {
-        ensureYoloSafetyNet();
-      } catch (err: any) {
-        console.warn('[VibeZoo] YOLO 초기화 실패 (비치명적):', err?.message);
-      }
-
-      // 5) ProjectTreeScanner 백그라운드 초기화
+      // 4) ProjectTreeScanner 백그라운드 초기화
       try {
         await treeScanner.initialize(context);
       } catch (err: any) {
         console.warn('[VibeZoo] TreeScanner 초기화 실패 (비치명적):', err?.message);
       }
 
-      // 7) VisualVibePanels 파일 감시 시작
+      // 5) VisualVibePanels 파일 감시 시작
       try {
         visualPanels.activate();
       } catch (err: any) {
         console.warn('[VibeZoo] VisualVibePanels 활성화 실패 (비치명적):', err?.message);
       }
 
-      // 8) Error Collection 시작
+      // 6) Error Collection 시작
       try {
         activateErrorCollection(context, statusBar);
       } catch (err: any) {
@@ -480,7 +494,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
 
 
-      // 10) 활성화 완료 후 SelfCheck 백그라운드 실행
+      // 7) 활성화 완료 후 SelfCheck 백그라운드 실행
       try {
         const selfChecker = new SelfChecker(version, nativeBinaryManager);
         const report = await selfChecker.runAll();
@@ -506,6 +520,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })();
   }, 1500);
 
+  // 1500ms 지연 타이머 정리 등록 (deactivate/구독 해제 시 clearTimeout)
+  context.subscriptions.push({
+    dispose: () => {
+      if (deferredTimer) {
+        clearTimeout(deferredTimer);
+        deferredTimer = undefined;
+      }
+    },
+  });
+
   console.log('[VibeZoo] ✅ 활성화 완료');
 }
 
@@ -514,10 +538,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 export function deactivate(): void {
   console.log('[VibeZoo] 비활성화');
 
+  if (deferredTimer) {
+    clearTimeout(deferredTimer);
+    deferredTimer = undefined;
+  }
+  subagentsProvider?.dispose();
+  subagentsProvider = undefined;
   treeScanner?.dispose();
   yocto?.dispose();
+  yocto = undefined;
+  gitStash = undefined;
   visualPanels?.dispose();
   statusBar?.dispose();
+  if (activeExtensionId) {
+    _activeExtensions.delete(activeExtensionId);
+    activeExtensionId = undefined;
+  }
 }
 
 // ── Helpers ─────────────────────────────────────────────────

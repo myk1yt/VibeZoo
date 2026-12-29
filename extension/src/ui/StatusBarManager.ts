@@ -1,9 +1,8 @@
 // VibeZoo: StatusBar 통합 관리자
-// VibeZoo 상태, Crow 연결 상태, YOLO 모드, CIM 모드, 권장 모드 제안 표시
+// VibeZoo 상태, YOLO 모드, 권장 모드 제안 표시
 //
-// ★ 중요: setActive()와 setCrowStatus()가 서로의 tooltip을 덮어쓰지 않도록
-//   _baseTooltip(기본 메시지)과 _crowSuffix(Crow 상태)를 분리해서 관리한다.
-// ★ M3-F: CIM 모드 on/off 표시 추가
+// ★ 중요: setActive()와 다른 상태 표시가 서로의 tooltip을 덮어쓰지 않도록
+//   _baseTooltip(기본 메시지)을 별도로 관리한다.
 //
 // ★ v0.13.0: NotificationThrottle 통합 — 모든 showInformationMessage /
 //   showWarningMessage 호출부에 throttle 적용
@@ -98,22 +97,23 @@ export class StatusBarManager {
   private modeSuggestionTimer: NodeJS.Timeout | null = null;
   private savedText: string = '';
   private savedTooltip: string = '';
-  private savedCommand: string | vscode.Command | undefined = '';
-  private _crowConnected: boolean = false;
-  private _cimActive: boolean = false;
   private _yoloActive: boolean = false;
+
+  /** packageJSON.version 주입본 (없으면 툴팁에서 버전 표기를 생략) */
+  private _version: string;
 
   /** P4: 에러 카운트 표시 */
   private _errorCount: number = 0;
   private _criticalErrorCount: number = 0;
 
-  /** setActive()로 설정된 base tooltip (Crow 접미사 제외) */
+  /** setActive()로 설정된 base tooltip */
   private _baseTooltip: string = vscode.l10n.t('VibeZoo: Active');
 
   /** ★ Task 6: 마지막 에러 메시지 (tooltip에 표시) */
   private _lastError: string | undefined;
 
-  constructor() {
+  constructor(packageJSON?: { version?: string }) {
+    this._version = typeof packageJSON?.version === 'string' ? packageJSON.version : '';
     this.item = vscode.window.createStatusBarItem(
       vscode.StatusBarAlignment.Right,
       100
@@ -134,17 +134,9 @@ export class StatusBarManager {
     this._refreshDisplay();
   }
 
-  /** 내부: _baseTooltip + Crow 접미사 + CIM/YOLO/GUARD 상태 + lastError로 tooltip 재구성 */
+  /** 내부: _baseTooltip + YOLO/에러 상태로 tooltip 재구성 */
   private _composeTooltip(): string {
     let tooltip = this._baseTooltip;
-    if (this._crowConnected) {
-      tooltip += vscode.l10n.t(' | Crow: Connected');
-    } else {
-      tooltip += vscode.l10n.t(' | Crow: Disconnected');
-    }
-    if (this._cimActive) {
-      tooltip += vscode.l10n.t(' | CIM: ON');
-    }
     if (this._yoloActive) {
       tooltip += vscode.l10n.t(' | YOLO: ON');
     }
@@ -157,14 +149,10 @@ export class StatusBarManager {
 
   /** 상태바 텍스트 구성 (네이티브 stdio — 포트 없음) */
   private _composeText(): string {
-    let text = vscode.l10n.t('🐾 VibeZoo');
-    if (this._cimActive) {
-      text = vscode.l10n.t('$(eye) VibeZoo');
-    }
     if (this._yoloActive) {
-      text = vscode.l10n.t('$(flame) VibeZoo YOLO');
+      return vscode.l10n.t('$(flame) VibeZoo YOLO');
     }
-    return text;
+    return vscode.l10n.t('🐾 VibeZoo');
   }
 
   /** 내부: _composeText() + 에러 카운트 반영 (P4) */
@@ -187,23 +175,17 @@ export class StatusBarManager {
   }
 
   /** VibeZoo 활성 상태 표시 (네이티브 stdio — 포트 미사용) */
-  setActive(active: boolean, crowConnected?: boolean): void {
-    if (crowConnected !== undefined) {
-      this._crowConnected = crowConnected;
-    }
+  setActive(active: boolean): void {
     if (active) {
-      this._baseTooltip = vscode.l10n.t('VibeZoo Native C++20 v0.17.0 (6 core vz_* tools · stdio)');
+      this._baseTooltip = vscode.l10n.t(
+        'VibeZoo Native C++20 {0}(6 core vz_* tools · stdio)',
+        this._version ? `v${this._version} ` : ''
+      );
       this.item.backgroundColor = undefined;
     } else {
       this._baseTooltip = vscode.l10n.t('VibeZoo: Inactive');
       this.item.backgroundColor = undefined;
     }
-    this._refreshDisplay();
-  }
-
-  /** Crow 연결 상태 표시 */
-  setCrowStatus(connected: boolean): void {
-    this._crowConnected = connected;
     this._refreshDisplay();
   }
 
@@ -218,40 +200,20 @@ export class StatusBarManager {
     }
   }
 
-  /** CIM (Continuous Improvement Mode) 상태 표시 */
-  setCimStatus(active: boolean): void {
-    this._cimActive = active;
-    if (active) {
-      // CIM 활성화 시 반짝이는 효과
-      this.item.text = vscode.l10n.t('$(eye) VibeZoo CIM');
-    } else {
-      this._refreshDisplay();
-    }
-    this.item.tooltip = this._composeTooltip();
-    this.item.show();
-  }
-
   /** 권장 모드 제안 (5초 후 자동 복구) */
   suggestMode(mode: string, reason: string): void {
     if (this.modeSuggestionTimer) clearTimeout(this.modeSuggestionTimer);
 
     this.savedText = this.item.text;
     this.savedTooltip = String(this.item.tooltip);
-    this.savedCommand = this.item.command;
-    const savedCrowConnected = this._crowConnected;
 
     this.item.text = vscode.l10n.t('$(gear) Suggested: {0}', mode);
-    this.item.tooltip = vscode.l10n.t('VibeZoo: {0}\nClick to change mode', reason);
-    this.item.command = undefined;
+    this.item.tooltip = vscode.l10n.t('VibeZoo: {0}', reason);
 
     this.modeSuggestionTimer = setTimeout(() => {
       this.modeSuggestionTimer = null;
       this.item.text = this.savedText || this._composeText();
       this.item.tooltip = this.savedTooltip || this._composeTooltip();
-      this.item.command = this.savedCommand || 'vibezoo.verifyFoundation';
-      if (this._crowConnected !== savedCrowConnected) {
-        this.item.tooltip = this._composeTooltip();
-      }
     }, 5000);
   }
 

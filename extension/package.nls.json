@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Tools & Status",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "Enable YOLO safety net (yocto backup + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "Instant Rewind shortcut",
   "vibezoo.build.silentMode.description": "Hide terminal on successful build (Silent Build)",
-  "vibezoo.context.showFreshness.description": "Show Crow Context freshness in StatusBar",
-  "vibezoo.session.autoResume.description": "Auto show previous session resume on startup",
   "vibezoo.visual.whiteboardEnabled.description": "Enable Whiteboard feature",
   "vibezoo.visual.uiPreviewEnabled.description": "Enable UI Preview feature",
-  "vibezoo.emotion.detectionEnabled.description": "Enable emotion signal detection (continuous rejection pattern analysis)",
   "vibezoo.errorCollection.enabled.description": "Enable automatic MCP tool error collection",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "Maximum error entries in registry.json"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }

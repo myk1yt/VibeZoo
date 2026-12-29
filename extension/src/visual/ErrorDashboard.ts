@@ -6,9 +6,17 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as crypto from 'crypto';
 import { readJsonSafeSync } from '../platform/AtomicFs';
 
-const REGISTRY_PATH = path.join(os.homedir(), '.vibezoo-errors', 'registry.json');
+/**
+ * registry.json 경로 해석 단일 규칙 (native `ErrorRegistry::registry_path()`과 동일).
+ * `VIBEZOO_HOME`이 설정되면 그 밑의 `.vibezoo-errors`, 아니면 홈 디렉토리 밑.
+ */
+export function resolveRegistryPath(): string {
+  const baseDir = process.env.VIBEZOO_HOME?.trim() || os.homedir();
+  return path.join(baseDir, '.vibezoo-errors', 'registry.json');
+}
 
 /**
  * Full 5-entity HTML escaping (S-SEC3): & < > " '
@@ -28,8 +36,8 @@ export function escapeHtml(str: unknown): string {
 const webviewLang = (): string => vscode.env.language || 'en';
 const webviewDir = (): 'rtl' | 'ltr' =>
   ['ar', 'he'].includes(webviewLang().split('-')[0]) ? 'rtl' : 'ltr';
-const webviewStringsScript = (strings: Record<string, string>): string =>
-  `<script>const VZ_STRINGS = ${JSON.stringify(strings).replace(/<\//g, '<\\/')};</script>`;
+const webviewStringsScript = (strings: Record<string, string>, nonce: string): string =>
+  `<script nonce="${nonce}">const VZ_STRINGS = ${JSON.stringify(strings).replace(/<\//g, '<\\/')};</script>`;
 
 export class ErrorDashboard {
   private panel: vscode.WebviewPanel | null = null;
@@ -48,7 +56,7 @@ export class ErrorDashboard {
       'vibezoo-error-dashboard',
       vscode.l10n.t('🐞 VibeZoo Error Dashboard'),
       vscode.ViewColumn.Two,
-      { enableScripts: true, retainContextWhenHidden: true }
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
     );
 
     this.panel.webview.html = this.getHtml();
@@ -70,7 +78,7 @@ export class ErrorDashboard {
     this._watching = true;
     this.lastMtime.current = this.getCurrentMtime();
 
-    this._watcherRef = fs.watchFile(REGISTRY_PATH, { interval: 500 }, () => {
+    this._watcherRef = fs.watchFile(resolveRegistryPath(), { interval: 500 }, () => {
       const newMtime = this.getCurrentMtime();
       if (newMtime > this.lastMtime.current) {
         this.lastMtime.current = newMtime;
@@ -83,7 +91,7 @@ export class ErrorDashboard {
     if (!this._watching) return;
     try {
       if (this._watcherRef) {
-        fs.unwatchFile(REGISTRY_PATH);
+        fs.unwatchFile(resolveRegistryPath());
         this._watcherRef = null;
       }
     } catch { /* ignore */ }
@@ -91,20 +99,21 @@ export class ErrorDashboard {
   }
 
   private getCurrentMtime(): number {
-    try { return fs.statSync(REGISTRY_PATH).mtimeMs; }
+    try { return fs.statSync(resolveRegistryPath()).mtimeMs; }
     catch { return 0; }
   }
 
   private sendData(): void {
     try {
-      if (!fs.existsSync(REGISTRY_PATH)) return;
-      const data = readJsonSafeSync(REGISTRY_PATH);
+      if (!fs.existsSync(resolveRegistryPath())) return;
+      const data = readJsonSafeSync(resolveRegistryPath());
       if (data === null) return;
       this.panel?.webview.postMessage({ type: 'update', data });
     } catch { /* ignore */ }
   }
 
   private getHtml(): string {
+    const nonce = crypto.randomBytes(16).toString('base64');
     const s = {
       heading: vscode.l10n.t('🐞 Error Dashboard'),
       summary: vscode.l10n.t('📊 Summary'),
@@ -128,6 +137,7 @@ export class ErrorDashboard {
     return `<!DOCTYPE html>
 <html dir="${webviewDir()}" lang="${escapeHtml(webviewLang())}"><head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: var(--vscode-editor-background, #1e1e1e); color: var(--vscode-foreground, #ccc); font-family: var(--vscode-font-family, sans-serif); padding: 20px; overflow-y: auto; }
@@ -178,8 +188,8 @@ export class ErrorDashboard {
 
 <div class="auto-refresh">${escapeHtml(s.autoRefresh)}</div>
 
-${webviewStringsScript(s)}
-<script>
+${webviewStringsScript(s, nonce)}
+<script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
 
   function escapeHtml(str) {
@@ -193,7 +203,9 @@ ${webviewStringsScript(s)}
   }
 
   function render(data) {
-    if (!data || data.length === 0) {
+    if (!Array.isArray(data)) data = [];
+    const rows = data.filter(function (e) { return e !== null && typeof e === 'object'; });
+    if (rows.length === 0) {
       document.getElementById('recent-errors').innerHTML = '<div class="empty">' + escapeHtml(VZ_STRINGS.noErrors) + '</div>';
       document.getElementById('summary').innerHTML = '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.totalErrors) + '</div><div class="value success">0</div></div>';
       document.getElementById('top-freq-bars').innerHTML = '';
@@ -204,8 +216,8 @@ ${webviewStringsScript(s)}
     // 빈도 집계
     const freq = {};
     let autoFixTotal = 0, autoFixSuccess = 0;
-    data.forEach(function(e) {
-      const sig = (e.tool || '?') + ':' + (e.exception_type || '?');
+    rows.forEach(function(e) {
+      const sig = String(e.tool ?? '?') + ':' + String(e.exception_type ?? '?');
       freq[sig] = (freq[sig] || 0) + 1;
       if (e.auto_fix_attempted) {
         autoFixTotal++;
@@ -244,21 +256,23 @@ ${webviewStringsScript(s)}
     // 요약
     const successRate = autoFixTotal > 0 ? Math.round(autoFixSuccess / autoFixTotal * 100) : 0;
     document.getElementById('summary').innerHTML =
-      '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.totalErrors) + '</div><div class="value error">' + data.length + '</div></div>' +
+      '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.totalErrors) + '</div><div class="value error">' + rows.length + '</div></div>' +
       '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.uniqueTypes) + '</div><div class="value warning">' + Object.keys(freq).length + '</div></div>' +
       '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.autoFixRate) + '</div><div class="value ' + (successRate >= 50 ? 'success' : 'warning') + '">' + successRate + '%</div></div>' +
       '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.autoFixTotal) + '</div><div class="value">' + autoFixTotal + '</div></div>';
 
     // 최근 에러
-    const recent = data.slice(0, 20);
+    const recent = rows.slice(0, 20);
     const recentHtml = recent.length > 0
       ? '<table><tr><th>' + escapeHtml(VZ_STRINGS.time) + '</th><th>' + escapeHtml(VZ_STRINGS.tool) + '</th><th>' + escapeHtml(VZ_STRINGS.exception) + '</th><th>' + escapeHtml(VZ_STRINGS.file) + '</th></tr>' +
         recent.map(function(e) {
           var time = e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '?';
-          var sig = (e.tool || '?') + ':' + (e.exception_type || '?');
+          var tool = String(e.tool ?? '?');
+          var type = String(e.exception_type ?? '?');
+          var sig = tool + ':' + type;
           var isCrit = (freq[sig] || 0) >= 5;
-          var msgPreview = (e.exception_message || '').substring(0, 60);
-          return '<tr class="error-row ' + (isCrit ? 'critical' : '') + '"><td>' + escapeHtml(time) + '</td><td>' + escapeHtml(e.tool || '') + '</td><td>' + escapeHtml(e.exception_type || '') + ': ' + escapeHtml(msgPreview) + '</td><td>' + escapeHtml(e.file_line || '') + '</td></tr>';
+          var msgPreview = String(e.exception_message ?? '').substring(0, 60);
+          return '<tr class="error-row ' + (isCrit ? 'critical' : '') + '"><td>' + escapeHtml(time) + '</td><td>' + escapeHtml(String(e.tool ?? '')) + '</td><td>' + escapeHtml(type) + ': ' + escapeHtml(msgPreview) + '</td><td>' + escapeHtml(String(e.file_line ?? '')) + '</td></tr>';
         }).join('') + '</table>'
       : '<div class="empty">-</div>';
     document.getElementById('recent-errors').innerHTML = recentHtml;

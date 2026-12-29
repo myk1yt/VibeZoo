@@ -24,9 +24,8 @@ VibeZoo is now a single native binary (`vibezoo.exe`, C++20) that speaks MCP ove
 
 #### Kept
 
-- **Guard.git**: `.git` deletion protection with scheduled integrity checks and optional Yocto snapshots
 - **Yocto snapshot rewind**: `VibeZoo: Instant Rewind` (`Ctrl+Shift+Z`)
-- **Error Dashboard** and its settings, **Whiteboard** and **UI Preview** panels, **Session Resume**, **YOLO History**, **Active Subagents** sidebar views
+- **Error Dashboard** and its settings, **Whiteboard** and **UI Preview** panels, **Active Subagents** sidebar view
 
 #### Changed
 
@@ -38,10 +37,12 @@ VibeZoo is now a single native binary (`vibezoo.exe`, C++20) that speaks MCP ove
 
 #### Removed
 
-- The Python MCP bridge and its 22 legacy tools
-- Crow Memory wrapping (Crow Memory is now a standalone MCP server; VibeZoo no longer manages it)
-- All port-based configuration (`vibezoo.crow.*`, `vibezoo.scout.port`, `vibezoo.bridge.port`, `vibezoo.network.host`, `vibezoo.advanced.pythonPath`)
-- Retired commands such as `vibezoo.reconnectCrow`, `vibezoo.recallProject`, `vibezoo.learnPreference`, `vibezoo.pauseFixLoop`, and `vibezoo.startWatching`
+- **Guard.git** `.git` directory ACL protection, the **Session Resume** view (`Ctrl+Shift+R`), and the **YOLO History** view (all removed in 0.17.0; `.git` safety now rests on Yocto snapshots and the git-stash YOLO flow)
+- Marketplace installation instructions (0.17.0 ships as a GitHub release VSIX only)
+- The Python MCP bridge and its 22 legacy tools (removed in 0.17.0)
+- Crow Memory wrapping (removed in 0.17.0; Crow Memory is now a standalone MCP server, VibeZoo no longer manages it)
+- All port-based configuration (`vibezoo.crow.*`, `vibezoo.scout.port`, `vibezoo.bridge.port`, `vibezoo.network.host`, `vibezoo.advanced.pythonPath`) (removed in 0.17.0)
+- Retired commands such as `vibezoo.reconnectCrow`, `vibezoo.recallProject`, `vibezoo.learnPreference`, `vibezoo.pauseFixLoop`, and `vibezoo.startWatching` (removed in 0.17.0)
 
 ## [0.16.0] - 2026-07-25
 

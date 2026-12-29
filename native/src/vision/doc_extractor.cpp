@@ -2,9 +2,11 @@
 #include "vision/doc_extractor.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -48,6 +50,8 @@ std::string trim_copy(std::string_view s) {
 }
 
 void append_utf8(std::string& out, std::uint32_t cp) {
+    // Lone surrogates are not valid UTF-8: replace with U+FFFD.
+    if (cp >= 0xD800u && cp <= 0xDFFFu) cp = 0xFFFDu;
     if (cp <= 0x7Fu) {
         out.push_back(static_cast<char>(cp));
     } else if (cp <= 0x7FFu) {
@@ -127,8 +131,12 @@ std::string decode_entities(std::string_view in) {
                     break;
                 }
             }
-            if (handled && cp > 0) append_utf8(out, cp);
-            else handled = false;
+            if (handled && cp > 0) {
+                if (cp >= 0xD800u && cp <= 0xDFFFu) cp = 0xFFFDu;
+                append_utf8(out, cp);
+            } else {
+                handled = false;
+            }
         } else {
             handled = false;
         }
@@ -153,6 +161,23 @@ std::string extract_word_xml_text(std::string_view xml, DocxStats& stats) {
     bool in_text = false;
     std::size_t i = 0;
     const std::size_t n = xml.size();
+    int tbl_depth = 0;
+    int fallback_depth = 0;
+    bool in_row = false;
+    bool in_cell = false;
+    std::string row_buf;
+    std::string cell_buf;
+    const auto emit = [&](std::string_view s) {
+        if (s.empty()) return;
+        if (in_cell) {
+            cell_buf.append(s);
+        } else if (in_row) {
+            row_buf.append(s);
+        } else {
+            out.append(s);
+        }
+    };
+    const auto emit_char = [&](char c) { emit(std::string_view(&c, 1)); };
     while (i < n) {
         const char c = xml[i];
         if (c == '<') {
@@ -166,7 +191,9 @@ std::string extract_word_xml_text(std::string_view xml, DocxStats& stats) {
                 if (end == std::string_view::npos) {
                     i = n;
                 } else {
-                    if (in_text) text_buf.append(xml.substr(i + 9, end - (i + 9)));
+                    if (in_text && fallback_depth == 0) {
+                        text_buf.append(xml.substr(i + 9, end - (i + 9)));
+                    }
                     i = end + 3;
                 }
                 continue;
@@ -192,11 +219,24 @@ std::string extract_word_xml_text(std::string_view xml, DocxStats& stats) {
             if (self_closing) tag.remove_suffix(1);
             const std::size_t sp = tag.find_first_of(" \t\r\n/");
             if (sp != std::string_view::npos) tag = tag.substr(0, sp);
+            i = j + 1;
+
+            // <mc:AlternateContent> carries both <mc:Choice> and
+            // <mc:Fallback> copies of the same content: keep the Choice.
+            if (tag == "mc:Fallback") {
+                if (!closing && !self_closing) {
+                    ++fallback_depth;
+                } else if (closing && fallback_depth > 0) {
+                    --fallback_depth;
+                }
+                continue;
+            }
+            if (fallback_depth > 0) continue;
 
             if (tag == "w:t") {
                 if (closing) {
                     if (!text_buf.empty()) {
-                        out += decode_entities(text_buf);
+                        emit(decode_entities(text_buf));
                         text_buf.clear();
                     }
                     in_text = false;
@@ -205,30 +245,76 @@ std::string extract_word_xml_text(std::string_view xml, DocxStats& stats) {
                     text_buf.clear();
                 }
             } else if (tag == "w:tab") {
-                if (!in_text) out.push_back('\t');
+                if (!in_text) emit_char('\t');
             } else if (tag == "w:br" || tag == "w:cr") {
-                if (!in_text) out.push_back('\n');
+                if (!in_text) emit_char('\n');
             } else if (tag == "w:p") {
                 if (closing) {
-                    out.push_back('\n');
                     ++stats.paragraphs;
+                    if (in_cell) {
+                        if (!cell_buf.empty() && cell_buf.back() != ' ' &&
+                            cell_buf.back() != '\n') {
+                            cell_buf.push_back(' ');
+                        }
+                    } else {
+                        emit_char('\n');
+                    }
                 }
             } else if (tag == "w:tbl") {
                 if (!closing) {
-                    ++stats.tables;
-                    out.push_back('\n');
-                } else {
-                    out.push_back('\n');
+                    ++tbl_depth;
+                    if (tbl_depth == 1) {
+                        ++stats.tables;
+                        emit_char('\n');
+                    }
+                } else if (tbl_depth > 0) {
+                    if (tbl_depth == 1) emit_char('\n');
+                    --tbl_depth;
                 }
             } else if (tag == "w:tr") {
-                if (closing) out.push_back('\n');
+                if (tbl_depth == 1) {
+                    if (!closing) {
+                        in_row = true;
+                        in_cell = false;
+                        row_buf.clear();
+                    } else if (in_row) {
+                        in_cell = false;
+                        out += row_buf;
+                        out += "|\n";
+                        row_buf.clear();
+                        in_row = false;
+                    }
+                }
             } else if (tag == "w:tc") {
-                if (closing) {
-                    while (!out.empty() && out.back() == '\n') out.pop_back();
-                    out += " | ";
+                if (tbl_depth == 1) {
+                    if (!closing && !self_closing) {
+                        if (!in_row) {
+                            in_row = true;
+                            row_buf.clear();
+                        }
+                        in_cell = true;
+                        cell_buf.clear();
+                    } else if (self_closing) {
+                        if (!in_row) {
+                            in_row = true;
+                            row_buf.clear();
+                        }
+                        row_buf += "|  ";
+                    } else if (in_cell) {
+                        std::string cell = trim_copy(cell_buf);
+                        for (char& ch : cell) {
+                            if (ch == '\n' || ch == '\r') ch = ' ';
+                        }
+                        row_buf += "| " + cell + " ";
+                        cell_buf.clear();
+                        in_cell = false;
+                    }
                 }
             }
-            i = j + 1;
+            continue;
+        }
+        if (fallback_depth > 0) {
+            ++i;
             continue;
         }
         if (in_text) {
@@ -240,7 +326,7 @@ std::string extract_word_xml_text(std::string_view xml, DocxStats& stats) {
         }
         ++i;
     }
-    if (in_text && !text_buf.empty()) out += decode_entities(text_buf);
+    if (in_text && fallback_depth == 0 && !text_buf.empty()) emit(decode_entities(text_buf));
     return out;
 }
 
@@ -435,10 +521,14 @@ TextDecodeResult decode_text_raw(const std::uint8_t* data, std::size_t size) {
     }
     if (data == nullptr) return result;
     if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
-        result.text.assign(reinterpret_cast<const char*>(data + 3), size - 3);
-        result.encoding = "utf-8-sig";
-        result.ok = true;
-        return result;
+        // Only trust the BOM when the remaining bytes are valid UTF-8;
+        // otherwise fall through to the other encodings.
+        if (is_valid_utf8(data + 3, size - 3)) {
+            result.text.assign(reinterpret_cast<const char*>(data + 3), size - 3);
+            result.encoding = "utf-8-sig";
+            result.ok = true;
+            return result;
+        }
     }
     if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
         return decode_utf16(data + 2, size - 2, false);
@@ -502,6 +592,58 @@ TextDecodeResult decode_text_bytes(const std::uint8_t* data, std::size_t size) {
     return result;
 }
 
+namespace {
+
+struct ZipReaderGuard {
+    mz_zip_archive* zip = nullptr;
+    ZipReaderGuard() = default;
+    ~ZipReaderGuard() {
+        if (zip != nullptr) mz_zip_reader_end(zip);
+    }
+    ZipReaderGuard(const ZipReaderGuard&) = delete;
+    ZipReaderGuard& operator=(const ZipReaderGuard&) = delete;
+};
+
+struct DocxExtractBuffer {
+    std::string data;
+    std::size_t cap = 0;
+    bool capped = false;
+};
+
+// Streaming sink for mz_zip_reader_extract_to_callback: returns 0 (abort) the
+// moment the cumulative output would exceed the cap, so a ZIP bomb with a
+// spoofed header can never inflate past the shared DOCX XML budget.
+size_t docx_extract_callback(void* opaque, mz_uint64 /*file_ofs*/, const void* buf, size_t n) {
+    auto* ctx = static_cast<DocxExtractBuffer*>(opaque);
+    if (n > ctx->cap - ctx->data.size()) {
+        ctx->capped = true;
+        return 0;
+    }
+    ctx->data.append(static_cast<const char*>(buf), n);
+    return n;
+}
+
+bool is_word_aux_xml(const std::string& name) {
+    if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".xml") != 0) return false;
+    const auto flat_under = [&name](const char* prefix) {
+        const std::size_t plen = std::strlen(prefix);
+        if (name.size() <= plen || name.compare(0, plen, prefix) != 0) return false;
+        return name.find('/', plen) == std::string::npos;
+    };
+    if (flat_under("word/header") || flat_under("word/footer")) return true;
+    return name == "word/footnotes.xml" || name == "word/comments.xml";
+}
+
+// UTF-8-safe byte truncation for stderr snippets (never splits a codepoint).
+std::string truncate_utf8_safe(std::string_view text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return std::string(text);
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) --cut;
+    return std::string(text.substr(0, cut)) + "...";
+}
+
+}  // namespace
+
 DocExtractResult extract_docx(const std::filesystem::path& path) {
     DocExtractResult result;
     result.kind = "docx";
@@ -515,37 +657,102 @@ DocExtractResult extract_docx(const std::filesystem::path& path) {
         result.error = "not a valid ZIP/DOCX container";
         return result;
     }
-    const int index = mz_zip_reader_locate_file(&zip, "word/document.xml", nullptr, 0);
-    if (index < 0) {
-        mz_zip_reader_end(&zip);
+    ZipReaderGuard guard;
+    guard.zip = &zip;
+
+    int document_index = -1;
+    std::vector<std::pair<std::string, mz_uint>> headers;
+    std::vector<std::pair<std::string, mz_uint>> footers;
+    std::vector<std::pair<std::string, mz_uint>> extras;
+    const mz_uint file_count = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint idx = 0; idx < file_count; ++idx) {
+        mz_zip_archive_file_stat stat{};
+        // Fail closed: unreadable entry metadata means the archive cannot be
+        // trusted (spoofed or truncated central directory).
+        if (mz_zip_reader_file_stat(&zip, idx, &stat) == MZ_FALSE) {
+            result.error = "failed to read ZIP entry metadata (corrupt or hostile archive)";
+            return result;
+        }
+        if (stat.m_is_directory) continue;
+        const std::string name(stat.m_filename);
+        if (name == "word/document.xml") {
+            document_index = static_cast<int>(idx);
+        } else if (is_word_aux_xml(name)) {
+            if (name.rfind("word/header", 0) == 0) {
+                headers.emplace_back(name, idx);
+            } else if (name.rfind("word/footer", 0) == 0) {
+                footers.emplace_back(name, idx);
+            } else {
+                extras.emplace_back(name, idx);
+            }
+        }
+    }
+    if (document_index < 0) {
         result.error = "word/document.xml not found in the DOCX archive";
         return result;
     }
-    mz_zip_archive_file_stat stat{};
-    if (mz_zip_reader_file_stat(&zip, static_cast<mz_uint>(index), &stat) != MZ_FALSE) {
-        if (stat.m_uncomp_size > kMaxDocxXmlBytes) {
-            mz_zip_reader_end(&zip);
-            result.error = "word/document.xml exceeds the 64 MiB extraction cap";
-            return result;
+    const auto by_name = [](const std::pair<std::string, mz_uint>& a,
+                            const std::pair<std::string, mz_uint>& b) {
+        return a.first < b.first;
+    };
+    std::sort(headers.begin(), headers.end(), by_name);
+    std::sort(footers.begin(), footers.end(), by_name);
+    std::sort(extras.begin(), extras.end(), by_name);
+
+    std::size_t remaining = kMaxDocxXmlBytes;  // shared across every part
+    DocxStats stats;
+    std::string text;
+    const auto read_entry = [&](const std::string& name, mz_uint index,
+                                std::string& out) -> bool {
+        DocxExtractBuffer buffer;
+        buffer.cap = remaining;
+        const mz_bool ok =
+            mz_zip_reader_extract_to_callback(&zip, index, &docx_extract_callback, &buffer, 0);
+        if (ok == MZ_FALSE) {
+            result.error = buffer.capped
+                               ? name + " exceeds the 64 MiB total DOCX XML extraction cap"
+                               : "failed to inflate " + name;
+            return false;
         }
+        remaining -= buffer.data.size();
+        out = std::move(buffer.data);
+        return true;
+    };
+    const auto read_section_parts =
+        [&](const std::vector<std::pair<std::string, mz_uint>>& parts) -> bool {
+        for (const auto& part : parts) {
+            std::string xml;
+            if (!read_entry(part.first, part.second, xml)) return false;
+            if (xml.empty()) continue;
+            std::string part_text = extract_word_xml_text(xml, stats);
+            if (part_text.empty()) continue;
+            if (!text.empty()) text += "\n";
+            text += "--- " + part.first + " ---\n";
+            text += part_text;
+        }
+        return true;
+    };
+
+    std::string document_xml;
+    if (!read_entry("word/document.xml", static_cast<mz_uint>(document_index), document_xml)) {
+        return result;
     }
-    std::size_t xml_size = 0;
-    void* xml = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(index), &xml_size, 0);
-    mz_zip_reader_end(&zip);
-    if (xml == nullptr || xml_size == 0) {
-        if (xml != nullptr) mz_free(xml);
+    if (document_xml.empty()) {
         result.error = "failed to inflate word/document.xml";
         return result;
     }
-    if (xml_size > kMaxDocxXmlBytes) {
-        mz_free(xml);
-        result.error = "word/document.xml exceeds the 64 MiB extraction cap";
-        return result;
+    if (!read_section_parts(headers)) return result;
+    {
+        std::string body = extract_word_xml_text(document_xml, stats);
+        document_xml.clear();
+        document_xml.shrink_to_fit();
+        if (!body.empty()) {
+            if (!text.empty()) text += "\n";
+            text += body;
+        }
     }
-    const std::string_view xml_view(static_cast<const char*>(xml), xml_size);
-    DocxStats stats;
-    std::string text = extract_word_xml_text(xml_view, stats);
-    mz_free(xml);
+    if (!read_section_parts(footers)) return result;
+    if (!read_section_parts(extras)) return result;
     normalize_extracted_text(text);
     result.ok = true;
     result.text = std::move(text);
@@ -576,7 +783,9 @@ DocExtractResult extract_pdf(const std::filesystem::path& path) {
         return result;
     }
     spec.command = resolved;
-    spec.args = {path.wstring(), L"-"};
+    // Force UTF-8 output: without -enc the Windows build writes text in the
+    // system ANSI code page and non-ASCII PDF text gets garbled.
+    spec.args = {L"-enc", L"UTF-8", path.wstring(), L"-"};
     spec.timeout_ms = 10000;
     spec.max_output_bytes = 4 * 1024 * 1024;
     platform::ProcessResult proc;
@@ -594,10 +803,10 @@ DocExtractResult extract_pdf(const std::filesystem::path& path) {
         result.error = "pdftotext exited with code " + std::to_string(proc.exit_code);
         const std::string err = trim_copy(proc.stderr_text);
         if (!err.empty()) {
-            result.error += ": " + err.substr(0, 300);
+            result.error += ": " + truncate_utf8_safe(err, 300);
         } else {
             const std::string out = trim_copy(proc.stdout_text);
-            if (!out.empty()) result.error += ": " + out.substr(0, 300);
+            if (!out.empty()) result.error += ": " + truncate_utf8_safe(out, 300);
         }
         return result;
     }

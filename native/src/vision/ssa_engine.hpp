@@ -18,6 +18,9 @@ struct ImageProbe {
     int height = 0;
     int components = 0;
     std::string error;
+    // Machine-readable failure class ("" when ok): "webp_unsupported" for a
+    // valid RIFF/WEBP container that stb_image cannot decode.
+    std::string code;
 };
 
 // stbi_info_from_memory pre-decode guard: rejects unreadable headers,
@@ -65,5 +68,8 @@ struct SsaResult {
 };
 
 SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOptions& options);
+// Pre-decoded overload: callers that already decoded the pixel buffer (single
+// decode for SSA + inline thumbnail) analyze it directly.
+SsaResult analyze_ssa_v3(const RgbImage& image, const SsaOptions& options);
 
 }  // namespace vibezoo::vision

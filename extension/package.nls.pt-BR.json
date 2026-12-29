@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Active Subagents",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "Ativar rede de segurança YOLO (backup yocto + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "Atalho Instant Rewind",
   "vibezoo.build.silentMode.description": "Ocultar terminal em caso de build bem-sucedido (Silent Build)",
-  "vibezoo.context.showFreshness.description": "Mostrar frescura do Crow Context na barra de status",
-  "vibezoo.session.autoResume.description": "Mostrar automaticamente o resumo da sessão anterior na inicialização",
   "vibezoo.visual.whiteboardEnabled.description": "Ativar funcionalidade Whiteboard",
   "vibezoo.visual.uiPreviewEnabled.description": "Ativar funcionalidade UI Preview",
-  "vibezoo.emotion.detectionEnabled.description": "Ativar detecção de sinais emocionais (análise de padrões de rejeição contínua)",
   "vibezoo.errorCollection.enabled.description": "Ativar coleta automática de erros de ferramentas MCP",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "Número máximo de entradas de erro no registry.json"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }

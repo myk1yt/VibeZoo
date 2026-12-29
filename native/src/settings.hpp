@@ -56,7 +56,7 @@ struct CodeGraphSettings {
 };
 
 struct InspectSettings {
-    std::string ocr_lang_default = "eng";
+    std::string ocr_lang_default = "auto";
     std::string tesseract_path;
     std::string pdftotext_path;
 };

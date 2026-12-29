@@ -419,8 +419,10 @@ int main() {
         VZ_CHECK_MSG(has_image_block, "read returns an image content block with the jpeg payload");
 
         // Primary vision path: the decoded screenshot is saved as a real file
-        // under VIBEZOO_HOME and the path is reported in the text.
-        const std::filesystem::path latest = home / "whiteboard" / "latest.jpg";
+        // under the workspace-scoped whiteboard directory and reported inline.
+        const std::filesystem::path latest =
+            vibezoo::storage::ipc::whiteboard_dir(vibezoo::platform::path_to_utf8(ws)) /
+            "latest.jpg";
         VZ_CHECK_MSG(std::filesystem::exists(latest),
                      "read saved the screenshot to " + latest.string());
         VZ_CHECK_MSG(text.find("Image file:") != std::string::npos,

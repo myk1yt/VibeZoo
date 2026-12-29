@@ -21,6 +21,7 @@
 #include "mcp/tool_schemas.hpp"
 #include "platform/crypto_hash.hpp"
 #include "platform/platform.hpp"
+#include "settings.hpp"
 #include "storage/ipc_state.hpp"
 #include "tools/tool_common.hpp"
 #include "vision/ocr_engine.hpp"
@@ -157,6 +158,96 @@ bool is_fabric_type(const std::string& type) {
     return false;
 }
 
+// True when uri is an inline base64 raster data URI accepted by the whiteboard
+// webview: data:image/(png|jpeg|jpg|gif|bmp|webp);base64,<payload>.
+// data:image/svg+xml is rejected (script/XSS vector in the webview).
+bool is_allowed_image_data_uri(const std::string& uri) {
+    constexpr std::size_t kPrefixLen = 11;  // "data:image/"
+    if (uri.size() < kPrefixLen || uri.compare(0, kPrefixLen, "data:image/") != 0) return false;
+    const std::size_t semi = uri.find(';', kPrefixLen);
+    if (semi == std::string::npos) return false;
+    const std::string subtype =
+        to_lower(uri.substr(kPrefixLen, semi - kPrefixLen));
+    const bool subtype_ok = subtype == "png" || subtype == "jpeg" || subtype == "jpg" ||
+                            subtype == "gif" || subtype == "bmp" || subtype == "webp";
+    if (!subtype_ok) return false;
+    return uri.compare(semi, 8, ";base64,") == 0;
+}
+
+std::string image_uri_error(const std::string& uri, std::size_t index) {
+    if (uri.find("data:image/svg+xml") == std::string::npos &&
+        uri.rfind("data:", 0) == 0) {
+        return format_str(
+            "vz_whiteboard(draw): command %zu image url/src must be "
+            "data:image/(png|jpeg|jpg|gif|bmp|webp);base64,<payload>",
+            index);
+    }
+    if (uri.find("svg+xml") != std::string::npos) {
+        return format_str(
+            "vz_whiteboard(draw): command %zu image data:image/svg+xml is rejected (inline SVG "
+            "is an XSS vector); use a base64 raster image",
+            index);
+    }
+    return format_str(
+        "vz_whiteboard(draw): command %zu image url/src must be a "
+        "data:image/(png|jpeg|jpg|gif|bmp|webp);base64, URI (external URLs are not fetched)",
+        index);
+}
+
+// Per-type coordinate requirements: unknown types are rejected earlier, and a
+// command without its defining geometry is an explicit error instead of a
+// silently empty shape.
+bool validate_geometry(const std::string& type, const ordered_json& props, std::size_t index,
+                       std::string& error) {
+    auto has_number = [&props](const char* key) {
+        const auto it = props.find(key);
+        return it != props.end() && it->is_number();
+    };
+    if (type == "rect") {
+        for (const char* key : {"left", "top", "width", "height"}) {
+            if (!has_number(key)) {
+                error = format_str(
+                    "vz_whiteboard(draw): command %zu rect is missing numeric '%s'", index, key);
+                return false;
+            }
+        }
+    } else if (type == "circle") {
+        if (!has_number("radius") && !(has_number("width") && has_number("height"))) {
+            error = format_str(
+                "vz_whiteboard(draw): command %zu circle requires numeric 'radius' or "
+                "'width'+'height'",
+                index);
+            return false;
+        }
+    } else if (type == "line" || type == "arrow") {
+        for (const char* key : {"x1", "y1", "x2", "y2"}) {
+            if (!has_number(key)) {
+                error = format_str(
+                    "vz_whiteboard(draw): command %zu %s is missing numeric '%s' "
+                    "(requires x1,y1,x2,y2)",
+                    index, type.c_str(), key);
+                return false;
+            }
+        }
+    } else if (type == "polygon" || type == "freehand") {
+        const auto it = props.find("points");
+        if (it == props.end() || !it->is_array() || it->empty()) {
+            error = format_str(
+                "vz_whiteboard(draw): command %zu %s requires a non-empty 'points' array%s", index,
+                type.c_str(), type == "freehand" ? " (or legacy 'path')" : "");
+            return false;
+        }
+    } else if (type == "text") {
+        const auto it = props.find("text");
+        if (it == props.end() || !it->is_string()) {
+            error = format_str("vz_whiteboard(draw): command %zu text requires a string 'text'",
+                               index);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool validate_props(const ordered_json& props, std::size_t index, std::string& error) {
     static const char* const kNumberKeys[] = {"left",       "top",    "width",  "height",
                                               "radius",     "scaleX", "scaleY", "opacity",
@@ -257,22 +348,67 @@ mcp::ToolResult handle_draw(const json& args, const std::string& workspace_root)
             }
             props = *props_it;
         }
-        std::string error;
-        if (!validate_props(props, i, error)) return error_result(error);
-        if (type == "image") {
+        // Flat command objects ({type:"rect", left:0, top:0, ...}) are
+        // normalized: every top-level key other than type/props is promoted
+        // into props, so explicit zeros are kept. Nested props win on conflict.
+        for (auto it = item.begin(); it != item.end(); ++it) {
+            const std::string& key = it.key();
+            if (key == "type" || key == "props") continue;
+            if (props.contains(key)) continue;
+            props[key] = it.value();
+        }
+        if (type == "freehand") {
+            // Canonical point list is `points`; the legacy `path` alias is
+            // promoted so one stored field reaches the webview.
+            if (!props.contains("points")) {
+                if (const auto path_it = props.find("path");
+                    path_it != props.end() && !path_it->is_null()) {
+                    props["points"] = *path_it;
+                }
+            }
+            props.erase("path");
+        } else if (type == "image") {
             // Images load in the VS Code webview; an external URL would turn a
             // draw command into a server-side fetch (SSRF read-oracle through
-            // the raster readout). Only inline data URIs are allowed.
-            const std::string url = string_field(item, &props, "url");
-            const std::string src = string_field(item, &props, "src");
-            const std::string& image_uri = !url.empty() ? url : src;
-            if (image_uri.rfind("data:image/", 0) != 0) {
+            // the raster readout). Every provided alias (url AND src) must be
+            // an inline base64 raster data URI, then one canonical field
+            // (`src`) is stored.
+            const auto url_it = props.find("url");
+            const auto src_it = props.find("src");
+            const bool has_url = url_it != props.end() && !url_it->is_null();
+            const bool has_src = src_it != props.end() && !src_it->is_null();
+            if (!has_url && !has_src) {
                 return error_result(format_str(
-                    "vz_whiteboard(draw): command %zu image url/src must be a "
-                    "data:image/ URI (external URLs are not fetched)",
+                    "vz_whiteboard(draw): command %zu image requires a 'url' or 'src' "
+                    "data:image/(png|jpeg|jpg|gif|bmp|webp);base64, URI",
                     i));
             }
+            auto check_uri = [&](bool present, const ordered_json& value) -> std::string {
+                if (!present || value.is_null()) return {};
+                if (!value.is_string()) {
+                    return format_str(
+                        "vz_whiteboard(draw): command %zu image url/src must be a string", i);
+                }
+                const std::string uri = value.get<std::string>();
+                if (!is_allowed_image_data_uri(uri)) return image_uri_error(uri, i);
+                return {};
+            };
+            if (const std::string err = check_uri(has_url, has_url ? *url_it : ordered_json());
+                !err.empty()) {
+                return error_result(err);
+            }
+            if (const std::string err = check_uri(has_src, has_src ? *src_it : ordered_json());
+                !err.empty()) {
+                return error_result(err);
+            }
+            const std::string canonical =
+                has_url ? url_it->get<std::string>() : src_it->get<std::string>();
+            props.erase("url");
+            props["src"] = canonical;
         }
+        std::string error;
+        if (!validate_props(props, i, error)) return error_result(error);
+        if (!validate_geometry(type, props, i, error)) return error_result(error);
         storage::ipc::DrawCommand command;
         command.type = type;
         command.props = std::move(props);
@@ -460,8 +596,10 @@ std::string describe_shape(const ShapeInfo& s) {
         if (s.radius > 0.0) line += " radius=" + fmt_num(s.radius);
     }
     if (s.type == "text" && !s.text.empty()) {
-        std::string t = s.text;
-        if (t.size() > 80) t = t.substr(0, 80) + "...";
+        std::string t = truncate_utf8(s.text, 80);
+        for (char& c : t) {
+            if (c == '\n' || c == '\r') c = ' ';
+        }
         line += " text=\"" + t + "\"";
     }
     if (s.type == "polygon" || s.type == "freehand") {
@@ -471,8 +609,11 @@ std::string describe_shape(const ShapeInfo& s) {
         if (s.src.empty()) {
             line += " src=(none)";
         } else if (s.src.size() > 64) {
-            line += " src=" + s.src.substr(0, 64) +
-                    format_str("... (%zu chars)", s.src.size());
+            std::string preview = truncate_utf8(s.src, 64);
+            for (char& c : preview) {
+                if (c == '\n' || c == '\r') c = ' ';
+            }
+            line += " src=" + preview + format_str(" (%zu chars)", s.src.size());
         } else {
             line += " src=" + s.src;
         }
@@ -662,12 +803,26 @@ mcp::ToolResult handle_read(const json& args, const std::string& workspace_root)
     }
 
     const std::string type = string_field(board, nullptr, "type");
-    const std::string image = string_field(board, nullptr, "image");
+    std::string image = string_field(board, nullptr, "image");
+    if (image.empty()) {
+        // Raster snapshots written with the separate raster_base64 field.
+        const std::string raster = string_field(board, nullptr, "raster_base64");
+        if (!raster.empty()) {
+            image = raster.rfind("data:", 0) == 0 ? raster
+                                                  : "data:image/png;base64," + raster;
+        }
+    }
     if (type == "screenshot" || !image.empty()) {
         const double width = number_field(board, nullptr, "width", 0.0);
         const double height = number_field(board, nullptr, "height", 0.0);
-        const int iw = static_cast<int>(std::lround(width));
-        const int ih = static_cast<int>(std::lround(height));
+        const auto to_dim = [](double v) {
+            const long long n = std::llround(v);
+            if (n < 0) return 0;
+            if (n > 2147483647LL) return 2147483647;
+            return static_cast<int>(n);
+        };
+        const int iw = to_dim(width);
+        const int ih = to_dim(height);
         md += "- Type: screenshot\n";
         md += format_str("- Resolution: %dx%d\n", iw, ih);
         const double origin_left = number_field(board, nullptr, "origin_left", 0.0);
@@ -706,6 +861,11 @@ mcp::ToolResult handle_read(const json& args, const std::string& workspace_root)
         const std::size_t payload_len = payload.size();
         md += format_str("- Image: %s (%zu base64 chars, ~%zu bytes)\n", mime.c_str(), payload_len,
                          payload_len / 4 * 3);
+        if (const auto it = board.find("commands");
+            it != board.end() && it->is_array() && !it->empty()) {
+            md += format_str("- Commands retained: %zu (vector state kept alongside the raster)\n",
+                             it->size());
+        }
         // Primary vision path: decode to a real file the client can open with
         // its vision/file tool. The MCP image block below is kept as a secondary
         // channel, but Zoo Code renders it as truncated text, so the file path
@@ -725,7 +885,7 @@ mcp::ToolResult handle_read(const json& args, const std::string& workspace_root)
                 } else {
                     std::string ext = "png";
                     if (mime == "image/jpeg" || mime == "image/jpg") ext = "jpg";
-                    const std::filesystem::path dir = platform::vibezoo_home() / "whiteboard";
+                    const std::filesystem::path dir = storage::ipc::whiteboard_dir(workspace_root);
                     const std::filesystem::path file = dir / ("latest." + ext);
                     std::error_code ec;
                     std::filesystem::create_directories(dir, ec);
@@ -738,6 +898,11 @@ mcp::ToolResult handle_read(const json& args, const std::string& workspace_root)
                                   " (%zu bytes, %dx%d) — open this file to see the canvas as an "
                                   "image.\n",
                                   decoded.size(), probe.width, probe.height);
+                        if (workspace_root.empty()) {
+                            md += "- Note: no workspace root in this session; saved under the "
+                                  "legacy shared VIBEZOO_HOME/whiteboard directory (deprecated, "
+                                  "call with a workspace to isolate artifacts).\n";
+                        }
                     } else {
                         md += "- Image file: failed to save to " + platform::path_to_utf8(file) +
                               "\n";
@@ -806,6 +971,7 @@ mcp::ToolResult handle_read(const json& args, const std::string& workspace_root)
 // ---------------------------------------------------------------------------
 
 std::string build_screenshot_analysis_impl(const std::vector<std::uint8_t>& png,
+                                           const std::string& workspace_root,
                                            std::string& error) {
     vision::SsaOptions options;
     options.detail = "low";
@@ -817,14 +983,18 @@ std::string build_screenshot_analysis_impl(const std::vector<std::uint8_t>& png,
         return {};
     }
     const std::filesystem::path cache =
-        platform::vibezoo_home() / ".vibezoo-cache" / "whiteboard-capture.png";
+        storage::ipc::whiteboard_dir(workspace_root) / "whiteboard-capture.png";
+    std::error_code ec;
+    std::filesystem::create_directories(cache.parent_path(), ec);
     if (!platform::atomic_write_text(
             cache, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()))) {
         error = "cannot save captured PNG for OCR";
         return {};
     }
     std::string report = "\n" + ssa.markdown;
-    const vision::OcrResult ocr = vision::run_ocr(cache, "eng");
+    std::string lang = settings::instance().inspect.ocr_lang_default;
+    if (lang.empty() || lang == "auto") lang = "eng";
+    const vision::OcrResult ocr = vision::run_ocr(cache, lang);
     report += "\n### OCR Text Extraction\n";
     if (!ocr.available) {
         report += "- OCR skipped: " + ocr.error + "\n";
@@ -880,7 +1050,7 @@ mcp::ToolResult capture_screen(bool analyze, const std::string& workspace_root) 
           "window of this workspace renders it)\n";
     if (analyze) {
         std::string error;
-        const std::string report = build_screenshot_analysis_impl(png, error);
+        const std::string report = build_screenshot_analysis_impl(png, workspace_root, error);
         if (report.empty()) return error_result("vz_whiteboard(capture): " + error);
         md += report;
     }
@@ -900,13 +1070,13 @@ mcp::ToolResult capture_dropzone(const std::string& workspace_root) {
     }
     storage::ipc::DzSession session;
     bool kept_existing = false;
-    if (const auto existing = storage::ipc::read_dz_session(workspace_root); existing) {
-        session = *existing;
-        kept_existing = true;
-    }
-    if (session.started_at <= 0) session.started_at = now;
-    session.action = "dropzone_open";
-    if (!storage::ipc::write_dz_session(session, workspace_root)) {
+    const bool wrote = storage::ipc::update_dz_session(workspace_root, [&](storage::ipc::DzSession& s) {
+        kept_existing = s.started_at > 0 || !s.history.empty() || s.last_upload.has_value();
+        if (s.started_at <= 0) s.started_at = now;
+        s.action = "dropzone_open";
+        session = s;
+    });
+    if (!wrote) {
         return error_result(
             "vz_whiteboard(capture): failed to write the dropzone session file");
     }
@@ -942,7 +1112,7 @@ mcp::ToolResult capture_file_picker(const std::string& workspace_root) {
 }  // namespace
 
 std::string build_screenshot_analysis(const std::vector<std::uint8_t>& png, std::string& error) {
-    return build_screenshot_analysis_impl(png, error);
+    return build_screenshot_analysis_impl(png, std::string(), error);
 }
 
 mcp::ToolResult handle_whiteboard(const json& args, mcp::ServerContext& ctx) {

@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Active Subagents",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "启用 YOLO 安全网 (yocto 备份 + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "Instant Rewind 快捷键",
   "vibezoo.build.silentMode.description": "构建成功时隐藏终端 (Silent Build)",
-  "vibezoo.context.showFreshness.description": "在状态栏显示 Crow Context freshness",
-  "vibezoo.session.autoResume.description": "启动时自动显示上一次会话摘要",
   "vibezoo.visual.whiteboardEnabled.description": "启用 Whiteboard 功能",
   "vibezoo.visual.uiPreviewEnabled.description": "启用 UI Preview 功能",
-  "vibezoo.emotion.detectionEnabled.description": "启用情绪信号检测 (连续拒绝模式分析)",
   "vibezoo.errorCollection.enabled.description": "启用 MCP 工具错误自动收集",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "registry.json 中的最大错误条目数"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }

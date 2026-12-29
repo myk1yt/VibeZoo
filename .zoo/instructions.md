@@ -1,11 +1,14 @@
 # VibeZoo Initialization Guide
 
+VibeZoo is a single native Windows binary (`vibezoo.exe`, C++20) that serves MCP over **stdio**. There is no Python bridge, no HTTP server, no port, and no background daemon.
+
 To initialize VibeZoo upon cloning:
 
-1. **Start MCP Bridge Server**: Run `python mcp-servers/vibezoo_mcp_bridge.py` in background (`WaitMsBeforeAsync=5000`).
-2. **Register Server**: Add to `.zoo/mcp.json`:
-   `{"mcpServers":{"vibezoo-bridge":{"url":"http://127.0.0.1:9027/mcp"}}}`
-3. **Run Setup Tool**: Use `vibezoo_setup(target="full")` to install Python dependencies and download models.
-4. **Build UI**: Run `cd extension && npm install && npx tsc`.
+1. **No server to start**: Zoo Code launches the binary itself with `vibezoo.exe serve-stdio` on demand (stdin/stdout JSON-RPC, zero ports). Never start a bridge process or open a port.
+2. **Register the server (once)**: run `vibezoo.exe install --tools zoo-code`. It writes the stdio entry into Zoo Code's global `mcp_settings.json`:
+   `{"mcpServers":{"vibezoo":{"command":"<path>\\vibezoo.exe","args":["serve-stdio"]}}}`
+   and merges the 6 custom modes into `custom_modes.yaml`.
+3. **6 MCP tools** available to the agent: `vz_code_graph`, `vz_refactor`, `vz_audit`, `vz_whiteboard`, `vz_inspect_file`, `vz_web`. These are the only VibeZoo tools — the retired Python-bridge tool names (setup helper, generic web search/fetch, feedback tool) no longer exist and must not be called.
+4. **Build UI (optional)**: run `cd extension && npm install && npx tsc`.
 
-Notify user when ready.
+Run `vibezoo.exe doctor --json` to verify the installation. Notify the user when ready.

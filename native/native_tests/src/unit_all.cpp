@@ -40,6 +40,36 @@
 #include "vision/ssa_engine.hpp"
 #include "web/html_markdown.hpp"
 #include "web/http_client.hpp"
+#include "wave3b_engine_impl.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4668)
+#endif
+#include "miniz/miniz.h"
+#include "stb/stb_image_write.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+// Declared in stb_image_write.h only inside the implementation section;
+// the implementation is compiled into vibezoo_stb (stb_impl.cpp).
+extern "C" unsigned char* stbi_write_png_to_mem(const unsigned char* pixels,
+                                                ptrdiff_t stride_bytes, int x, int y, int n,
+                                                int* out_len);
+
+#include "tools/tool_inspect_file.hpp"
+#include "vision/ocr_engine.hpp"
+
+namespace vibezoo::tools {
+// Internal helper (tool_inspect_file.cpp) exposed for FIX-058 regression tests.
+std::string resolve_ocr_lang(const std::string& requested, const std::filesystem::path& file);
+}  // namespace vibezoo::tools
 
 namespace {
 
@@ -1153,6 +1183,7 @@ void suite_error_registry(const std::filesystem::path& root) {
 // ast: parse fixture sources in 5 languages, symbol counts
 // ---------------------------------------------------------------------------
 void suite_ast(const std::filesystem::path& root) {
+    vibezoo::test::suite_wave3_engine(root);
     const std::filesystem::path dir = root / "ast";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
@@ -2387,7 +2418,9 @@ void suite_refactor(const std::filesystem::path& root) {
         VZ_CHECK_MSG(vztest::read_text(file) == "const alpha = 1;\n",
                      "rejected high-threshold patch leaves the file unchanged");
 
-        const auto old_dir = vibezoo::platform::home_dir() / ".vibezoo-backup" / "2000-01-01";
+        // FIX-025: backups follow VIBEZOO_HOME when set (sandbox isolation),
+        // so the retention sweep reads <VIBEZOO_HOME>/.vibezoo-backup.
+        const auto old_dir = config_home / ".vibezoo-backup" / "2000-01-01";
         vztest::write_text(old_dir / "old.bak", "old");
         const auto old_time = std::filesystem::file_time_type::clock::now() -
                               std::chrono::hours(24 * 10);
@@ -2401,7 +2434,150 @@ void suite_refactor(const std::filesystem::path& root) {
                      "exact patch commits with backup retention configured");
         VZ_CHECK_MSG(!std::filesystem::exists(old_dir),
                      "successful commit removes backup subdirs older than keep_days");
+        bool backup_under_vibezoo_home = false;
+        std::error_code backup_ec;
+        const auto backup_root = config_home / ".vibezoo-backup";
+        for (std::filesystem::recursive_directory_iterator it(backup_root, backup_ec), end;
+             !backup_ec && it != end; it.increment(backup_ec)) {
+            if (it->is_regular_file(backup_ec) && it->path().filename().string().ends_with(".bak") &&
+                it->path().parent_path() != old_dir) {
+                backup_under_vibezoo_home = true;
+            }
+        }
+        VZ_CHECK_MSG(backup_under_vibezoo_home,
+                     "commit writes its backup under VIBEZOO_HOME/.vibezoo-backup, not the user profile");
         VZ_CHECK_MSG(committed.stderr_text.empty(), "backup cleanup stays silent on stderr");
+    }
+
+    // FIX-013: rename_symbol must be scope/shorthand/member aware. Fixture is
+    // the Live QA scope.ts file: top-level function + class field + member
+    // access + object key + shorthand literal + destructuring shorthand +
+    // shadowed inner parameter + external import + template interpolation.
+    {
+        const auto scope_dir = dir / "rename_scope";
+        vztest::write_text(scope_dir / "scope.ts",
+                           "export function targetName(): string {\n"
+                           "  return \"fn\";\n"
+                           "}\n"
+                           "export class Box {\n"
+                           "  targetName = 42;\n"
+                           "  shout(): string {\n"
+                           "    return this.targetName + \"\";\n"
+                           "  }\n"
+                           "}\n"
+                           "const obj = { targetName: 42, targetName };\n"
+                           "const { targetName } = obj;\n"
+                           "function inner(targetName: number): number {\n"
+                           "  return targetName + 1;\n"
+                           "}\n"
+                           "import { targetName } from 'ext-pkg';\n"
+                           "const label = `value ${targetName}`;\n"
+                           "const kept = { targetName };\n");
+        const ToolResult dry = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", scope_dir.string()},
+             {"symbol", "targetName"}, {"new_name", "renamedFn"}, {"dry_run", true}}, ctx);
+        VZ_CHECK_MSG(!dry.is_error, "scope-aware rename dry_run ok: " + dry.text.substr(0, 300));
+        VZ_CHECK_MSG(dry.text.find("skipped 3 member/key occurrences") != std::string::npos,
+                     "member/key occurrences skipped with count: " + dry.text.substr(0, 400));
+        VZ_CHECK_MSG(dry.text.find("skipped 2 shadowed inner-scope") != std::string::npos,
+                     "shadowed inner parameter + usage skipped with count: " + dry.text.substr(0, 400));
+        VZ_CHECK_MSG(vztest::read_text(scope_dir / "scope.ts").find("renamedFn") ==
+                         std::string::npos,
+                     "scope-aware rename dry_run left the file untouched");
+
+        const ToolResult done = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", scope_dir.string()},
+             {"symbol", "targetName"}, {"new_name", "renamedFn"}, {"dry_run", false}}, ctx);
+        VZ_CHECK_MSG(!done.is_error, "scope-aware rename commit ok: " + done.text.substr(0, 300));
+        const std::string after = vztest::read_text(scope_dir / "scope.ts");
+        VZ_CHECK_MSG(after.find("export function renamedFn(): string") != std::string::npos,
+                     "top-level function declaration renamed: " + after);
+        VZ_CHECK_MSG(after.find("`value ${renamedFn}`") != std::string::npos,
+                     "template ${...} usage renamed: " + after);
+        VZ_CHECK_MSG(after.find("const obj = { targetName: 42, targetName: renamedFn };") !=
+                         std::string::npos,
+                     "object literal shorthand becomes key: value: " + after);
+        VZ_CHECK_MSG(after.find("const { targetName: renamedFn } = obj;") != std::string::npos,
+                     "destructuring shorthand becomes key: value: " + after);
+        VZ_CHECK_MSG(after.find("const kept = { targetName: renamedFn };") != std::string::npos,
+                     "second object shorthand becomes key: value: " + after);
+        VZ_CHECK_MSG(after.find("function inner(targetName: number): number {\n  return targetName + 1;\n}") !=
+                         std::string::npos,
+                     "shadowed inner parameter and body remain untouched: " + after);
+        VZ_CHECK_MSG(after.find("  targetName = 42;") != std::string::npos &&
+                         after.find("return this.targetName + \"\";") != std::string::npos,
+                     "class field and this.member access remain untouched: " + after);
+        VZ_CHECK_MSG(after.find("import { targetName as renamedFn } from 'ext-pkg';") !=
+                         std::string::npos,
+                     "external TS import is aliased to keep the imported binding: " + after);
+        VZ_CHECK_MSG(after.find("targetName: 42") != std::string::npos,
+                     "object literal key preserved: " + after);
+    }
+
+    // Python has no import_specifier node: external import names are aliased
+    // through the AST shape, member attributes and keyword labels are skipped,
+    // and relative imports stay renamable in place.
+    {
+        const auto import_dir = dir / "rename_import";
+        vztest::write_text(import_dir / "mod.py",
+                           "from ext_pkg import targetName\n"
+                           "from .helpers import targetName as relName\n"
+                           "\n"
+                           "def use(holder):\n"
+                           "    label(targetName=1)\n"
+                           "    return targetName(), holder.targetName, relName()\n");
+        const ToolResult py = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", import_dir.string()},
+             {"symbol", "targetName"}, {"new_name", "renamedFn"}, {"file_patterns", "*.py"},
+             {"dry_run", false}}, ctx);
+        VZ_CHECK_MSG(!py.is_error, "Python rename executes: " + py.text.substr(0, 300));
+        const std::string after = vztest::read_text(import_dir / "mod.py");
+        VZ_CHECK_MSG(after.find("from ext_pkg import targetName as renamedFn\n") != std::string::npos,
+                     "Python external import is aliased, imported name kept: " + after);
+        VZ_CHECK_MSG(after.find("return renamedFn(), holder.targetName, relName()") != std::string::npos,
+                     "Python call site renamed, member access untouched: " + after);
+        VZ_CHECK_MSG(after.find("label(targetName=1)") != std::string::npos,
+                     "Python keyword argument label untouched: " + after);
+        VZ_CHECK_MSG(after.find("from .helpers import targetName as relName") != std::string::npos,
+                     "aliased relative import binding kept (not the imported name): " + after);
+        VZ_CHECK_MSG(py.text.find("aliased 1 external import specifier") != std::string::npos,
+                     "Python import alias reported: " + py.text.substr(0, 500));
+        VZ_CHECK_MSG(py.text.find("skipped 2 member/key occurrences") != std::string::npos,
+                     "Python member/key skip count reported: " + py.text.substr(0, 500));
+    }
+
+    // Relative TS imports point at a workspace module the same rename pass
+    // rewrites, so they rename in place; Go/Rust external imports alias or skip.
+    {
+        const auto rel_dir = dir / "rename_rel_import";
+        vztest::write_text(rel_dir / "dep.ts", "export const targetName = 1;\n");
+        vztest::write_text(rel_dir / "main.ts",
+                           "import { targetName } from './dep';\n"
+                           "console.log(targetName);\n");
+        const ToolResult rel = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", rel_dir.string()},
+             {"symbol", "targetName"}, {"new_name", "renamedFn"}, {"file_patterns", "*.ts"},
+             {"dry_run", false}}, ctx);
+        VZ_CHECK_MSG(!rel.is_error, "relative import rename ok: " + rel.text.substr(0, 300));
+        VZ_CHECK_MSG(vztest::read_text(rel_dir / "main.ts") ==
+                         "import { renamedFn } from './dep';\nconsole.log(renamedFn);\n",
+                     "relative import renamed in place: " + vztest::read_text(rel_dir / "main.ts"));
+    }
+
+    // Every committed rename writes its backup under VIBEZOO_HOME/.vibezoo-backup.
+    {
+        const auto home_dir = vibezoo::platform::vibezoo_home() / ".vibezoo-backup";
+        const auto ws = dir / "rename_backup";
+        vztest::write_text(ws / "b.ts", "export const alpha = 1;\nexport const beta = alpha + 1;\n");
+        const ToolResult committed = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", ws.string()},
+             {"symbol", "alpha"}, {"new_name", "omega"}, {"dry_run", false}}, ctx);
+        VZ_CHECK_MSG(!committed.is_error, "rename with backup commit ok: " + committed.text.substr(0, 300));
+        VZ_CHECK_MSG(committed.text.find(vibezoo::platform::path_to_utf8(home_dir)) != std::string::npos,
+                     "rename backup path lives under VIBEZOO_HOME: " + committed.text.substr(0, 500));
+        VZ_CHECK_MSG(vztest::read_text(ws / "b.ts") ==
+                         "export const omega = 1;\nexport const beta = omega + 1;\n",
+                     "rename rewrote declaration and usage: " + vztest::read_text(ws / "b.ts"));
     }
 }
 
@@ -3245,6 +3421,214 @@ void suite_whiteboard(const std::filesystem::path& root) {
         VZ_CHECK_MSG(big.text.find("Canvas: screenshot 640x480") != std::string::npos,
                      "oversized read still returns the text summary");
     }
+
+    // ---- wave 3 native regressions (N15): FIX-017/056/057/058/082 ----------
+    {
+        namespace ipc = vibezoo::storage::ipc;
+        using vibezoo::storage::ipc::ordered_json;
+        std::error_code ec;
+        const std::filesystem::path ws_a_dir = root / "n15_ws_a";
+        const std::filesystem::path ws_b_dir = root / "n15_ws_b";
+        std::filesystem::create_directories(ws_a_dir, ec);
+        std::filesystem::create_directories(ws_b_dir, ec);
+        ServerContext ws_a;
+        ws_a.workspace_root = vibezoo::platform::path_to_utf8(ws_a_dir);
+        ServerContext ws_b;
+        ws_b.workspace_root = vibezoo::platform::path_to_utf8(ws_b_dir);
+
+        // FIX-017: workspace-scoped whiteboard artifacts + cross-tool path.
+        const std::vector<std::uint8_t> png_a = vztest::solid_png(8, 8, 200, 30, 30);
+        const std::vector<std::uint8_t> png_b = vztest::solid_png(8, 8, 30, 30, 200);
+        ipc::WhiteboardScreenshot shot_a;
+        shot_a.timestamp = 1700000000001LL;
+        shot_a.width = 8;
+        shot_a.height = 8;
+        shot_a.image_base64 = vibezoo::crypto::base64_encode(png_a.data(), png_a.size());
+        VZ_CHECK(ipc::write_whiteboard_screenshot(shot_a, ws_a.workspace_root));
+
+        const ToolResult read_a = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ws_a);
+        const std::filesystem::path latest_a =
+            ipc::whiteboard_dir(ws_a.workspace_root) / "latest.png";
+        VZ_CHECK_MSG(!read_a.is_error && read_a.text.find("Image file:") != std::string::npos,
+                     "workspace read reports the saved image file: " + read_a.text.substr(0, 300));
+        VZ_CHECK_MSG(std::filesystem::exists(latest_a),
+                     "latest.png saved under workspaces/<key>/whiteboard: " + latest_a.string());
+        VZ_CHECK_MSG(read_a.text.find(vibezoo::platform::path_to_utf8(latest_a)) !=
+                         std::string::npos,
+                     "read reports the workspace-scoped artifact path");
+        VZ_CHECK_MSG(read_a.text.find("legacy shared") == std::string::npos,
+                     "no legacy deprecation note for a workspace-scoped read");
+        // The exact Image file path feeds vz_inspect_file(analyze) unmodified.
+        const ToolResult inspected = vibezoo::tools::handle_inspect_file(
+            {{"action", "analyze"},
+             {"file_path", vibezoo::platform::path_to_utf8(latest_a)},
+             {"ocr", false},
+             {"include_image", false}},
+            ws_a);
+        VZ_CHECK_MSG(!inspected.is_error &&
+                         inspected.text.find("SYSTEM_VISION_REPORT_V3") != std::string::npos,
+                     "vz_inspect_file(analyze) accepts the whiteboard Image file path: " +
+                         inspected.text.substr(0, 300));
+
+        // Second workspace keeps its own artifact directory.
+        ipc::WhiteboardScreenshot shot_b;
+        shot_b.timestamp = 1700000000002LL;
+        shot_b.width = 8;
+        shot_b.height = 8;
+        shot_b.image_base64 = vibezoo::crypto::base64_encode(png_b.data(), png_b.size());
+        VZ_CHECK(ipc::write_whiteboard_screenshot(shot_b, ws_b.workspace_root));
+        const ToolResult read_b = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ws_b);
+        const std::filesystem::path latest_b =
+            ipc::whiteboard_dir(ws_b.workspace_root) / "latest.png";
+        VZ_CHECK_MSG(!read_b.is_error && std::filesystem::exists(latest_b),
+                     "second workspace saves its own latest.png: " + latest_b.string());
+        VZ_CHECK_MSG(ipc::whiteboard_dir(ws_a.workspace_root) !=
+                         ipc::whiteboard_dir(ws_b.workspace_root),
+                     "two workspace artifact dirs are distinct");
+        if (std::filesystem::exists(latest_a) && std::filesystem::exists(latest_b)) {
+            VZ_CHECK_MSG(vztest::read_text(latest_a) ==
+                             std::string(reinterpret_cast<const char*>(png_a.data()),
+                                         png_a.size()) &&
+                             vztest::read_text(latest_b) ==
+                                 std::string(reinterpret_cast<const char*>(png_b.data()),
+                                             png_b.size()),
+                         "workspace latest.png files hold their own bytes");
+        }
+
+        // No-workspace fallback: legacy shared directory with a deprecation note.
+        ServerContext legacy_ctx;
+        VZ_CHECK(ipc::write_whiteboard_screenshot(shot_a, ""));
+        const ToolResult legacy_read =
+            vibezoo::tools::handle_whiteboard({{"action", "read"}}, legacy_ctx);
+        VZ_CHECK_MSG(!legacy_read.is_error &&
+                         legacy_read.text.find("legacy shared") != std::string::npos,
+                     "no-workspace read notes the legacy fallback: " +
+                         legacy_read.text.substr(0, 400));
+        VZ_CHECK(std::filesystem::exists(vibezoo::platform::vibezoo_home() / "whiteboard" /
+                                         "latest.png"));
+
+        // FIX-056: flat command objects normalize with coordinate 0 preserved.
+        const ToolResult flat = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands",
+              "[{\"type\":\"rect\",\"left\":0,\"top\":0,\"width\":50,\"height\":50}]"}},
+            ws_a);
+        VZ_CHECK_MSG(!flat.is_error, "flat rect command accepted: " + flat.text);
+        if (const auto state = ipc::read_whiteboard(ws_a.workspace_root);
+            state && state->is_object() && (*state)["commands"].is_array() &&
+            (*state)["commands"].size() == 1) {
+            const ordered_json& props = (*state)["commands"][0]["props"];
+            VZ_CHECK_MSG(props.is_object() && props.contains("left") && props["left"] == 0 &&
+                             props.contains("top") && props["top"] == 0 &&
+                             props["width"] == 50 && props["height"] == 50,
+                         "flat rect props promoted with 0 coords preserved: " + props.dump());
+        } else {
+            VZ_CHECK_MSG(false, "flat draw persisted exactly one command");
+        }
+
+        // FIX-056: url+src SSRF bypass closed; svg rejected; one canonical field.
+        const ToolResult both_bad = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands",
+              "[{\"type\":\"image\",\"props\":{\"url\":\"data:image/png;base64,AA==\","
+              "\"src\":\"http://169.254.169.254/\"}}]"}},
+            ws_a);
+        VZ_CHECK_MSG(both_bad.is_error,
+                     "url+src with external src rejected: " + both_bad.text);
+        const ToolResult svg_bad = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands",
+              "[{\"type\":\"image\",\"props\":{\"url\":"
+              "\"data:image/svg+xml;base64,PHN2Zz4=\"}}]"}},
+            ws_a);
+        VZ_CHECK_MSG(svg_bad.is_error && svg_bad.text.find("svg+xml") != std::string::npos,
+                     "data:image/svg+xml rejected: " + svg_bad.text);
+        const ToolResult flat_image = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands", "[{\"type\":\"image\",\"url\":\"data:image/png;base64,AA==\"}]"}},
+            ws_a);
+        VZ_CHECK_MSG(!flat_image.is_error, "flat image url accepted: " + flat_image.text);
+        if (const auto state = ipc::read_whiteboard(ws_a.workspace_root);
+            state && state->is_object() && (*state)["commands"].is_array() &&
+            (*state)["commands"].size() == 1) {
+            const ordered_json& props = (*state)["commands"][0]["props"];
+            VZ_CHECK_MSG(props.contains("src") && !props.contains("url") &&
+                             props["src"] == "data:image/png;base64,AA==",
+                         "image url normalized to the single canonical src field: " +
+                             props.dump());
+        }
+        const ToolResult missing_coords = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"}, {"commands", "[{\"type\":\"rect\",\"props\":{}}]"}}, ws_a);
+        VZ_CHECK_MSG(missing_coords.is_error &&
+                         missing_coords.text.find("missing numeric") != std::string::npos,
+                     "rect without coords gets a clear error: " + missing_coords.text);
+        const ToolResult missing_line = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"}, {"commands", "[{\"type\":\"line\",\"props\":{\"x1\":0}}]"}},
+            ws_a);
+        VZ_CHECK_MSG(missing_line.is_error &&
+                         missing_line.text.find("x1,y1,x2,y2") != std::string::npos,
+                     "line without endpoints gets a clear error: " + missing_line.text);
+        const ToolResult freehand_path = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands",
+              "[{\"type\":\"freehand\",\"path\":[{\"x\":0,\"y\":0},{\"x\":5,\"y\":5}]}]"}},
+            ws_a);
+        VZ_CHECK_MSG(!freehand_path.is_error, "freehand path alias accepted: " + freehand_path.text);
+        if (const auto state = ipc::read_whiteboard(ws_a.workspace_root);
+            state && (*state)["commands"].is_array() && (*state)["commands"].size() == 1) {
+            const ordered_json& props = (*state)["commands"][0]["props"];
+            VZ_CHECK_MSG(props.contains("points") && !props.contains("path"),
+                         "freehand path normalized to points: " + props.dump());
+        }
+
+        // FIX-057: a raster capture never clobbers the commands vector.
+        const ToolResult draw_keep = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands",
+              "[{\"type\":\"circle\",\"props\":{\"radius\":10,\"left\":5,\"top\":5}},"
+              "{\"type\":\"rect\",\"props\":{\"left\":0,\"top\":0,\"width\":4,\"height\":4}}]"}},
+            ws_a);
+        VZ_CHECK(!draw_keep.is_error);
+        ipc::WhiteboardScreenshot shot_keep;
+        shot_keep.timestamp = 1700000000003LL;
+        shot_keep.width = 8;
+        shot_keep.height = 8;
+        shot_keep.image_base64 = shot_a.image_base64;
+        VZ_CHECK(ipc::write_whiteboard_screenshot(shot_keep, ws_a.workspace_root));
+        if (const auto state = ipc::read_whiteboard(ws_a.workspace_root);
+            state && state->is_object()) {
+            VZ_CHECK_MSG((*state)["commands"].is_array() && (*state)["commands"].size() == 2,
+                         "screenshot capture preserves the full commands vector: " +
+                             state->dump().substr(0, 200));
+            VZ_CHECK_MSG((*state).contains("raster_base64") &&
+                             (*state)["raster_base64"].is_string() &&
+                             !(*state)["raster_base64"].get<std::string>().empty(),
+                         "raster stored in the separate raster_base64 field");
+            VZ_CHECK_MSG((*state).contains("image") && (*state)["image"].is_string(),
+                         "legacy image field kept alongside raster_base64");
+        } else {
+            VZ_CHECK_MSG(false, "whiteboard state readable after capture");
+        }
+        const ToolResult read_keep = vibezoo::tools::handle_whiteboard({{"action", "read"}}, ws_a);
+        VZ_CHECK_MSG(read_keep.text.find("Commands retained: 2") != std::string::npos,
+                     "read reports the retained commands: " + read_keep.text.substr(0, 300));
+
+        // FIX-082: Korean text truncation stays valid UTF-8 in describe_shape.
+        const ToolResult korean = vibezoo::tools::handle_whiteboard(
+            {{"action", "draw"},
+             {"commands",
+              "[{\"type\":\"text\",\"props\":{\"text\":\"한글 텍스트가 아주 길게 이어지는 "
+              "레이블 예시입니다 한글 텍스트가 아주 길게 이어지는 레이블 예시입니다\"}}]"}},
+            ws_a);
+        VZ_CHECK(!korean.is_error);
+        const ToolResult korean_read =
+            vibezoo::tools::handle_whiteboard({{"action", "read"}}, ws_a);
+        VZ_CHECK_MSG(korean_read.text.find("text=\"") != std::string::npos &&
+                         vibezoo::vision::is_valid_utf8(
+                             reinterpret_cast<const std::uint8_t*>(korean_read.text.data()),
+                             korean_read.text.size()),
+                     "describe_shape truncation keeps valid UTF-8");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3305,6 +3689,378 @@ void suite_ssa(const std::filesystem::path& root) {
                          std::string::npos,
                      "invalid configured pdftotext path is reported instead of PATH fallback");
         VZ_CHECK_MSG(inspected.stderr_text.empty(), "inspect config failure keeps stderr empty");
+    }
+
+    // ---- wave 3 native regressions (N15): FIX-058/059/060/061/062/063/082 --
+    {
+        namespace fs = std::filesystem;
+        auto to_png = [](const std::uint8_t* pixels, int w, int h, int channels) {
+            int len = 0;
+            unsigned char* mem =
+                stbi_write_png_to_mem(pixels, w * channels, w, h, channels, &len);
+            std::vector<std::uint8_t> out;
+            if (mem != nullptr && len > 0) out.assign(mem, mem + len);
+            if (mem != nullptr) std::free(mem);
+            return out;
+        };
+        const fs::path ws = root / "n15_ssa_ws";
+        std::error_code ec;
+        fs::create_directories(ws, ec);
+        ServerContext sctx;
+        sctx.workspace_root = vibezoo::platform::path_to_utf8(ws);
+        const std::vector<std::uint8_t> small_png = vztest::solid_png(16, 16, 200, 60, 60);
+        const std::string small_png_bytes(reinterpret_cast<const char*>(small_png.data()),
+                                          small_png.size());
+
+        // FIX-059: WebP magic gets the actionable message + inline base64.
+        const std::vector<std::uint8_t> webp = {
+            'R', 'I', 'F', 'F', 0x1A, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ',
+            0x0E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const vibezoo::vision::ImageProbe webp_probe =
+            vibezoo::vision::probe_image_bytes(webp.data(), webp.size());
+        VZ_CHECK_MSG(!webp_probe.ok && webp_probe.code == "webp_unsupported",
+                     "WebP magic classified as webp_unsupported: " + webp_probe.code);
+        VZ_CHECK_MSG(webp_probe.error.find("WebP decoding is not built into the native binary") !=
+                             std::string::npos &&
+                         webp_probe.error.find("corrupt") == std::string::npos,
+                     "WebP message is actionable: " + webp_probe.error);
+        VZ_CHECK(vibezoo::platform::atomic_write_text(
+            ws / "pic.webp", std::string_view(reinterpret_cast<const char*>(webp.data()),
+                                              webp.size())));
+        const ToolResult webp_res = vibezoo::tools::handle_inspect_file(
+            {{"action", "analyze"}, {"file_path", "pic.webp"}, {"ocr", false}}, sctx);
+        VZ_CHECK_MSG(webp_res.is_error &&
+                         webp_res.text.find("WebP decoding is not built into the native binary") !=
+                             std::string::npos,
+                     "inspect_file WebP returns the actionable message: " +
+                         webp_res.text.substr(0, 300));
+        VZ_CHECK_MSG(webp_res.image_base64.has_value() && webp_res.image_mime == "image/webp",
+                     "include_image=true attaches the original WebP base64");
+
+        // FIX-060 (a): circular hue mean for red straddling 0/360 deg.
+        {
+            const int W = 40, H = 20;
+            std::vector<std::uint8_t> rgb(static_cast<std::size_t>(W) * H * 3);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const std::size_t i = (static_cast<std::size_t>(y) * W + x) * 3;
+                    if (x < W / 2) {
+                        rgb[i] = 255;
+                        rgb[i + 1] = 5;
+                        rgb[i + 2] = 0;
+                    } else {
+                        rgb[i] = 255;
+                        rgb[i + 1] = 0;
+                        rgb[i + 2] = 5;
+                    }
+                }
+            }
+            const std::vector<std::uint8_t> hue_png =
+                to_png(rgb.data(), W, H, 3);
+            VZ_CHECK(!hue_png.empty());
+            vibezoo::vision::SsaOptions hopts;
+            hopts.detail = "high";
+            const vibezoo::vision::SsaResult hres =
+                vibezoo::vision::analyze_ssa_v3(hue_png.data(), hue_png.size(), hopts);
+            VZ_CHECK_MSG(hres.ok, "SSA hue fixture ok: " + hres.error);
+            double mean_hue = -999.0;
+            const std::string hue_key = "- Mean hue: ";
+            const std::size_t hue_pos = hres.markdown.find(hue_key);
+            if (hue_pos != std::string::npos) {
+                mean_hue = std::strtod(hres.markdown.c_str() + hue_pos + hue_key.size(), nullptr);
+            }
+            double hue_delta = std::fabs(mean_hue);
+            if (hue_delta > 180.0) hue_delta = 360.0 - hue_delta;
+            VZ_CHECK_MSG(hue_delta <= 5.0,
+                         "circular mean hue ~0 deg for 355+5 red (got " +
+                             std::to_string(mean_hue) + ")");
+            VZ_CHECK_MSG(hres.markdown.find("Red(S)") != std::string::npos ||
+                             hres.markdown.find("Red(R)") != std::string::npos,
+                         "grid cells classify the straddling red as Red");
+            VZ_CHECK_MSG(hres.analysis_width == W && hres.analysis_height == H,
+                         "small source is not upscaled (analysis " +
+                             std::to_string(hres.analysis_width) + "x" +
+                             std::to_string(hres.analysis_height) + ")");
+        }
+
+        // FIX-060 (b): transparent PNG composites onto white, no garbage RGB.
+        {
+            std::vector<std::uint8_t> rgba(16u * 16u * 4u, 0);
+            const std::vector<std::uint8_t> alpha_png = to_png(rgba.data(), 16, 16, 4);
+            VZ_CHECK(!alpha_png.empty());
+            vibezoo::vision::SsaOptions aopts;
+            aopts.detail = "high";
+            const vibezoo::vision::SsaResult ares =
+                vibezoo::vision::analyze_ssa_v3(alpha_png.data(), alpha_png.size(), aopts);
+            VZ_CHECK_MSG(ares.ok, "SSA alpha fixture ok: " + ares.error);
+            VZ_CHECK_MSG(!ares.dominant_colors.empty() &&
+                             ares.dominant_colors[0].name == "White",
+                         "fully transparent PNG composites to White (got " +
+                             (ares.dominant_colors.empty() ? std::string("none")
+                                                           : ares.dominant_colors[0].name) +
+                             ")");
+        }
+
+        // FIX-060 (c): median-cut buckets sorted by pixel count (yellow first).
+        {
+            const int W = 100, H = 100;
+            std::vector<std::uint8_t> rgb(static_cast<std::size_t>(W) * H * 3);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const std::size_t i = (static_cast<std::size_t>(y) * W + x) * 3;
+                    const bool yellow = y < 80;
+                    rgb[i] = yellow ? 255 : 0;
+                    rgb[i + 1] = yellow ? 255 : 0;
+                    rgb[i + 2] = 0;
+                }
+            }
+            const std::vector<std::uint8_t> yb_png = to_png(rgb.data(), W, H, 3);
+            vibezoo::vision::SsaOptions yopts;
+            yopts.detail = "high";
+            const vibezoo::vision::SsaResult yres =
+                vibezoo::vision::analyze_ssa_v3(yb_png.data(), yb_png.size(), yopts);
+            VZ_CHECK_MSG(yres.ok, "SSA median-cut fixture ok: " + yres.error);
+            const std::string marker = "### Dominant Colors (Median Cut)\n";
+            const std::size_t mpos = yres.markdown.find(marker);
+            std::string first_bucket;
+            if (mpos != std::string::npos) {
+                const std::size_t line = yres.markdown.find("- ", mpos + marker.size());
+                if (line != std::string::npos) first_bucket = yres.markdown.substr(line, 16);
+            }
+            VZ_CHECK_MSG(first_bucket.rfind("- Yellow", 0) == 0,
+                         "median-cut 1st bucket is Yellow: " + first_bucket);
+        }
+
+        // FIX-058: strict ocr_lang allowlist (UNC / traversal / separators).
+        VZ_CHECK(vibezoo::platform::atomic_write_text(ws / "korean_receipt.png", small_png_bytes));
+        VZ_CHECK_MSG(vibezoo::tools::resolve_ocr_lang("auto", ws / "korean_receipt.png") == "kor",
+                     "auto + korean filename selects kor");
+        VZ_CHECK_MSG(vibezoo::tools::resolve_ocr_lang("", fs::path("korean_receipt.png")) == "kor",
+                     "empty lang + korean filename selects kor");
+        VZ_CHECK_MSG(vibezoo::tools::resolve_ocr_lang("auto", fs::path("photo.png")) == "eng",
+                     "auto + unknown filename falls back to eng");
+        VZ_CHECK_MSG(vibezoo::tools::resolve_ocr_lang("auto", fs::path("menu_japanese.jpg")) ==
+                         "jpn",
+                     "auto + japanese filename selects jpn");
+        VZ_CHECK_MSG(vibezoo::tools::resolve_ocr_lang("auto", fs::path("doc_chinese.png")) ==
+                         "chi_sim",
+                     "auto + chinese filename selects chi_sim");
+        VZ_CHECK_MSG(vibezoo::settings::default_settings().inspect.ocr_lang_default == "auto",
+                     "InspectSettings.ocr_lang_default defaults to auto");
+        for (const char* bad_lang :
+             {"\\\\10.0.0.1\\share\\a", "../eng", "eng;calc", "eng kor", "eng/x"}) {
+            bool rejected = false;
+            try {
+                (void)vibezoo::tools::resolve_ocr_lang(bad_lang, ws / "korean_receipt.png");
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find("invalid ocr_lang") != std::string::npos;
+            }
+            VZ_CHECK_MSG(rejected, std::string("resolve_ocr_lang rejects '") + bad_lang + "'");
+        }
+        const vibezoo::vision::OcrResult bad_ocr =
+            vibezoo::vision::run_ocr(ws / "korean_receipt.png", "\\\\10.0.0.1\\share\\a");
+        VZ_CHECK_MSG(!bad_ocr.ok && bad_ocr.error == "invalid ocr_lang",
+                     "run_ocr rejects UNC lang instantly: " + bad_ocr.error);
+        const ToolResult bad_lang_res = vibezoo::tools::handle_inspect_file(
+            {{"action", "analyze"},
+             {"file_path", "korean_receipt.png"},
+             {"ocr_lang", "../eng"},
+             {"include_image", false}},
+            sctx);
+        VZ_CHECK_MSG(bad_lang_res.is_error &&
+                         bad_lang_res.text.find("invalid ocr_lang") != std::string::npos,
+                     "inspect_file rejects '../eng' immediately: " +
+                         bad_lang_res.text.substr(0, 200));
+
+        // FIX-062: UTF-16LE text classified as text + relative path resolution.
+        const fs::path utf16_file = ws / "notes_utf16.txt";
+        std::string utf16_bytes;
+        utf16_bytes.push_back(static_cast<char>(0xFF));
+        utf16_bytes.push_back(static_cast<char>(0xFE));
+        for (const char c : std::string("hello utf16\n")) {
+            utf16_bytes.push_back(c);
+            utf16_bytes.push_back('\0');
+        }
+        VZ_CHECK(vibezoo::platform::atomic_write_text(utf16_file, utf16_bytes));
+        const ToolResult utf16_res = vibezoo::tools::handle_inspect_file(
+            {{"action", "analyze"}, {"file_path", "notes_utf16.txt"}, {"ocr", false}}, sctx);
+        VZ_CHECK_MSG(!utf16_res.is_error &&
+                         utf16_res.text.find("- Type: text") != std::string::npos &&
+                         utf16_res.text.find("- Encoding: utf-16le") != std::string::npos &&
+                         utf16_res.text.find("hello utf16") != std::string::npos,
+                     "UTF-16LE text file classified and decoded: " +
+                         utf16_res.text.substr(0, 200));
+        ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT", ws.wstring().c_str());
+        ServerContext env_ctx;
+        const ToolResult rel_res = vibezoo::tools::handle_inspect_file(
+            {{"action", "analyze"}, {"file_path", "notes_utf16.txt"}, {"ocr", false}}, env_ctx);
+        ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT", nullptr);
+        VZ_CHECK_MSG(!rel_res.is_error &&
+                         rel_res.text.find("File Analysis: notes_utf16.txt") != std::string::npos,
+                     "relative file_path resolves against VIBEZOO_WORKSPACE_ROOT, not cwd: " +
+                         rel_res.text.substr(0, 200));
+
+        // FIX-063: PDF failure returns is_error=true with guidance.
+        vztest::write_text(ws / "broken.pdf", "%PDF-1.4\n");
+        const ToolResult pdf_res = vibezoo::tools::handle_inspect_file(
+            {{"action", "analyze"}, {"file_path", "broken.pdf"}}, sctx);
+        VZ_CHECK_MSG(pdf_res.is_error &&
+                         pdf_res.text.find("Guidance:") != std::string::npos,
+                     "PDF extraction failure returns is_error=true: " +
+                         pdf_res.text.substr(0, 240));
+
+        // FIX-082: list_uploads escapes | and ` in the Markdown table.
+        {
+            vibezoo::storage::ipc::DzSession session;
+            session.started_at = 1700000000000LL;
+            session.action = "upload";
+            vibezoo::storage::ipc::UploadRecord rec;
+            rec.file_path = vibezoo::platform::path_to_utf8(ws / "a|b`.txt");
+            rec.file_name = "a|b`.txt";
+            rec.size = 5;
+            rec.mime_type = "text/plain";
+            rec.timestamp = 1700000000000LL;
+            session.last_upload = rec;
+            session.history.push_back(rec);
+            VZ_CHECK(vibezoo::storage::ipc::write_dz_session(session, sctx.workspace_root));
+            const ToolResult listed =
+                vibezoo::tools::handle_inspect_file({{"action", "list_uploads"}}, sctx);
+            VZ_CHECK_MSG(!listed.is_error &&
+                             listed.text.find("a\\|b\\`.txt") != std::string::npos,
+                         "list_uploads escapes | and ` in the table: " +
+                             listed.text.substr(0, 400));
+            VZ_CHECK_MSG(listed.text.find("a|b`.txt") == std::string::npos,
+                         "unescaped pipe filename does not break the table");
+        }
+        // Locked dz_session update preserves existing history.
+        {
+            const bool wrote = vibezoo::storage::ipc::update_dz_session(
+                sctx.workspace_root, [](vibezoo::storage::ipc::DzSession& s) {
+                    if (s.started_at <= 0) s.started_at = 7;
+                    s.action = "dropzone_open";
+                });
+            const auto after = vibezoo::storage::ipc::read_dz_session(sctx.workspace_root);
+            VZ_CHECK_MSG(wrote && after && after->action == "dropzone_open" &&
+                             after->history.size() == 1,
+                         "update_dz_session keeps existing history");
+        }
+
+        // FIX-061: DOCX tables, mc:Fallback, aux parts, surrogates, zip bomb.
+        {
+            auto make_docx =
+                [](const fs::path& out_path,
+                   const std::vector<std::pair<std::string, std::string>>& entries) -> bool {
+                mz_zip_archive zip{};
+                if (mz_zip_writer_init_heap(&zip, 0, 0) == MZ_FALSE) return false;
+                bool ok = true;
+                for (const auto& e : entries) {
+                    if (mz_zip_writer_add_mem(&zip, e.first.c_str(), e.second.data(),
+                                              e.second.size(), MZ_DEFAULT_COMPRESSION) ==
+                        MZ_FALSE) {
+                        ok = false;
+                        break;
+                    }
+                }
+                void* buf = nullptr;
+                size_t len = 0;
+                if (ok && mz_zip_writer_finalize_heap_archive(&zip, &buf, &len) == MZ_FALSE) {
+                    ok = false;
+                }
+                if (ok) {
+                    ok = vibezoo::platform::atomic_write_text(
+                        out_path, std::string_view(static_cast<const char*>(buf), len));
+                }
+                if (buf != nullptr) mz_free(buf);
+                mz_zip_writer_end(&zip);
+                return ok;
+            };
+            const std::string document_xml =
+                "<?xml version=\"1.0\"?><w:document><w:body>"
+                "<w:p><w:r><w:t>Hello body</w:t></w:r></w:p>"
+                "<w:tbl>"
+                "<w:tr><w:tc><w:p><w:r><w:t>cell1</w:t></w:r></w:p></w:tc>"
+                "<w:tc><w:p/></w:tc>"
+                "<w:tc><w:p><w:r><w:t>cell3</w:t></w:r></w:p></w:tc></w:tr>"
+                "<w:tr><w:tc><w:p/></w:tc>"
+                "<w:tc><w:p><w:r><w:t>second</w:t></w:r></w:p></w:tc></w:tr>"
+                "</w:tbl>"
+                "<mc:AlternateContent><mc:Choice><w:p><w:r><w:t>VECTOR_CHOICE</w:t></w:r></w:p>"
+                "</mc:Choice><mc:Fallback><w:p><w:r><w:t>FALLBACK_SKIP</w:t></w:r></w:p>"
+                "</mc:Fallback></mc:AlternateContent>"
+                "<w:p><w:r><w:t>&#xD800;ok</w:t></w:r></w:p>"
+                "</w:body></w:document>";
+            const bool made = make_docx(
+                ws / "sample.docx",
+                {{"word/document.xml", document_xml},
+                 {"word/header1.xml",
+                  "<w:hdr><w:p><w:r><w:t>Header text</w:t></w:r></w:p></w:hdr>"},
+                 {"word/footer1.xml",
+                  "<w:ftr><w:p><w:r><w:t>Footer text</w:t></w:r></w:p></w:ftr>"},
+                 {"word/footnotes.xml",
+                  "<w:footnotes><w:p><w:r><w:t>Footnote text</w:t></w:r></w:p></w:footnotes>"},
+                 {"word/comments.xml",
+                  "<w:comments><w:p><w:r><w:t>Comment text</w:t></w:r></w:p></w:comments>"}});
+            VZ_CHECK_MSG(made, "DOCX fixture built");
+            const vibezoo::vision::DocExtractResult doc =
+                vibezoo::vision::extract_docx(ws / "sample.docx");
+            VZ_CHECK_MSG(doc.ok, "DOCX extracted: " + doc.error);
+            VZ_CHECK_MSG(doc.text.find("| cell1 |  | cell3 |") != std::string::npos,
+                         "table row keeps the empty middle cell: " + doc.text);
+            VZ_CHECK_MSG(doc.text.find("|  | second |") != std::string::npos,
+                         "empty leading cell keeps its own row: " + doc.text);
+            VZ_CHECK_MSG(doc.text.find("VECTOR_CHOICE") != std::string::npos &&
+                             doc.text.find("FALLBACK_SKIP") == std::string::npos,
+                         "mc:Fallback subtree skipped (Choice kept once): " + doc.text);
+            VZ_CHECK_MSG(doc.text.find("Header text") != std::string::npos &&
+                             doc.text.find("Footer text") != std::string::npos &&
+                             doc.text.find("Footnote text") != std::string::npos &&
+                             doc.text.find("Comment text") != std::string::npos,
+                         "header/footer/footnotes/comments extracted: " + doc.text);
+            VZ_CHECK_MSG(doc.text.find("\xEF\xBF\xBD") != std::string::npos &&
+                             vibezoo::vision::is_valid_utf8(
+                                 reinterpret_cast<const std::uint8_t*>(doc.text.data()),
+                                 doc.text.size()),
+                         "surrogate entity replaced with U+FFFD (valid UTF-8)");
+            VZ_CHECK_MSG(vibezoo::vision::decode_xml_entities("&#xD800;") == "\xEF\xBF\xBD",
+                         "decode_xml_entities maps a lone surrogate to U+FFFD");
+
+            // Zip bomb: 65 MiB of 'a' in word/document.xml.
+            const std::string bomb_doc(65u * 1024u * 1024u, 'a');
+            const bool made_bomb =
+                make_docx(ws / "bomb.docx", {{"word/document.xml", bomb_doc}});
+            VZ_CHECK_MSG(made_bomb, "zip bomb fixture built");
+            const vibezoo::vision::DocExtractResult bomb =
+                vibezoo::vision::extract_docx(ws / "bomb.docx");
+            VZ_CHECK_MSG(!bomb.ok && bomb.error.find("exceeds") != std::string::npos,
+                         "65 MiB document.xml rejected by the cap: " + bomb.error);
+
+            // Spoofed header: central/local sizes claim 1000 bytes while the
+            // deflate stream inflates 65 MiB; must fail fast without OOM.
+            std::string spoofed = vztest::read_text(ws / "bomb.docx");
+            auto patch_le32 = [](std::string& z, std::size_t pos, std::uint32_t v) {
+                z[pos] = static_cast<char>(v & 0xFF);
+                z[pos + 1] = static_cast<char>((v >> 8) & 0xFF);
+                z[pos + 2] = static_cast<char>((v >> 16) & 0xFF);
+                z[pos + 3] = static_cast<char>((v >> 24) & 0xFF);
+            };
+            for (std::size_t p = 0; p + 28 <= spoofed.size(); ++p) {
+                if (std::memcmp(spoofed.data() + p, "PK\x01\x02", 4) == 0) {
+                    patch_le32(spoofed, p + 24, 1000);
+                    break;
+                }
+            }
+            for (std::size_t p = 0; p + 26 <= spoofed.size(); ++p) {
+                if (std::memcmp(spoofed.data() + p, "PK\x03\x04", 4) == 0) {
+                    patch_le32(spoofed, p + 22, 1000);
+                    break;
+                }
+            }
+            VZ_CHECK(vibezoo::platform::atomic_write_text(ws / "spoofed.docx", spoofed));
+            const vibezoo::vision::DocExtractResult spoof =
+                vibezoo::vision::extract_docx(ws / "spoofed.docx");
+            VZ_CHECK_MSG(!spoof.ok,
+                         "spoofed zip bomb rejected without OOM: " + spoof.error);
+        }
     }
 }
 

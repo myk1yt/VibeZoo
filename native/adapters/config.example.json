@@ -68,7 +68,7 @@
     "max_file_bytes": 1048576
   },
   "inspect": {
-    "ocr_lang_default": "eng",
+    "ocr_lang_default": "auto",
     "tesseract_path": "",
     "pdftotext_path": ""
   },

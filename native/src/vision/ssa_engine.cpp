@@ -136,20 +136,16 @@ int otsu_threshold(const std::vector<std::uint32_t>& hist, std::uint64_t total) 
     return best_t;
 }
 
+struct MedianBucket {
+    double r = 0.0;
+    double g = 0.0;
+    double b = 0.0;
+    std::size_t count = 0;
+};
+
 void median_cut(const std::vector<std::array<float, 3>>& pixels, int depth,
-                std::vector<std::array<double, 3>>& out) {
+                std::vector<MedianBucket>& out) {
     if (pixels.empty()) return;
-    if (depth <= 0 || pixels.size() < 16) {
-        double r = 0.0, g = 0.0, b = 0.0;
-        for (const auto& p : pixels) {
-            r += p[0];
-            g += p[1];
-            b += p[2];
-        }
-        const double inv = 1.0 / static_cast<double>(pixels.size());
-        out.push_back({r * inv, g * inv, b * inv});
-        return;
-    }
     int channel = 0;
     float best_range = -1.0f;
     for (int c = 0; c < 3; ++c) {
@@ -165,6 +161,20 @@ void median_cut(const std::vector<std::array<float, 3>>& pixels, int depth,
             best_range = range;
             channel = c;
         }
+    }
+    // A uniform bucket cannot be split further: stop here so its full pixel
+    // count stays in one bucket instead of leaking count into duplicate
+    // sub-buckets (the dominant-color ordering depends on honest counts).
+    if (depth <= 0 || pixels.size() < 16 || best_range <= 0.0f) {
+        double r = 0.0, g = 0.0, b = 0.0;
+        for (const auto& p : pixels) {
+            r += p[0];
+            g += p[1];
+            b += p[2];
+        }
+        const double inv = 1.0 / static_cast<double>(pixels.size());
+        out.push_back({r * inv, g * inv, b * inv, pixels.size()});
+        return;
     }
     std::vector<std::array<float, 3>> sorted = pixels;
     const std::size_t ch_idx = static_cast<std::size_t>(channel);
@@ -191,6 +201,15 @@ ImageProbe probe_image_bytes(const std::uint8_t* data, std::size_t size) {
     }
     if (size > kMaxImageBytes) {
         probe.error = format_str("image size %zu bytes exceeds the 50 MiB read cap", size);
+        return probe;
+    }
+    // Valid WebP but stb_image has no WebP decoder: fail with an actionable
+    // message instead of the generic "unsupported or corrupt" diagnosis.
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
+        probe.code = "webp_unsupported";
+        probe.error =
+            "WebP decoding is not built into the native binary; convert to PNG/JPEG or pass "
+            "include_image=true for inline base64";
         return probe;
     }
     int w = 0, h = 0, comp = 0;
@@ -223,7 +242,9 @@ std::optional<RgbImage> decode_rgb(const std::uint8_t* data, std::size_t size, s
         return std::nullopt;
     }
     int w = 0, h = 0, comp = 0;
-    stbi_uc* raw = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 3);
+    // Decode with alpha so transparent pixels are composited onto white
+    // instead of leaking their (undefined) RGB into the statistics.
+    stbi_uc* raw = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 4);
     if (raw == nullptr) {
         if (error != nullptr) {
             const char* reason = stbi_failure_reason();
@@ -238,7 +259,27 @@ std::optional<RgbImage> decode_rgb(const std::uint8_t* data, std::size_t size, s
     out.height = h;
     const std::size_t pixel_count =
         static_cast<std::size_t>(std::max(0, w)) * static_cast<std::size_t>(std::max(0, h));
-    out.pixels.assign(raw, raw + pixel_count * 3u);
+    out.pixels.resize(pixel_count * 3u);
+    for (std::size_t i = 0; i < pixel_count; ++i) {
+        const unsigned a = raw[4 * i + 3];
+        const unsigned r = raw[4 * i];
+        const unsigned g = raw[4 * i + 1];
+        const unsigned b = raw[4 * i + 2];
+        if (a == 255u) {
+            out.pixels[3 * i] = static_cast<std::uint8_t>(r);
+            out.pixels[3 * i + 1] = static_cast<std::uint8_t>(g);
+            out.pixels[3 * i + 2] = static_cast<std::uint8_t>(b);
+        } else if (a == 0u) {
+            out.pixels[3 * i] = 255u;
+            out.pixels[3 * i + 1] = 255u;
+            out.pixels[3 * i + 2] = 255u;
+        } else {
+            // Standard alpha-over onto white: (fg*a + 255*(255-a)) / 255.
+            out.pixels[3 * i] = static_cast<std::uint8_t>((r * a + 255u * (255u - a)) / 255u);
+            out.pixels[3 * i + 1] = static_cast<std::uint8_t>((g * a + 255u * (255u - a)) / 255u);
+            out.pixels[3 * i + 2] = static_cast<std::uint8_t>((b * a + 255u * (255u - a)) / 255u);
+        }
+    }
     stbi_image_free(raw);
     if (!out.valid()) {
         if (error != nullptr) *error = "decoded image has invalid dimensions";
@@ -273,14 +314,22 @@ bool encode_jpeg(const RgbImage& image, int quality, std::vector<std::uint8_t>& 
 
 // ---------------------------------------------------------------------------
 SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOptions& options) {
-    SsaResult result;
     std::string decode_error;
     std::optional<RgbImage> decoded = decode_rgb(data, size, &decode_error);
     if (!decoded) {
-        result.error = decode_error.empty() ? std::string("failed to decode image") : decode_error;
+        SsaResult failed;
+        failed.error = decode_error.empty() ? std::string("failed to decode image") : decode_error;
+        return failed;
+    }
+    return analyze_ssa_v3(*decoded, options);
+}
+
+SsaResult analyze_ssa_v3(const RgbImage& original, const SsaOptions& options) {
+    SsaResult result;
+    if (!original.valid()) {
+        result.error = "decoded image has invalid dimensions";
         return result;
     }
-    const RgbImage& original = *decoded;
     result.original_width = original.width;
     result.original_height = original.height;
     const std::uint64_t src_pixels = static_cast<std::uint64_t>(original.width) *
@@ -288,21 +337,19 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
     const std::string detail = resolve_detail(options.detail, options.file_size, src_pixels);
     result.resolved_detail = detail;
 
-    // Compute in long long, clamp, then narrow: lround returns long and a
-    // direct narrowing cast of a huge ratio was implementation-defined.
-    long long target_w = 640;
-    long long target_h = std::lround(static_cast<double>(original.height) * 640.0 /
-                                     static_cast<double>(original.width));
-    if (target_h < 1) target_h = 1;
-    if (target_h > 4096) {
-        const double factor = 4096.0 / static_cast<double>(target_h);
-        target_h = 4096;
-        target_w = std::lround(640.0 * factor);
-        if (target_w < 1) target_w = 1;
-        if (target_w > 4096) target_w = 4096;
+    // Downscale only: fit width <= 640 and height <= 4096, never upscale a
+    // source that is already smaller than the target.
+    double scale = 1.0;
+    if (original.width > 640) {
+        scale = std::min(scale, 640.0 / static_cast<double>(original.width));
     }
-    int target_w_i = static_cast<int>(target_w);
-    int target_h_i = static_cast<int>(target_h);
+    if (static_cast<double>(original.height) * scale > 4096.0) {
+        scale = 4096.0 / static_cast<double>(original.height);
+    }
+    const long long target_w = std::max(1LL, std::llround(static_cast<double>(original.width) * scale));
+    const long long target_h = std::max(1LL, std::llround(static_cast<double>(original.height) * scale));
+    const int target_w_i = static_cast<int>(std::min<long long>(target_w, 4096));
+    const int target_h_i = static_cast<int>(std::min<long long>(target_h, 4096));
 
     RgbImage scaled;
     const RgbImage* analysis = &original;
@@ -362,6 +409,7 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
 
     // 8x8 HSV/Laplacian spatial grid
     constexpr int g = 8;
+    constexpr double kPi = 3.14159265358979323846;
     const int cw = std::max(1, w / g);
     const int ch = std::max(1, h / g);
     std::array<std::array<std::string, g>, g> grid_labels;
@@ -370,14 +418,17 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
     for (int gr = 0; gr < g; ++gr) {
         for (int gc = 0; gc < g; ++gc) {
             const int x1 = gc * cw;
-            const int x2 = std::min(w, x1 + cw);
+            // The last column/row absorbs the remainder pixels so every pixel
+            // is covered by the grid.
+            const int x2 = (gc == g - 1) ? w : std::min(w, x1 + cw);
             const int y1 = gr * ch;
-            const int y2 = std::min(h, y1 + ch);
+            const int y2 = (gr == g - 1) ? h : std::min(h, y1 + ch);
             if (x1 >= x2 || y1 >= y2) {
                 grid_labels[static_cast<std::size_t>(gr)][static_cast<std::size_t>(gc)] = "Black(S)";
                 continue;
             }
-            double sum_v = 0.0, sum_h = 0.0, sum_s = 0.0, sum_l = 0.0, sum_l2 = 0.0;
+            double sum_v = 0.0, sum_s = 0.0, sum_l = 0.0, sum_l2 = 0.0;
+            double sum_h_sin = 0.0, sum_h_cos = 0.0, sum_h_weight = 0.0;
             double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
             std::uint64_t cnt = 0;
             for (int y = y1; y < y2; ++y) {
@@ -386,8 +437,16 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
                         static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                         static_cast<std::size_t>(x);
                     sum_v += val[idx];
-                    sum_h += hue[idx];
                     sum_s += sat[idx];
+                    if (sat[idx] > 0) {
+                        // Circular hue mean: hue is an angle, so accumulate
+                        // unit vectors weighted by saturation.
+                        const double theta = static_cast<double>(hue[idx]) * (kPi / 90.0);
+                        const double weight = sat[idx];
+                        sum_h_sin += std::sin(theta) * weight;
+                        sum_h_cos += std::cos(theta) * weight;
+                        sum_h_weight += weight;
+                    }
                     const double lv = lap[idx];
                     sum_l += lv;
                     sum_l2 += lv * lv;
@@ -399,7 +458,12 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
             }
             const double inv = 1.0 / static_cast<double>(cnt);
             const double avg_v = sum_v * inv;
-            const double avg_h = sum_h * inv;
+            double avg_h = 0.0;
+            if (sum_h_weight > 0.0) {
+                double angle = std::atan2(sum_h_sin, sum_h_cos) * (180.0 / kPi);
+                if (angle < 0.0) angle += 360.0;
+                avg_h = angle / 2.0;  // back to the 0..179 OpenCV hue scale
+            }
             const double avg_s = sum_s * inv;
             double lap_var = sum_l2 * inv - (sum_l * inv) * (sum_l * inv);
             if (lap_var < 0.0) lap_var = 0.0;
@@ -542,8 +606,8 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
 
     if (have_object) {
         const double orig_scale = static_cast<double>(original.width) / static_cast<double>(w);
-        const int ow = static_cast<int>(std::lround(static_cast<double>(obj_w) * orig_scale));
-        const int oh = static_cast<int>(std::lround(static_cast<double>(obj_h) * orig_scale));
+        const int ow = static_cast<int>(std::llround(static_cast<double>(obj_w) * orig_scale));
+        const int oh = static_cast<int>(std::llround(static_cast<double>(obj_h) * orig_scale));
         const char* v_pos =
             obj_cy < static_cast<double>(h) / 3.0
                 ? "top"
@@ -682,9 +746,9 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
             for (int c = 0; c < k; ++c) {
                 const Centroid& ct = centers[static_cast<std::size_t>(c)];
                 ColorShare cs;
-                cs.r = std::clamp(static_cast<int>(std::lround(ct.r)), 0, 255);
-                cs.g = std::clamp(static_cast<int>(std::lround(ct.g)), 0, 255);
-                cs.b = std::clamp(static_cast<int>(std::lround(ct.b)), 0, 255);
+                cs.r = std::clamp(static_cast<int>(std::llround(ct.r)), 0, 255);
+                cs.g = std::clamp(static_cast<int>(std::llround(ct.g)), 0, 255);
+                cs.b = std::clamp(static_cast<int>(std::llround(ct.b)), 0, 255);
                 cs.name = color_name(cs.r, cs.g, cs.b);
                 cs.percent = 100.0 * static_cast<double>(counts[static_cast<std::size_t>(c)]) /
                              static_cast<double>(n);
@@ -723,15 +787,23 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
                             static_cast<float>(rgb[3 * i + 1]),
                             static_cast<float>(rgb[3 * i + 2])});
         }
-        std::vector<std::array<double, 3>> boxes;
+        std::vector<MedianBucket> boxes;
         median_cut(mpix, 4, boxes);
+        // Dominant colors first: buckets sorted by pixel count descending.
+        std::stable_sort(boxes.begin(), boxes.end(),
+                         [](const MedianBucket& a, const MedianBucket& b) {
+                             return a.count > b.count;
+                         });
         md += "\n### Dominant Colors (Median Cut)\n";
         const std::size_t show = std::min<std::size_t>(boxes.size(), 4);
         for (std::size_t i = 0; i < show; ++i) {
-            const int mr = std::clamp(static_cast<int>(std::lround(boxes[i][0])), 0, 255);
-            const int mg = std::clamp(static_cast<int>(std::lround(boxes[i][1])), 0, 255);
-            const int mb = std::clamp(static_cast<int>(std::lround(boxes[i][2])), 0, 255);
-            md += format_str("- %s (%d,%d,%d)\n", color_name(mr, mg, mb).c_str(), mr, mg, mb);
+            const int mr = std::clamp(static_cast<int>(std::llround(boxes[i].r)), 0, 255);
+            const int mg = std::clamp(static_cast<int>(std::llround(boxes[i].g)), 0, 255);
+            const int mb = std::clamp(static_cast<int>(std::llround(boxes[i].b)), 0, 255);
+            md += format_str("- %s (%d,%d,%d) %.0f%%\n", color_name(mr, mg, mb).c_str(), mr, mg,
+                             mb,
+                             100.0 * static_cast<double>(boxes[i].count) /
+                                 static_cast<double>(n));
         }
     }
 
@@ -932,11 +1004,27 @@ SsaResult analyze_ssa_v3(const std::uint8_t* data, std::size_t size, const SsaOp
             var_v += dv * dv;
             var_s += ds * ds;
         }
+        // Circular hue mean over saturated pixels: red at 355 deg and 5 deg
+        // must average to ~0 deg, not to cyan at 180 deg.
+        double hue_sin = 0.0, hue_cos = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (sat[i] == 0) continue;
+            const double theta = static_cast<double>(hue[i]) * (kPi / 90.0);
+            const double weight = sat[i];
+            hue_sin += std::sin(theta) * weight;
+            hue_cos += std::cos(theta) * weight;
+        }
+        double mean_hue = 0.0;
+        if (hue_sin != 0.0 || hue_cos != 0.0) {
+            mean_hue = std::atan2(hue_sin, hue_cos) * (180.0 / kPi);
+            if (mean_hue < 0.0) mean_hue += 360.0;
+        }
         md += "\n### Luminance & Saturation\n";
         md += format_str("- Brightness: mean=%.0f, std=%.0f\n", mean_v,
                          std::sqrt(var_v * inv_n));
         md += format_str("- Saturation: mean=%.0f, std=%.0f\n", mean_s,
                          std::sqrt(var_s * inv_n));
+        md += format_str("- Mean hue: %.1f deg (circular)\n", mean_hue);
         if (mean_v > 180.0) md += "- Overall: Bright image\n";
         else if (mean_v < 60.0) md += "- Overall: Dark image\n";
         else md += "- Overall: Normal brightness\n";

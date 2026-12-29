@@ -10,6 +10,7 @@
 
 #ifdef _WIN32
 #include <io.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -60,7 +61,15 @@ bool dir_writable(const std::filesystem::path& p) {
     std::error_code ec;
     if (p.empty() || !std::filesystem::is_directory(p, ec)) return false;
 #ifdef _WIN32
-    return ::_waccess(p.c_str(), 2) == 0;
+    // _waccess(W_OK) reports 0 for read-only directories on NTFS, so probe
+    // with a real CREATE_NEW + DELETE_ON_CLOSE temp file instead.
+    const auto probe = platform::path_for_io(
+        p / (std::string(".vibezoo-write-probe-") + std::to_string(::GetCurrentProcessId())));
+    const HANDLE h = ::CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    ::CloseHandle(h);
+    return true;
 #else
     return ::access(p.c_str(), W_OK) == 0;
 #endif

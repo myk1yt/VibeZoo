@@ -215,10 +215,16 @@ std::filesystem::path whiteboard_path(const std::string& workspace_root) {
     return workspace_ipc_dir(workspace_root) / L"whiteboard.json";
 }
 
+std::filesystem::path whiteboard_dir(const std::string& workspace_root) {
+    if (workspace_root.empty()) return platform::vibezoo_home() / L"whiteboard";
+    return workspace_ipc_dir(workspace_root) / L"whiteboard";
+}
+
 bool write_whiteboard_canvas(const WhiteboardCanvas& canvas,
                              const std::string& workspace_root) {
     ordered_json j = ordered_json::object();
     j["_source"] = canvas.source.empty() ? "mcp" : canvas.source;
+    j["version"] = 1;
     j["timestamp"] = canvas.timestamp > 0 ? canvas.timestamp : now_ms();
     ordered_json cmds = ordered_json::array();
     for (const DrawCommand& c : canvas.commands) {
@@ -235,8 +241,18 @@ bool write_whiteboard_screenshot(const WhiteboardScreenshot& shot,
                                  const std::string& workspace_root) {
     ordered_json j = ordered_json::object();
     j["_source"] = "mcp";
+    j["version"] = 1;
     j["timestamp"] = shot.timestamp > 0 ? shot.timestamp : now_ms();
     j["type"] = "screenshot";
+    // The raster lives in its own field alongside the vector state: a capture
+    // must never drop the commands written by draw.
+    if (const auto existing = read_whiteboard(workspace_root);
+        existing && existing->is_object()) {
+        if (const auto it = existing->find("commands"); it != existing->end() && it->is_array()) {
+            j["commands"] = *it;
+        }
+    }
+    j["raster_base64"] = shot.image_base64;
     j["image"] = "data:image/png;base64," + shot.image_base64;
     j["width"] = shot.width;
     j["height"] = shot.height;
@@ -299,6 +315,20 @@ bool write_dz_session(const DzSession& session, const std::string& workspace_roo
     }
     j["history"] = history;
     return write_json_file(dz_session_path(workspace_root), j);
+}
+
+bool update_dz_session(const std::string& workspace_root,
+                       const std::function<void(DzSession&)>& mutate) {
+    const std::filesystem::path path = dz_session_path(workspace_root);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::filesystem::path lock_path = path;
+    lock_path += L".lock";
+    platform::FileLock lock(lock_path, 500);
+    DzSession session;
+    if (const auto existing = read_dz_session(workspace_root); existing) session = *existing;
+    if (mutate) mutate(session);
+    return write_dz_session(session, workspace_root);
 }
 
 bool write_latest_upload(const UploadRecord& record, const std::string& workspace_root) {

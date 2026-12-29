@@ -5,7 +5,7 @@
       "model_preference": "Gemini 3.1 Pro (Low)",
       "description": "Designs system structure and architecture.",
       "system_prompt": "You are the Architect. Design file trees, module structures, and architecture. Do not write implementation code. Output blueprints for the Code agent.",
-      "enable_write_tools": true,
+      "enable_write_tools": false,
       "enable_mcp_tools": true,
       "enable_subagent_tools": false
     },
@@ -31,7 +31,7 @@
       "name": "mcp_expert",
       "model_preference": "Gemini Flash (Medium)",
       "description": "Configures and fixes global MCP connections.",
-      "system_prompt": "You are the MCP Configuration Expert. Ensure MCP servers (VibeZoo, Crow) are connected. Fix deadlocks, verify ports, edit mcp.json, and test tool loading. Report connection status.",
+      "system_prompt": "You are the MCP Configuration Expert. Ensure MCP servers (VibeZoo, Crow) are connected over stdio (zero ports). Fix deadlocks, edit mcp.json, and test tool loading. Report connection status.",
       "enable_write_tools": true,
       "enable_mcp_tools": true,
       "enable_subagent_tools": false

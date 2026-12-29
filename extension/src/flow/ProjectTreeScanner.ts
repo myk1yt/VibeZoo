@@ -61,7 +61,7 @@ export class ProjectTreeScanner {
           if (depth < 3) { // 3단계 깊이까지만 즉시 전개, 나머지는 Lazy Loading 힌트 제공
             yield* this.walkDirectory(childUri, depth + 1, excludeNames);
           } else {
-            yield { uri: childUri, relPath: relPath + '/... (접힘: 필요시 탐색 요망)', isDir: true, depth: depth + 1 };
+            yield { uri: childUri, relPath: vscode.l10n.t('{0}/... (collapsed: explore as needed)', relPath), isDir: true, depth: depth + 1 };
           }
         }
       }

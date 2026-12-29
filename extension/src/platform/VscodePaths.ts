@@ -91,8 +91,81 @@ function getFallbackCodeUserPath(): string {
 }
 
 /**
+ * JSONC 문자열 인식 주석 스트리퍼 — native `strip_jsonc()`
+ * (`platform_win32.cpp`)와 동일한 상태머신.
+ * 문자열 리터럴 내부의 `//`, `/*`는 보존하고, 이스케이프도 추적한다.
+ */
+export function stripJsonComments(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      out += c;
+      continue;
+    }
+    if (c === '/' && input[i + 1] === '/') {
+      while (i < input.length && input[i] !== '\n') i++;
+      if (i < input.length) out += '\n';
+      continue;
+    }
+    if (c === '/' && input[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < input.length && !(input[i] === '*' && input[i + 1] === '/')) i++;
+      i++; // land on '/'
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/**
+ * 문자열 리터럴 밖의 trailing comma(`,}` / `,]`)를 제거한다.
+ * `stripJsonComments`와 함께 쓰여 JSONC → strict JSON 변환을 완성한다.
+ */
+export function stripJsonTrailingCommas(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      out += c;
+      continue;
+    }
+    if (c === ',') {
+      let j = i + 1;
+      while (j < input.length && (input[j] === ' ' || input[j] === '\t' || input[j] === '\n' || input[j] === '\r')) j++;
+      if (j < input.length && (input[j] === '}' || input[j] === ']')) {
+        continue; // trailing comma — 버린다
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
+/**
  * Read `"zoo-code.customStoragePath"` from VS Code `User/settings.json`.
- * JSONC-tolerant: comment stripping 후 JSON 파싱. 미설정/파싱 실패 시 null.
+ * JSONC-tolerant: 문자열 인식 주석/트레일링 콤마 제거 후 JSON 파싱. 미설정/파싱 실패 시 null.
  */
 export function getCustomStoragePath(): string | null {
   try {
@@ -108,11 +181,8 @@ export function getCustomStoragePath(): string | null {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      // JSONC 허용: 주석 제거 후 재시도 (문자열 낸부의 // 와 /* */ 는 훼손 가능하나
-      // settings.json 의 customStoragePath 값은 일반 문자열이므로 실무상 안전)
-      const stripped = raw
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/(^|[^:"'])\/\/[^\n]*/g, '$1');
+      // JSONC 허용: 문자열 내부의 // 와 /* */ 를 보존한 주석 제거 + trailing comma 제거 후 재시도
+      const stripped = stripJsonTrailingCommas(stripJsonComments(raw));
       parsed = JSON.parse(stripped);
     }
     const custom = parsed?.['zoo-code.customStoragePath'];

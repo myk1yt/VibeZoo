@@ -13,10 +13,11 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { McpConfigService, VZ_CANONICAL_TOOLS } from '../mcp/McpConfigService';
+import { McpConfigService } from '../mcp/McpConfigService';
 import { SelfCheckReport, SelfCheckItem } from '../types';
 import { NativeBinaryManager } from '../native/NativeBinaryManager';
 import { workspaceKey, vibezooHome } from '../shared/workspaceKey';
+import { getGlobalMcpSettingsPath } from '../platform/VscodePaths';
 
 // ── AlarmMonitor ──────────────────────────────────────────────
 
@@ -294,7 +295,7 @@ export class SelfChecker {
         return base;
       }
 
-      if (!Array.isArray(vibezooConfig.args) || !vibezooConfig.args.includes('serve-stdio')) {
+      if (!Array.isArray(vibezooConfig.args) || vibezooConfig.args.length !== 1 || vibezooConfig.args[0] !== 'serve-stdio') {
         base.status = 'failed';
         base.message = vscode.l10n.t('vibezoo entry args is not ["serve-stdio"]');
         base.autoRecoverable = true;
@@ -310,23 +311,28 @@ export class SelfChecker {
         return base;
       }
 
-      // alwaysAllow 검증 (canonical 6개 모두 포함)
+      // alwaysAllow 검증: 신규 기본은 읽기 전용 vz_code_graph 단일 항목.
+      // 사용자가 추가 항목을 허용한 것은 실패 사유가 아니다.
       const allow: unknown = vibezooConfig.alwaysAllow;
-      const missing = VZ_CANONICAL_TOOLS.filter(t => !Array.isArray(allow) || !allow.includes(t));
-      if (missing.length > 0) {
+      if (!Array.isArray(allow) || !allow.includes('vz_code_graph')) {
         base.status = 'failed';
-        base.message = vscode.l10n.t('Tools missing from alwaysAllow: {0}', missing.join(', '));
+        base.message = vscode.l10n.t('vz_code_graph missing from alwaysAllow');
         base.autoRecoverable = true;
         return base;
       }
 
-      // 중복 서버 정의 검사
+      // 중복 서버 정의 검사 — 파싱된 JS 객체에서는 중복 키가 붕괴되므로
+      // raw 텍스트에서 "vibezoo" 객체 정의가 2회 이상 나타나는지 정규식으로 검사한다.
       const serverKeys = Object.keys(config.mcpServers);
-      if (serverKeys.filter(k => k === 'vibezoo').length > 1) {
-        base.status = 'warning';
-        base.message = vscode.l10n.t('vibezoo server defined more than once');
-        return base;
-      }
+      try {
+        const rawText = fs.readFileSync(getGlobalMcpSettingsPath(), 'utf-8');
+        const vibezooDefs = rawText.match(/"vibezoo"\s*:\s*\{/g) || [];
+        if (vibezooDefs.length > 1) {
+          base.status = 'warning';
+          base.message = vscode.l10n.t('vibezoo server defined more than once');
+          return base;
+        }
+      } catch { /* 파일 없음/읽기 실패 시 중복 검사 생략 */ }
 
       base.detail = vscode.l10n.t('Servers: {0}', serverKeys.join(', '));
       return base;
@@ -394,13 +400,21 @@ export class SelfChecker {
       fs.writeFileSync(testFile, 'test', 'utf-8');
       fs.unlinkSync(testFile);
 
-      // 디스크 공간 확인 (Windows: root 디렉토리 사용)
+      // 디스크 공간 확인: Node 18.15+ statfsSync(bavail * bsize)로 실제 여유 공간을
+      // 읽는다. Windows NTFS에서 statSync(root).size는 항상 0이므로 절대 사용하지 않는다.
       let freeBytes = 0;
       try {
         const rootDir = path.parse(yoctoDir).root;
-        // Windows에서 디스크 공간 확인은 native addon 필요 — 간략 체크
-        const stats = fs.statSync(rootDir);
-        freeBytes = stats.size > 0 ? stats.size : 1_073_741_824; // fallback 1GB
+        if (typeof fs.statfsSync === 'function') {
+          const s = fs.statfsSync(rootDir);
+          freeBytes = Number(s.bavail) * Number(s.bsize);
+        } else {
+          const st = fs.statSync(rootDir);
+          freeBytes = st.size > 0 ? st.size : 1_073_741_824; // NTFS 0은 신뢰하지 않음
+        }
+        if (!Number.isFinite(freeBytes) || freeBytes <= 0) {
+          freeBytes = 1_073_741_824; // 판정 불가 시 1GB 기본값
+        }
       } catch {
         freeBytes = 1_073_741_824; // fallback
       }

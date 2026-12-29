@@ -19,11 +19,13 @@ struct DocExtractResult {
     int tables = 0;
 };
 
-// DOCX via vendored miniz (mz_zip_reader over memory) + lightweight XML text/table
-// extractor over word/document.xml.
+// DOCX via vendored miniz (mz_zip_reader over memory, streaming extract with
+// a shared 64 MiB XML cap) + lightweight XML text/table extractor over
+// word/document.xml and word/{header*,footer*,footnotes,comments}.xml.
 DocExtractResult extract_docx(const std::filesystem::path& path);
 
-// PDF via `pdftotext <file> -` (10 s timeout); clean diagnostic when absent.
+// PDF via `pdftotext -enc UTF-8 <file> -` (10 s timeout); clean diagnostic
+// when the CLI is absent or the PDF cannot be parsed.
 DocExtractResult extract_pdf(const std::filesystem::path& path);
 
 struct TextDecodeResult {

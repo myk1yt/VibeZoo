@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Active Subagents",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "Bật mạng an toàn YOLO (sao lưu yocto + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "Phím tắt Instant Rewind",
   "vibezoo.build.silentMode.description": "Ẩn terminal khi build thành công (Silent Build)",
-  "vibezoo.context.showFreshness.description": "Hiển thị độ mới của Crow Context trên thanh trạng thái",
-  "vibezoo.session.autoResume.description": "Tự động hiển thị tóm tắt phiên trước khi khi khởi động",
   "vibezoo.visual.whiteboardEnabled.description": "Bật tính năng Whiteboard",
   "vibezoo.visual.uiPreviewEnabled.description": "Bật tính năng UI Preview",
-  "vibezoo.emotion.detectionEnabled.description": "Bật phát hiện tín hiệu cảm xúc (phân tích mẫu từ chối liên tục)",
   "vibezoo.errorCollection.enabled.description": "Bật thu thập lỗi công cụ MCP tự động",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "Số mục lỗi tối đa trong registry.json"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }

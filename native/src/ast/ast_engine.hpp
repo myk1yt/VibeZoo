@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,6 +37,8 @@ struct SymbolHit {
     std::uint32_t start_byte = 0;
     std::uint32_t end_byte = 0;
     std::size_t line = 0;
+    std::string node_kind;
+    bool shadowed = false;
 };
 
 struct OutlineEntry {
@@ -95,6 +98,9 @@ public:
 
     std::vector<SymbolHit> find_identifier_nodes(const std::filesystem::path& path,
                                                  std::string_view symbol);
+    std::vector<SymbolHit> find_identifier_nodes(const std::filesystem::path& path,
+                                                 std::string_view source,
+                                                 std::string_view symbol);
 
     std::vector<OutlineEntry> outline(const std::filesystem::path& path);
 
@@ -135,7 +141,10 @@ private:
     static std::uint64_t mtime_of_ticks(const std::filesystem::path& path);
 
     std::mutex mutex_;
-    std::unordered_map<std::string, std::shared_ptr<CacheEntry>> cache_;
+    std::unordered_map<std::string, SharedEntry> cache_;
+    std::list<std::string> lru_order_;
+    std::unordered_map<std::string, std::list<std::string>::iterator> lru_positions_;
+    std::size_t cache_bytes_ = 0;
     std::once_flag abi_once_;
 };
 

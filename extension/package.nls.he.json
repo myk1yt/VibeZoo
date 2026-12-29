@@ -16,18 +16,13 @@
   "view.vibezoo.activeSubagents.name": "Active Subagents",
   "vibezoo.binary.path.description": "Path to the native vibezoo binary (vibezoo.exe). Empty = auto-detect (setting → dev build → ~/.vibezoo/bin → VSIX bin → PATH).",
   "vibezoo.yolo.enabled.description": "הפעל רשת ביטחון YOLO (גיבוי yocto + File Guard)",
-  "vibezoo.yolo.rewindShortcut.description": "קיצור דרך Instant Rewind",
   "vibezoo.build.silentMode.description": "הסתר טרמינל בעת build מוצלח (Silent Build)",
-  "vibezoo.context.showFreshness.description": "הצג טריות Crow Context בשורת המצב",
-  "vibezoo.session.autoResume.description": "הצג אוטומטית סיכום סשן קודם בעת הפעלה",
   "vibezoo.visual.whiteboardEnabled.description": "הפעל תכונת Whiteboard",
   "vibezoo.visual.uiPreviewEnabled.description": "הפעל תכונת UI Preview",
-  "vibezoo.emotion.detectionEnabled.description": "הפעל זיהוי אותות רגשיים (ניתוח דפוסי דחייה רציפה)",
   "vibezoo.errorCollection.enabled.description": "הפעל איסוף אוטומטי של שגיאות כלי MCP",
   "vibezoo.errorCollection.autoOpenDashboard.never": "Never auto-open webview (Default)",
   "vibezoo.errorCollection.autoOpenDashboard.onCritical": "Auto-open webview only when a new critical error is detected",
   "vibezoo.errorCollection.autoOpenDashboard.always": "Auto-open webview whenever critical errors exist",
   "vibezoo.errorCollection.autoOpenDashboard.description": "Control whether the Error Dashboard webview opens automatically when VibeZoo connects/starts",
-  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected",
-  "vibezoo.errorCollection.maxEntries.description": "מספר ערכי שגיאה מקסימלי ב-registry.json"
+  "vibezoo.errorCollection.notifyOnCritical.description": "Show popup notification when a new critical error is detected"
 }
