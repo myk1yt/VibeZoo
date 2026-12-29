@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
 #include <string_view>
+#include <system_error>
 
 #include "platform/platform.hpp"
 
@@ -190,6 +193,68 @@ void add_range_error(std::vector<std::string>& errors, const std::string& path,
     errors.push_back(path + " must be " + range);
 }
 
+// FIX-068: unknown-key allowlist check. `prefix` is the dotted section path.
+void check_unknown_keys(const json& object, const std::set<std::string>& allowed,
+                        const std::string& prefix, std::vector<std::string>& errors) {
+    if (!object.is_object()) return;
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        if (allowed.count(it.key()) == 0) {
+            errors.push_back("unknown key '" + prefix + "." + it.key() + "'");
+        }
+    }
+}
+
+// Built-in engine definition as JSON (for merging partial overrides).
+std::optional<json> builtin_engine_for(const std::string& name) {
+    const Settings defaults = default_settings();
+    for (const WebEngine& engine : defaults.web.engines) {
+        if (iequal_ascii(engine.name, name)) return engine_json(engine);
+    }
+    return std::nullopt;
+}
+
+const std::set<std::string>& root_keys() {
+    static const std::set<std::string> keys = {"web", "audit", "code_graph", "inspect",
+                                               "refactor"};
+    return keys;
+}
+const std::set<std::string>& web_keys() {
+    static const std::set<std::string> keys = {"engines", "search_order", "fallback_on_empty",
+                                               "fetch", "accept_language"};
+    return keys;
+}
+const std::set<std::string>& web_fetch_keys() {
+    static const std::set<std::string> keys = {"max_redirects", "timeout_ms"};
+    return keys;
+}
+const std::set<std::string>& web_engine_keys() {
+    static const std::set<std::string> keys = {
+        "name", "type", "method", "url", "headers", "body", "result_selector",
+        "title_selector", "link_selector", "snippet_selector", "results_path",
+        "title_path", "link_path", "snippet_path"};
+    return keys;
+}
+const std::set<std::string>& audit_keys() {
+    static const std::set<std::string> keys = {
+        "secret_patterns", "entropy_threshold", "oversized_function_lines",
+        "god_class_methods", "allow_linter", "complexity_warn", "complexity_high",
+        "max_nesting_depth", "complexity_spike_delta"};
+    return keys;
+}
+const std::set<std::string>& code_graph_keys() {
+    static const std::set<std::string> keys = {"exclude", "max_file_bytes"};
+    return keys;
+}
+const std::set<std::string>& inspect_keys() {
+    static const std::set<std::string> keys = {"ocr_lang_default", "tesseract_path",
+                                               "pdftotext_path"};
+    return keys;
+}
+const std::set<std::string>& refactor_keys() {
+    static const std::set<std::string> keys = {"fuzzy_threshold", "backup_keep_days"};
+    return keys;
+}
+
 }  // namespace
 
 Settings default_settings() {
@@ -223,6 +288,7 @@ Settings default_settings() {
 
     out.web.engines = {std::move(exa), std::move(ddg)};
     out.web.search_order = {"exa", "ddg"};
+    out.web.accept_language = "en-US,en;q=0.9";
     return out;
 }
 
@@ -262,6 +328,20 @@ Settings load_from_file(const std::filesystem::path& path) {
         }
         if (const auto fallback = bool_value(*web, "fallback_on_empty")) {
             out.web.fallback_on_empty = *fallback;
+        }
+        if (const auto lang = string_value(*web, "accept_language"); lang && !lang->empty()) {
+            std::string cleaned;
+            cleaned.reserve(lang->size());
+            for (const char c : *lang) {
+                if (c != '\r' && c != '\n' && c != '\0') cleaned.push_back(c);
+            }
+            while (!cleaned.empty() && (cleaned.front() == ' ' || cleaned.front() == '\t')) {
+                cleaned.erase(cleaned.begin());
+            }
+            while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '\t')) {
+                cleaned.pop_back();
+            }
+            if (!cleaned.empty()) out.web.accept_language = cleaned;
         }
         if (const auto fetch = web->find("fetch");
             fetch != web->end() && fetch->is_object()) {
@@ -350,9 +430,59 @@ Settings load_from_file(const std::filesystem::path& path) {
 
 const Settings& load() { return instance(); }
 
+namespace {
+
+// Same as load_from_file but reports parse failures instead of silently
+// returning defaults, so hot reload can keep the last valid settings.
+bool load_from_file_checked(const std::filesystem::path& path, Settings& out) {
+    const auto text = platform::read_file_text(path, 1024 * 1024);
+    if (!text) return false;
+    const json root = json::parse(*text, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) return false;
+    // Reuse the tolerant loader; only the parse-outcome distinction matters.
+    Settings loaded = default_settings();
+    // load_from_file re-reads the file; cheap (<= 1 MiB) and keeps one parser.
+    loaded = load_from_file(path);
+    out = std::move(loaded);
+    return true;
+}
+
+}  // namespace
+
 const Settings& instance() {
-    static const Settings settings = load_from_file(platform::vibezoo_home() / "config.json");
-    return settings;
+    static std::mutex mutex;
+    static Settings cached = default_settings();
+    static const std::filesystem::path path = platform::vibezoo_home() / L"config.json";
+    static bool initialized = false;
+    static std::filesystem::file_time_type last_write{};
+    static std::uintmax_t last_size = 0;
+    static std::chrono::steady_clock::time_point last_check{};
+
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (initialized && now - last_check < std::chrono::seconds(1)) return cached;
+    last_check = now;
+
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    const std::filesystem::file_time_type write_time =
+        exists ? std::filesystem::last_write_time(path, ec)
+               : std::filesystem::file_time_type{};
+    ec.clear();
+    const std::uintmax_t size = exists ? std::filesystem::file_size(path, ec) : 0;
+    if (!initialized || write_time != last_write || size != last_size) {
+        initialized = true;
+        last_write = write_time;
+        last_size = size;
+        if (!exists) {
+            cached = default_settings();
+        } else {
+            Settings loaded;
+            // FIX-068: a parse failure keeps the last valid settings.
+            if (load_from_file_checked(path, loaded)) cached = std::move(loaded);
+        }
+    }
+    return cached;
 }
 
 json default_config_json() {
@@ -362,6 +492,7 @@ json default_config_json() {
     for (const auto& engine : defaults.web.engines) web["engines"].push_back(engine_json(engine));
     web["search_order"] = defaults.web.search_order;
     web["fallback_on_empty"] = defaults.web.fallback_on_empty;
+    web["accept_language"] = defaults.web.accept_language;
     web["fetch"] = {{"max_redirects", defaults.web.max_redirects},
                     {"timeout_ms", defaults.web.timeout_ms}};
 
@@ -404,46 +535,77 @@ ValidationResult validate_document(const json& document) {
         return result;
     }
 
+    for (auto it = document.begin(); it != document.end(); ++it) {
+        if (root_keys().count(it.key()) == 0) {
+            result.errors.push_back("unknown key '" + it.key() + "'");
+        }
+    }
+
     std::set<std::string> engine_names = {"exa", "ddg"};
     std::set<std::string> declared_engine_names;
     if (const auto web = document.find("web"); web != document.end()) {
         if (!web->is_object()) {
             add_type_error(result.errors, "web", "an object");
         } else {
+            check_unknown_keys(*web, web_keys(), "web", result.errors);
             if (const auto engines = web->find("engines"); engines != web->end()) {
                 if (!engines->is_array()) {
                     add_type_error(result.errors, "web.engines", "an array");
                 } else {
                     for (std::size_t i = 0; i < engines->size(); ++i) {
-                        const auto& engine = (*engines)[static_cast<std::size_t>(i)];
+                        const auto& raw = (*engines)[static_cast<std::size_t>(i)];
                         const std::string prefix = "web.engines[" + std::to_string(i) + "]";
-                        if (!engine.is_object()) {
+                        if (!raw.is_object()) {
                             result.errors.push_back(prefix + " must be an object");
                             continue;
                         }
-                        const auto name = string_value(engine, "name");
+                        check_unknown_keys(raw, web_engine_keys(), prefix, result.errors);
+                        const auto name = string_value(raw, "name");
                         if (!name || name->empty()) {
                             result.errors.push_back(prefix + ".name must be a non-empty string");
                         } else if (!declared_engine_names.insert(lower(*name)).second) {
                             result.errors.push_back("duplicate engine name: " + *name);
                         }
                         if (name && !name->empty()) engine_names.insert(lower(*name));
-                        const auto type = string_value(engine, "type");
+                        // Built-in engine overrides (exa/ddg) merge over the
+                        // built-in definition before validation, so documented
+                        // partial overrides like {"name":"ddg","url":"..."}
+                        // validate as a complete engine.
+                        json effective = raw;
+                        if (name && !name->empty()) {
+                            if (const auto builtin = builtin_engine_for(*name)) {
+                                json merged = *builtin;
+                                for (auto it = raw.begin(); it != raw.end(); ++it) {
+                                    merged[it.key()] = it.value();
+                                }
+                                effective = std::move(merged);
+                            }
+                        }
+                        const auto type = string_value(effective, "type");
                         if (!type || (*type != "html_scrape" && *type != "json_api" &&
                                       *type != "exa")) {
                             result.errors.push_back(prefix + ".type must be html_scrape, json_api, or exa");
                         }
-                        const auto url = string_value(engine, "url");
+                        const auto url = string_value(effective, "url");
                         if (!url || url->empty()) {
                             result.errors.push_back(prefix + ".url must be a non-empty string");
                         } else if (!is_http_url(*url)) {
                             result.errors.push_back(prefix + ".url scheme must be http or https");
                         }
-                        if (const auto method = engine.find("method");
-                            method != engine.end() && !method->is_string()) {
-                            add_type_error(result.errors, prefix + ".method", "a string");
+                        if (const auto method = effective.find("method");
+                            method != effective.end()) {
+                            if (!method->is_string()) {
+                                add_type_error(result.errors, prefix + ".method", "a string");
+                            } else {
+                                const std::string verb = upper(method->get<std::string>());
+                                if (verb != "GET" && verb != "POST") {
+                                    result.errors.push_back(prefix +
+                                                            ".method must be GET or POST");
+                                }
+                            }
                         }
-                        if (const auto headers = engine.find("headers"); headers != engine.end()) {
+                        if (const auto headers = effective.find("headers");
+                            headers != effective.end()) {
                             if (!headers->is_object()) {
                                 add_type_error(result.errors, prefix + ".headers", "an object");
                             } else {
@@ -455,30 +617,46 @@ ValidationResult validate_document(const json& document) {
                                 }
                             }
                         }
-                        if (const auto body = engine.find("body");
-                            body != engine.end() && !body->is_object()) {
+                        if (const auto body = effective.find("body");
+                            body != effective.end() && !body->is_object()) {
                             add_type_error(result.errors, prefix + ".body", "an object");
                         }
                         if (type && *type == "html_scrape") {
                             for (const char* key : {"result_selector", "title_selector",
                                                     "link_selector", "snippet_selector"}) {
-                                const auto value = string_value(engine, key);
+                                const auto value = string_value(effective, key);
                                 if (!value || value->empty()) {
                                     result.errors.push_back(prefix + "." + key +
                                                            " must be a non-empty string");
                                 }
                             }
                         } else if (type && *type == "json_api") {
-                            for (const char* key : {"results_path", "title_path", "link_path",
-                                                    "snippet_path"}) {
-                                const auto value = string_value(engine, key);
+                            for (const char* key : {"results_path", "title_path", "link_path"}) {
+                                const auto value = string_value(effective, key);
                                 if (!value || !valid_dot_path(*value)) {
                                     result.errors.push_back(prefix + "." + key +
                                                            " must be a non-empty dot-path");
                                 }
                             }
+                            // snippet_path is optional (FIX-080 #7).
+                            if (const auto snippet = effective.find("snippet_path");
+                                snippet != effective.end()) {
+                                const auto value = string_value(effective, "snippet_path");
+                                if (!value || !valid_dot_path(*value)) {
+                                    result.errors.push_back(
+                                        prefix +
+                                        ".snippet_path must be a non-empty dot-path when present");
+                                }
+                            }
                         }
                     }
+                }
+            }
+            if (const auto accept = web->find("accept_language");
+                accept != web->end()) {
+                if (!accept->is_string() || accept->get<std::string>().empty()) {
+                    add_type_error(result.errors, "web.accept_language",
+                                   "a non-empty string");
                 }
             }
             if (const auto order = web->find("search_order"); order != web->end()) {
@@ -503,6 +681,7 @@ ValidationResult validate_document(const json& document) {
                 if (!fetch->is_object()) {
                     add_type_error(result.errors, "web.fetch", "an object");
                 } else {
+                    check_unknown_keys(*fetch, web_fetch_keys(), "web.fetch", result.errors);
                     if (const auto redirects = fetch->find("max_redirects");
                         redirects != fetch->end()) {
                         if (!redirects->is_number_integer()) {
@@ -529,6 +708,7 @@ ValidationResult validate_document(const json& document) {
         if (!audit->is_object()) {
             add_type_error(result.errors, "audit", "an object");
         } else {
+            check_unknown_keys(*audit, audit_keys(), "audit", result.errors);
             if (const auto patterns = audit->find("secret_patterns"); patterns != audit->end()) {
                 if (!patterns->is_array()) {
                     add_type_error(result.errors, "audit.secret_patterns", "an array of strings");
@@ -610,6 +790,7 @@ ValidationResult validate_document(const json& document) {
         if (!graph->is_object()) {
             add_type_error(result.errors, "code_graph", "an object");
         } else {
+            check_unknown_keys(*graph, code_graph_keys(), "code_graph", result.errors);
             if (const auto exclude = graph->find("exclude"); exclude != graph->end()) {
                 if (!exclude->is_array()) {
                     add_type_error(result.errors, "code_graph.exclude", "an array of strings");
@@ -637,6 +818,7 @@ ValidationResult validate_document(const json& document) {
         if (!inspect->is_object()) {
             add_type_error(result.errors, "inspect", "an object");
         } else {
+            check_unknown_keys(*inspect, inspect_keys(), "inspect", result.errors);
             for (const char* key : {"ocr_lang_default", "tesseract_path", "pdftotext_path"}) {
                 if (const auto value = inspect->find(key);
                     value != inspect->end() && !value->is_string()) {
@@ -660,6 +842,7 @@ ValidationResult validate_document(const json& document) {
         if (!refactor->is_object()) {
             add_type_error(result.errors, "refactor", "an object");
         } else {
+            check_unknown_keys(*refactor, refactor_keys(), "refactor", result.errors);
             if (const auto threshold = refactor->find("fuzzy_threshold");
                 threshold != refactor->end()) {
                 if (!threshold->is_number()) {
@@ -686,7 +869,13 @@ ValidationResult validate_document(const json& document) {
 
 ValidationResult validate_file(const std::filesystem::path& path) {
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) return {};
+    if (!std::filesystem::exists(path, ec)) {
+        ValidationResult result;
+        result.valid = true;
+        result.exists = false;
+        result.warnings.push_back("config.json not found; using built-in defaults");
+        return result;
+    }
     const auto text = platform::read_file_text(path, 1024 * 1024);
     if (!text) {
         ValidationResult result;

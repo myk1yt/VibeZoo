@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <system_error>
+#include <utility>
 
 #include "platform/platform.hpp"
 #include "platform/process.hpp"
@@ -90,7 +91,16 @@ bool path_within(const std::filesystem::path& root, const std::filesystem::path&
 
 std::filesystem::path resolve_workspace_root(const std::optional<std::string>& target_path) {
     namespace fs = std::filesystem;
-    const fs::path cwd = platform::canonical_or_lexical(fs::current_path());
+    // The boundary is VIBEZOO_WORKSPACE_ROOT when set, else the process cwd.
+    // target_path is always validated against this boundary (never against
+    // the cwd when VIBEZOO_WORKSPACE_ROOT is set), so the env override cannot
+    // be bypassed by an in-cwd target_path.
+    fs::path base_root;
+    if (const auto env = platform::getenv_utf8("VIBEZOO_WORKSPACE_ROOT"); env && !env->empty()) {
+        base_root = platform::canonical_or_lexical(platform::path_from_utf8(*env));
+    } else {
+        base_root = platform::canonical_or_lexical(fs::current_path());
+    }
     fs::path root;
     if (target_path && !target_path->empty()) {
         const fs::path requested = platform::path_from_utf8(*target_path);
@@ -99,10 +109,10 @@ std::filesystem::path resolve_workspace_root(const std::optional<std::string>& t
                 throw mcp::ToolError("target_path traversal rejected: " + *target_path);
             }
         }
-        const fs::path p = requested.is_absolute() ? requested : cwd / requested;
+        const fs::path p = requested.is_absolute() ? requested : base_root / requested;
         const fs::path canon = platform::canonical_or_lexical(p);
-        if (!path_within(cwd, canon)) {
-            throw mcp::ToolError("target_path escapes the original process cwd: " + *target_path);
+        if (!path_within(base_root, canon)) {
+            throw mcp::ToolError("target_path escapes the workspace root: " + *target_path);
         }
         std::error_code ec;
         if (fs::is_regular_file(platform::path_for_io(canon), ec)) {
@@ -110,14 +120,12 @@ std::filesystem::path resolve_workspace_root(const std::optional<std::string>& t
         } else {
             root = canon;
         }
-        if (root.empty() || !path_within(cwd, root)) {
-            throw mcp::ToolError("target_path parent escapes the original process cwd: " +
+        if (root.empty() || !path_within(base_root, root)) {
+            throw mcp::ToolError("target_path parent escapes the workspace root: " +
                                  *target_path);
         }
-    } else if (const auto env = platform::getenv_utf8("VIBEZOO_WORKSPACE_ROOT"); env && !env->empty()) {
-        root = platform::path_from_utf8(*env);
     } else {
-        root = cwd;
+        root = base_root;
     }
     if (root.empty()) throw mcp::ToolError("workspace root is empty");
     const fs::path canon = platform::canonical_or_lexical(root);
@@ -131,16 +139,37 @@ bool path_is_within(const std::filesystem::path& root, const std::filesystem::pa
     return path_within(root, candidate);
 }
 
+platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
+                                             const std::filesystem::path& cwd,
+                                             std::vector<std::wstring> subargs) {
+    platform::ProcessSpec spec;
+    spec.command = git;
+    spec.cwd = cwd.wstring();
+    spec.args = {L"-c", L"core.fsmonitor=false",
+                 L"-c", L"core.hooksPath=NUL",
+                 L"-c", L"protocol.ext.allow=never",
+                 L"-c", L"credential.helper="};
+    const bool has_no_textconv =
+        std::find(subargs.begin(), subargs.end(), L"--no-textconv") != subargs.end();
+    bool injected_textconv = has_no_textconv;
+    for (auto& arg : subargs) {
+        spec.args.push_back(std::move(arg));
+        if (!injected_textconv && spec.args.back() == L"diff") {
+            spec.args.push_back(L"--no-textconv");
+            injected_textconv = true;
+        }
+    }
+    return spec;
+}
+
 std::filesystem::path git_repo_root(const std::filesystem::path& root, std::string& error) {
     const std::wstring git = platform::resolve_executable(L"git");
     if (git.empty()) {
         error = "git unavailable: no git executable found on PATH";
         return {};
     }
-    platform::ProcessSpec spec;
-    spec.command = git;
-    spec.args = {L"-C", root.wstring(), L"rev-parse", L"--show-toplevel"};
-    spec.cwd = root.wstring();
+    platform::ProcessSpec spec = make_hardened_git_spec(
+        git, root, {L"-C", root.wstring(), L"rev-parse", L"--show-toplevel"});
     spec.timeout_ms = 10000;
     try {
         const platform::ProcessResult res = platform::ProcessRunner::run(spec);
@@ -160,7 +189,9 @@ std::filesystem::path git_repo_root(const std::filesystem::path& root, std::stri
             error = "git unavailable: empty rev-parse output";
             return {};
         }
-        return platform::canonical_or_lexical(std::filesystem::path(out));
+        // git emits UTF-8; the narrow path constructor would reinterpret it
+        // with the ACP and corrupt non-ASCII (Korean/Japanese) repo paths.
+        return platform::canonical_or_lexical(platform::path_from_utf8(out));
     } catch (const std::exception& e) {
         error = std::string("git unavailable: ") + e.what();
         return {};
@@ -173,14 +204,18 @@ std::filesystem::path confine_to_directory(const std::filesystem::path& root,
     const fs::path r = platform::canonical_or_lexical(root);
     if (r.empty()) throw mcp::ToolError("workspace root is empty");
 
+    // Relative candidates resolve against root (root / candidate), never the
+    // process cwd; absolute candidates are taken as-is.
+    const fs::path resolved = candidate.is_absolute() ? candidate : (r / candidate);
+
     fs::path confined;
     std::error_code ec;
-    if (fs::exists(platform::path_for_io(candidate), ec)) {
-        confined = platform::canonical_or_lexical(candidate);
+    if (fs::exists(platform::path_for_io(resolved), ec)) {
+        confined = platform::canonical_or_lexical(resolved);
     } else {
         // canonicalize the parent and re-attach the filename, rejecting
         // traversal pseudo-names (blueprint §3.5)
-        const fs::path filename_path = candidate.filename();
+        const fs::path filename_path = resolved.filename();
         const std::string filename = platform::path_to_utf8(filename_path);
         std::string trimmed = filename;
         while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) {
@@ -194,11 +229,11 @@ std::filesystem::path confine_to_directory(const std::filesystem::path& root,
             (!filename.empty() && (filename.back() == ' ' || filename.back() == '.'))) {
             throw mcp::ToolError("path traversal rejected: " + platform::path_to_utf8(candidate));
         }
-        const fs::path parent = candidate.parent_path();
+        const fs::path parent = resolved.parent_path();
         const fs::path canon_parent =
             parent.empty() ? platform::canonical_or_lexical(fs::current_path())
                            : platform::canonical_or_lexical(parent);
-        confined = canon_parent / filename;
+        confined = canon_parent / platform::path_from_utf8(filename);
     }
 
     if (!path_within(r, confined)) {

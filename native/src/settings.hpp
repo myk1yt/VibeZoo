@@ -35,6 +35,7 @@ struct WebSettings {
     bool fallback_on_empty = true;
     std::int64_t max_redirects = 5;
     std::int64_t timeout_ms = 15000;
+    std::string accept_language = "en-US,en;q=0.9";
 };
 
 struct AuditSettings {
@@ -82,7 +83,9 @@ json default_config_json();
 
 struct ValidationResult {
     bool valid = true;
+    bool exists = true;
     std::vector<std::string> errors;
+    std::vector<std::string> warnings;
 };
 
 ValidationResult validate_file(const std::filesystem::path& path);

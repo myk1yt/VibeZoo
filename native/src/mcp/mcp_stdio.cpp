@@ -7,6 +7,8 @@
 
 #include "mcp/skill_embedded.hpp"
 #include "mcp/tool_schemas.hpp"
+#include "platform/debug_log.hpp"
+#include "platform/platform.hpp"
 
 namespace vibezoo::mcp {
 
@@ -78,10 +80,102 @@ json id_of(const json& msg) {
     return json(nullptr);
 }
 
-// Serializes a ToolResult into the MCP result envelope (ZC-7: content-only,
-// structuredContent ignored by Zoo Code) and enforces the ZC-8 4 MiB cap by
-// truncating the text at a UTF-8 codepoint boundary BEFORE JSON wrapping.
-std::string serialize_tool_result(const ToolResult& tr, json& out_result) {
+// Iterative total-node count (FIX-075): the top-level width cap alone is
+// bypassable via {"params":{"a":[...1M items...]}}; dump()/recursion would
+// overflow the stack on a deep DOM, so this walks with an explicit stack.
+bool json_total_nodes_within(const json& value, std::size_t max_nodes) {
+    std::size_t count = 0;
+    std::vector<const json*> stack;
+    stack.push_back(&value);
+    while (!stack.empty()) {
+        const json* node = stack.back();
+        stack.pop_back();
+        if (++count > max_nodes) return false;
+        if (node->is_structured()) {
+            for (const json& child : *node) stack.push_back(&child);
+        }
+    }
+    return true;
+}
+
+// Dumps a response exactly once; the resulting NDJSON line travels to stdout
+// as-is (FIX-075: no second dump in run()).
+std::string dump_line(const json& value) {
+    return value.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+bool is_ws_only(std::string_view s) {
+    return s.find_first_not_of(" \t\r\n\v\f") == std::string_view::npos;
+}
+
+// JSON-RPC 2.0 request id: MCP allows string | integer only (FIX-075).
+// null/bool/float/object/array are Invalid Request.
+bool id_is_valid_request_id(const json& id) {
+    return id.is_string() || id.is_number_integer();
+}
+
+// FIX-086: builds the structured debug-log entry for one handled message.
+// Only the fixed field set (method/tool/action/duration/workspace_key/
+// is_error/error_code) is recorded: never arguments, bodies, or secrets.
+debug_log::Entry debug_entry_for(const json& msg, const std::optional<json>& response,
+                                 std::int64_t started_ms, const ServerContext& ctx) {
+    debug_log::Entry e;
+    e.duration_ms = platform::now_epoch_ms() - started_ms;
+    e.workspace_key = debug_log::workspace_key(ctx.workspace_root);
+    if (msg.is_object()) {
+        const auto method_it = msg.find("method");
+        if (method_it != msg.end() && method_it->is_string()) {
+            e.method = method_it->get<std::string>();
+        }
+        const auto params_it = msg.find("params");
+        if (e.method == "tools/call" && params_it != msg.end() && params_it->is_object()) {
+            const auto name_it = params_it->find("name");
+            if (name_it != params_it->end() && name_it->is_string()) {
+                e.tool = name_it->get<std::string>();
+            }
+            const auto args_it = params_it->find("arguments");
+            if (args_it != params_it->end() && args_it->is_object()) {
+                const auto action_it = args_it->find("action");
+                if (action_it != args_it->end() && action_it->is_string()) {
+                    e.action = action_it->get<std::string>();
+                }
+            }
+        }
+    }
+    if (response && response->is_object()) {
+        const auto err_it = response->find("error");
+        if (err_it != response->end() && err_it->is_object()) {
+            e.is_error = true;
+            const auto code_it = err_it->find("code");
+            if (code_it != err_it->end() && code_it->is_number_integer()) {
+                e.error_code = "rpc:" + std::to_string(code_it->get<int>());
+            } else {
+                e.error_code = "rpc_error";
+            }
+        }
+        const auto res_it = response->find("result");
+        if (res_it != response->end() && res_it->is_object()) {
+            const auto iserr = res_it->find("isError");
+            if (iserr != res_it->end() && iserr->is_boolean() && iserr->get<bool>()) {
+                e.is_error = true;
+                if (e.error_code.empty()) e.error_code = "tool_error";
+            }
+        }
+    }
+    return e;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Serializes a ToolResult into the full JSON-RPC response envelope with a
+// single dump, enforcing the ZC-8 4 MiB cap on the final payload (FIX-021):
+//   (a) the text budget only ever shrinks (monotonic current_budget -- never
+//       recomputed from the original text size, so the loop cannot oscillate);
+//   (b) over the cap the image block is dropped FIRST and a note appended;
+//   (c) text-only overflow shrinks per pass by excess + 256 (or halves),
+//       UTF-8 safe, with "[output truncated]" as the final fallback.
+std::string serialize_tool_result(const json& id, const ToolResult& tr) {
     json content = json::array();
     json text_item = json::object();
     text_item["type"] = "text";
@@ -94,25 +188,51 @@ std::string serialize_tool_result(const ToolResult& tr, json& out_result) {
         img["mimeType"] = tr.image_mime;
         content.push_back(img);
     }
-    out_result = json::object();
-    out_result["content"] = content;
-    if (tr.is_error) out_result["isError"] = true;
+    json result = json::object();
+    result["content"] = std::move(content);
+    if (tr.is_error) result["isError"] = true;
+    json response = make_result_response(id, std::move(result));
 
-    std::string dumped = out_result.dump(-1, ' ', false, json::error_handler_t::replace);
-    // Escaping can inflate the payload; shrink the text until the dump fits.
+    std::string dumped = dump_line(response);
+    std::size_t current_budget = tr.text.size();  // monotonic: shrinks only
+    std::string image_note;                      // set once the image is dropped
+    bool image_dropped = false;
     for (int pass = 0; dumped.size() > kMaxResponseBytes && pass < 8; ++pass) {
         const std::size_t excess = dumped.size() - kMaxResponseBytes;
-        const std::size_t budget =
-            tr.text.size() > excess + 256 ? tr.text.size() - excess - 256 : 0;
-        out_result["content"][0]["text"] = budget == 0
-            ? "[output truncated]"
-            : truncate_utf8_bytes(tr.text, budget) + "\n...[truncated]";
-        dumped = out_result.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (!image_dropped && tr.image_base64) {
+            // (b) drop the image block first, keep the text (plus a note).
+            json& blocks = response["result"]["content"];
+            for (auto it = blocks.begin(); it != blocks.end(); ++it) {
+                if (it->is_object() && it->value("type", "") == "image") {
+                    blocks.erase(it);
+                    break;
+                }
+            }
+            image_dropped = true;
+            image_note = "\n[inline image omitted: response exceeded 4 MiB cap]";
+            response["result"]["content"][0]["text"] = tr.text + image_note;
+            dumped = dump_line(response);
+            continue;  // re-measure before touching the text budget
+        }
+        // (c) monotonic shrink: never grows, so the loop cannot oscillate.
+        current_budget = current_budget > excess + 256 ? current_budget - excess - 256
+                                                       : current_budget / 2;
+        if (current_budget < 256) {
+            response["result"]["content"][0]["text"] = "[output truncated]";
+        } else {
+            response["result"]["content"][0]["text"] =
+                truncate_utf8_bytes(tr.text, current_budget) + image_note +
+                "\n...[truncated]";
+        }
+        dumped = dump_line(response);
+    }
+    if (dumped.size() > kMaxResponseBytes) {
+        // Final fallback: always < 256 B, so the envelope fits the cap.
+        response["result"]["content"][0]["text"] = "[output truncated]";
+        dumped = dump_line(response);
     }
     return dumped;
 }
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 bool json_nesting_within(std::string_view raw, std::size_t max_depth) {
@@ -209,58 +329,119 @@ FrameReader::ReadOutcome FrameReader::next() {
 // ---------------------------------------------------------------------------
 StdioServer::StdioServer(ServerContext& ctx) : ctx_(ctx) {}
 
-std::optional<json> StdioServer::handle_frame(std::string_view raw_frame) {
-    if (raw_frame.empty()) return std::nullopt;  // blank line
+std::optional<std::string> StdioServer::handle_frame(std::string_view raw_frame) {
+    // Blank and whitespace-only frames are ignored (FIX-075).
+    if (raw_frame.empty() || is_ws_only(raw_frame)) return std::nullopt;
 
     // SEC-4 #3: NUL-byte smuggling, rejected before json::parse.
     if (raw_frame.find('\0') != std::string_view::npos) {
-        return make_error_response(json(nullptr), -32700, "Parse error: NUL byte in frame");
+        return dump_line(make_error_response(json(nullptr), -32700, "Parse error: NUL byte in frame"));
     }
 
     // SEC-4 #4: pre-DOM nesting depth scan (string-aware).
     if (!json_nesting_within(raw_frame, kMaxFrameDepth)) {
-        return make_error_response(json(nullptr), -32700, "Parse error: nesting depth exceeded");
+        return dump_line(make_error_response(json(nullptr), -32700, "Parse error: nesting depth exceeded"));
     }
 
     json msg;
     try {
         msg = json::parse(raw_frame);
     } catch (const std::exception&) {
-        return make_error_response(json(nullptr), -32700, "Parse error: invalid JSON");
+        return dump_line(make_error_response(json(nullptr), -32700, "Parse error: invalid JSON"));
     }
 
     // SEC-4 #6: post-parse DOM width cap (an 8 MiB frame of ~1M tiny objects
     // would otherwise balloon RSS). Checked before the batch rule so callers
     // get a precise "too many" error.
     if (msg.is_structured() && msg.size() > kMaxTopLevelChildren) {
-        return make_error_response(id_of(msg), -32602,
-                                   "Invalid params: too many top-level items");
+        return dump_line(make_error_response(id_of(msg), -32602,
+                                             "Invalid params: too many top-level items"));
+    }
+
+    // FIX-075: total DOM node cap. The width check above only sees the top
+    // level; {"params":{"a":[...250k...]}} bypasses it. Iterative count,
+    // -32602 Invalid params.
+    if (msg.is_structured() && !json_total_nodes_within(msg, kMaxTotalJsonNodes)) {
+        return dump_line(make_error_response(id_of(msg), -32602,
+                                             "Invalid params: too many total JSON nodes"));
     }
 
     // SEC-4 #5: batch rejection (top-level arrays / primitives).
     if (!msg.is_object()) {
-        return make_error_response(json(nullptr), -32600, "Invalid Request: batches are not supported");
+        return dump_line(make_error_response(json(nullptr), -32600, "Invalid Request: batches are not supported"));
+    }
+
+    // FIX-075: JSON-RPC 2.0 version pin -- anything but the exact string
+    // "2.0" (including a missing field) is Invalid Request.
+    {
+        const auto jv = msg.find("jsonrpc");
+        if (jv == msg.end() || !jv->is_string() || jv->get<std::string>() != "2.0") {
+            return dump_line(make_error_response(id_of(msg), -32600,
+                                                 "Invalid Request: jsonrpc must be \"2.0\""));
+        }
+    }
+
+    // FIX-075: request id must be string | integer (null/bool/float/object/
+    // array rejected). Notifications carry no id and are handled later.
+    {
+        const auto id_it = msg.find("id");
+        if (id_it != msg.end() && !id_is_valid_request_id(*id_it)) {
+            return dump_line(make_error_response(json(nullptr), -32600,
+                                                 "Invalid Request: id must be a string or integer"));
+        }
     }
 
     // No client-controlled field may terminate the process: any json type
     // error or other exception inside dispatch becomes a -32603 reply.
+    // FIX-086: when VIBEZOO_DEBUG=1, every handled message emits one JSONL
+    // entry to <VIBEZOO_HOME>/logs/mcp.jsonl (file-only, never stdout/stderr).
+    const std::int64_t started_ms = platform::now_epoch_ms();
     try {
-        return handle_message(msg);
+        std::optional<std::string> line = handle_message(msg);
+        if (ctx_.debug) {
+            // The line is the single dump; parse it back only for the log
+            // entry (debug mode is opt-in, so the cost is bounded).
+            std::optional<json> response;
+            if (line) {
+                json parsed = json::parse(*line, nullptr, false);
+                if (!parsed.is_discarded()) response = std::move(parsed);
+            }
+            debug_log::emit(debug_entry_for(msg, response, started_ms, ctx_));
+        }
+        return line;
     } catch (const json::exception& e) {
-        return make_error_response(id_of(msg), -32603,
-                                   std::string("Internal error: ") + e.what());
+        if (ctx_.debug) {
+            debug_log::Entry entry = debug_entry_for(msg, std::nullopt, started_ms, ctx_);
+            entry.is_error = true;
+            entry.error_code = "exception";
+            debug_log::emit(entry);
+        }
+        return dump_line(make_error_response(id_of(msg), -32603,
+                                             std::string("Internal error: ") + e.what()));
     } catch (const std::exception& e) {
-        return make_error_response(id_of(msg), -32603,
-                                   std::string("Internal error: ") + e.what());
+        if (ctx_.debug) {
+            debug_log::Entry entry = debug_entry_for(msg, std::nullopt, started_ms, ctx_);
+            entry.is_error = true;
+            entry.error_code = "exception";
+            debug_log::emit(entry);
+        }
+        return dump_line(make_error_response(id_of(msg), -32603,
+                                             std::string("Internal error: ") + e.what()));
     } catch (...) {
-        return make_error_response(id_of(msg), -32603, "Internal error");
+        if (ctx_.debug) {
+            debug_log::Entry entry = debug_entry_for(msg, std::nullopt, started_ms, ctx_);
+            entry.is_error = true;
+            entry.error_code = "exception";
+            debug_log::emit(entry);
+        }
+        return dump_line(make_error_response(id_of(msg), -32603, "Internal error"));
     }
 }
 
-std::optional<json> StdioServer::handle_message(const json& msg) {
+std::optional<std::string> StdioServer::handle_message(const json& msg) {
     const auto method_it = msg.find("method");
     if (method_it == msg.end() || !method_it->is_string()) {
-        return make_error_response(id_of(msg), -32600, "Invalid Request: missing method");
+        return dump_line(make_error_response(id_of(msg), -32600, "Invalid Request: missing method"));
     }
     const std::string method = method_it->get<std::string>();
 
@@ -272,8 +453,12 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
 
     const json id = id_of(msg);
     const auto params_it = msg.find("params");
-    const json params =
-        (params_it != msg.end() && params_it->is_object()) ? *params_it : json::object();
+    // FIX-075: params present but not an object is -32602, never a silent {}.
+    if (params_it != msg.end() && !params_it->is_object()) {
+        return dump_line(make_error_response(
+            id, -32602, "Invalid params: params must be an object"));
+    }
+    const json params = params_it != msg.end() ? *params_it : json::object();
 
     if (method == "initialize") {
         std::string protocol(kDefaultProtocolVersion);
@@ -292,8 +477,8 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
             const auto version_it = ci->find("version");
             if ((name_it2 != ci->end() && !name_it2->is_string()) ||
                 (version_it != ci->end() && !version_it->is_string())) {
-                return make_error_response(
-                    id, -32603, "Internal error: clientInfo.name/version must be strings");
+                return dump_line(make_error_response(
+                    id, -32602, "Invalid params: clientInfo.name/version must be strings"));
             }
             if (name_it2 != ci->end()) ctx_.client_name = name_it2->get<std::string>();
             if (version_it != ci->end()) ctx_.client_version = version_it->get<std::string>();
@@ -302,18 +487,20 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
         json result = json::object();
         result["protocolVersion"] = protocol;  // ZC-3: echo client's version
         json capabilities = json::object();
-        capabilities["resources"] = json::object();  // read-only list/read
+        capabilities["tools"] = json::object();     // FIX-006: tools/list + tools/call
+        capabilities["resources"] = json::object(); // read-only list/read
+        capabilities["prompts"] = json::object();   // prompts/list is answered
         result["capabilities"] = std::move(capabilities);
         json server_info = json::object();
         server_info["name"] = "vibezoo";
         server_info["version"] = VIBEZOO_VERSION;
         result["serverInfo"] = server_info;
         result["instructions"] = kInstructions;
-        return make_result_response(id, std::move(result));
+        return dump_line(make_result_response(id, std::move(result)));
     }
 
     if (method == "ping") {
-        return make_result_response(id, json::object());
+        return dump_line(make_result_response(id, json::object()));
     }
 
     if (method == "tools/list") {
@@ -323,7 +510,7 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
             tools.push_back(tool_definition_to_json(def));
         }
         result["tools"] = tools;
-        return make_result_response(id, std::move(result));
+        return dump_line(make_result_response(id, std::move(result)));
     }
 
     if (method == "resources/list") {
@@ -334,17 +521,17 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
         res["mimeType"] = "text/markdown";
         json result = json::object();
         result["resources"] = json::array({std::move(res)});
-        return make_result_response(id, std::move(result));
+        return dump_line(make_result_response(id, std::move(result)));
     }
 
     if (method == "resources/read") {
         const auto uri_it = params.find("uri");
         if (uri_it == params.end() || !uri_it->is_string()) {
-            return make_error_response(id, -32602, "Invalid params: missing uri");
+            return dump_line(make_error_response(id, -32602, "Invalid params: missing uri"));
         }
         const std::string uri = uri_it->get<std::string>();
         if (uri != kSkillResourceUri) {
-            return make_error_response(id, -32602, "Invalid params: unknown resource uri");
+            return dump_line(make_error_response(id, -32602, "Invalid params: unknown resource uri"));
         }
         json content = json::object();
         content["uri"] = kSkillResourceUri;
@@ -352,48 +539,56 @@ std::optional<json> StdioServer::handle_message(const json& msg) {
         content["text"] = std::string(kSearchToolDisciplineSkill);
         json result = json::object();
         result["contents"] = json::array({std::move(content)});
-        return make_result_response(id, std::move(result));
+        return dump_line(make_result_response(id, std::move(result)));
     }
 
     if (method == "resources/templates/list") {
         json result = json::object();
         result["resourceTemplates"] = json::array();
-        return make_result_response(id, std::move(result));
+        return dump_line(make_result_response(id, std::move(result)));
     }
 
     if (method == "prompts/list") {
         json result = json::object();
         result["prompts"] = json::array();
-        return make_result_response(id, std::move(result));
+        return dump_line(make_result_response(id, std::move(result)));
     }
 
     if (method == "tools/call") {
+        // FIX-075: unknown params keys are rejected (schema is
+        // additionalProperties:false on the wire too).
+        for (auto it = params.begin(); it != params.end(); ++it) {
+            const std::string& key = it.key();
+            if (key != "name" && key != "arguments" && key != "_meta") {
+                return dump_line(make_error_response(
+                    id, -32602, "Invalid params: unknown key '" + key + "'"));
+            }
+        }
         const auto name_it = params.find("name");
         if (name_it == params.end() || !name_it->is_string()) {
-            return make_error_response(id, -32602, "Invalid params: missing tool name");
+            return dump_line(make_error_response(id, -32602, "Invalid params: missing tool name"));
         }
         const std::string name = name_it->get<std::string>();
         if (!is_known_tool(name)) {
-            return make_error_response(id, -32602, "Invalid params: unknown tool");
+            return dump_line(make_error_response(id, -32602, "Invalid params: unknown tool"));
         }
         json args = json::object();
         const auto args_it = params.find("arguments");
         if (args_it != params.end()) {
             if (!args_it->is_object()) {
-                return make_error_response(id, -32602, "Invalid params: arguments must be an object");
+                return dump_line(make_error_response(id, -32602, "Invalid params: arguments must be an object"));
             }
             args = *args_it;
         }
 
         ToolResult tr = ToolRegistry::instance().dispatch(name, args, ctx_);
 
-        // The response cap is enforced inside serialize_tool_result (ZC-8).
-        json result;
-        serialize_tool_result(tr, result);
-        return make_result_response(id, std::move(result));
+        // Single dump: serialize_tool_result returns the finished NDJSON
+        // envelope (FIX-075: no second dump in run()).
+        return serialize_tool_result(id, tr);
     }
 
-    return make_error_response(id, -32601, "Method not found: " + method);
+    return dump_line(make_error_response(id, -32601, "Method not found: " + method));
 }
 
 int StdioServer::run(std::istream& in, std::FILE* out) {
@@ -402,21 +597,19 @@ int StdioServer::run(std::istream& in, std::FILE* out) {
         FrameReader::ReadOutcome outcome = reader.next();
         if (outcome.status == FrameReader::Status::Eof) return 0;  // ZC-1: fast teardown
 
-        std::optional<json> response;
+        std::optional<std::string> line;
         if (outcome.status == FrameReader::Status::Oversized) {
-            response = make_error_response(json(nullptr), -32700, "Parse error: frame exceeds 8 MiB");
+            line = dump_line(
+                make_error_response(json(nullptr), -32700, "Parse error: frame exceeds 8 MiB"));
         } else {
-            response = handle_frame(outcome.payload);
+            line = handle_frame(outcome.payload);  // already dumped exactly once
         }
-        if (!response) continue;  // blank line / notification: keep serving
+        if (!line || line->empty()) continue;  // blank/notification: keep serving
 
-        const std::string line =
-            response->dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
-        if (line.size() > 1) {
-            std::fwrite(line.data(), 1, line.size(), out);
-            std::fflush(out);
-            if (std::ferror(out) != 0) return 0;  // broken stdout pipe (ZC-1)
-        }
+        line->push_back('\n');
+        std::fwrite(line->data(), 1, line->size(), out);
+        std::fflush(out);
+        if (std::ferror(out) != 0) return 0;  // broken stdout pipe (ZC-1)
     }
 }
 

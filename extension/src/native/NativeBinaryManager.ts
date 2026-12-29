@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ConfigService } from '../config/ConfigService';
+import { getGlobalMcpSettingsPath } from '../platform/VscodePaths';
 import type { DoctorReport, ToolListResponse } from '../types';
 
 const EXE_NAME = process.platform === 'win32' ? 'vibezoo.exe' : 'vibezoo';
@@ -85,12 +86,23 @@ export class NativeBinaryManager {
     return this._resolvedPath;
   }
 
-  /** `vibezoo doctor --json` (TTL 캐시). 바이너리 없음/실행 실패 시 null. */
+  /**
+   * `vibezoo doctor --json [--workspace <root>] --zoo-settings <path>` (TTL 캐시).
+   * VS Code 앱 폴더 대신 활성 워크스페이스를 검사하고, Insiders/커스텀 저장소의
+   * 실제 mcp_settings.json을 명시적으로 전달한다 (FIX-066/067).
+   * 바이너리 없음/실행 실패 시 null.
+   */
   async runDoctor(force = false): Promise<DoctorReport | null> {
     if (!force && this._doctorCache && Date.now() - this._doctorCache.at < CACHE_TTL_MS) {
       return this._doctorCache.report;
     }
-    const report = await this.runJson<DoctorReport>(['doctor', '--json']);
+    const args = ['doctor', '--json'];
+    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (wsRoot) {
+      args.push('--workspace', wsRoot);
+    }
+    args.push('--zoo-settings', getGlobalMcpSettingsPath());
+    const report = await this.runJson<DoctorReport>(args);
     this._doctorCache = { at: Date.now(), report };
     return report;
   }
@@ -141,7 +153,17 @@ export class NativeBinaryManager {
       console.warn('[NativeBinaryManager] 설치 가능한 vibezoo 바이너리를 찾을 수 없음');
       return false;
     }
-    const result = await this.runJson(['install', '--tools', 'zoo-code', '--json'], INSTALL_TIMEOUT_MS);
+    const result = await this.runJson(
+      [
+        'install',
+        '--tools',
+        'zoo-code',
+        '--zoo-settings',
+        getGlobalMcpSettingsPath(),
+        '--json',
+      ],
+      INSTALL_TIMEOUT_MS,
+    );
     if (result === null) {
       return false;
     }

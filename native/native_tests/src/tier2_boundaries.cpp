@@ -4,6 +4,7 @@
 #include <string>
 
 #include "harness.hpp"
+#include "mcp/mcp_stdio.hpp"
 
 namespace {
 
@@ -56,6 +57,168 @@ int main() {
                      "runs with poisoned cwd containing fake rstrtmgr.dll (exit " +
                          std::to_string(r.exit_code) + ")");
         logf("[tier2] CWE-427 poisoned-cwd --version: %lld ms\n", r.ms);
+    }
+
+    // ---- FIX-075 / FIX-006 / FIX-021: direct wire-strictness + cap tests --
+    {
+        vibezoo::mcp::ServerContext ctx;
+        vibezoo::mcp::StdioServer server(ctx);
+
+        // Error-code helper: parses the NDJSON line handle_frame returns.
+        auto err_code = [](const std::optional<std::string>& line) -> int {
+            if (!line) return 1;  // nullopt must not happen for these frames
+            const json j = json::parse(*line, nullptr, false);
+            if (j.is_discarded() || !j.contains("error") || !j["error"].contains("code")) return 0;
+            return j["error"]["code"].get<int>();
+        };
+
+        // jsonrpc must be exactly "2.0" -> -32600.
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}")) == -32600,
+                     "jsonrpc:1.0 -> -32600");
+        // Missing jsonrpc field -> -32600.
+        VZ_CHECK_MSG(err_code(server.handle_frame("{\"id\":2,\"method\":\"ping\"}")) == -32600,
+                     "missing jsonrpc -> -32600");
+        // id null / bool / object / array -> -32600 (string|integer only).
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")) == -32600,
+                     "id:null -> -32600");
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}")) == -32600,
+                     "id:true -> -32600");
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}")) == -32600,
+                     "id:object -> -32600");
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":[5],\"method\":\"ping\"}")) == -32600,
+                     "id:array -> -32600");
+        // params present but not an object -> -32602 (never a silent {}).
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":[1,2]}")) ==
+                         -32602,
+                     "params:[1,2] -> -32602");
+        // Whitespace-only frames are ignored (no response).
+        VZ_CHECK_MSG(!server.handle_frame("   \t  "), "whitespace-only frame -> nullopt");
+        VZ_CHECK_MSG(!server.handle_frame("\r\n"), "CRLF-only frame -> nullopt");
+        // Nested DOM node cap: 250k numbers inside params -> -32602.
+        {
+            std::string frame =
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"params\":{\"a\":[";
+            frame.reserve(frame.size() + 600000);
+            for (int i = 0; i < 250000; ++i) {
+                frame += "1";
+                if (i != 249999) frame += ',';
+            }
+            frame += "]}}";
+            VZ_CHECK_MSG(err_code(server.handle_frame(frame)) == -32602,
+                         "250k-node nested array -> -32602");
+        }
+        // Non-string clientInfo.name/version -> -32602 (not -32603).
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\",\"params\":"
+                         "{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":123,"
+                         "\"version\":\"1\"}}}")) == -32602,
+                     "clientInfo.name=123 -> -32602");
+        // Unknown key in tools/call params -> -32602.
+        VZ_CHECK_MSG(err_code(server.handle_frame(
+                         "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":"
+                         "{\"name\":\"vz_audit\",\"bogus\":1}}")) == -32602,
+                     "tools/call unknown param key -> -32602");
+        // FIX-006: initialize declares tools + prompts capabilities.
+        {
+            const auto line = server.handle_frame(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":"
+                "{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"t\","
+                "\"version\":\"1\"}}}");
+            VZ_CHECK_MSG(line.has_value(), "initialize answered");
+            if (line) {
+                const json j = json::parse(*line, nullptr, false);
+                VZ_CHECK_MSG(!j.is_discarded() && j.contains("result") &&
+                                 j["result"].contains("capabilities") &&
+                                 j["result"]["capabilities"].contains("tools") &&
+                                 j["result"]["capabilities"]["tools"].is_object() &&
+                                 j["result"]["capabilities"].contains("prompts") &&
+                                 j["result"]["capabilities"].contains("resources"),
+                             "initialize capabilities.tools/prompts/resources present");
+            }
+        }
+
+        // ---- FIX-021: 4 MiB cap convergence proofs (direct serialize) ------
+        const std::size_t kCap = 4u * 1024u * 1024u;
+        // (a) Oscillation simulation: 2 MiB backslashes (escape to 4 MiB) +
+        // 2.5 MiB plain text (~6.5 MiB dumped) must converge <= 4 MiB.
+        {
+            vibezoo::mcp::ToolResult tr;
+            tr.text.reserve(4u * 1024u * 1024u + 512u * 1024u);
+            tr.text.append(2u * 1024u * 1024u, '\\');
+            tr.text.append(2u * 1024u * 1024u + 512u * 1024u, 'a');
+            const std::string line =
+                vibezoo::mcp::serialize_tool_result(vibezoo::mcp::json(1), tr);
+            VZ_CHECK_MSG(line.size() <= kCap,
+                         "oscillation sim dumps <= 4 MiB (got " +
+                             std::to_string(line.size()) + ")");
+            const json j = json::parse(line, nullptr, false);
+            VZ_CHECK_MSG(!j.is_discarded() && j["result"]["content"][0].contains("text"),
+                         "oscillation sim reply parses");
+            if (!j.is_discarded()) {
+                const std::string& out = j["result"]["content"][0]["text"].get<std::string>();
+                // Converged inside the budget loop (real content retained),
+                // not via the "[output truncated]" nuke fallback.
+                VZ_CHECK_MSG(out.size() > 1024u * 1024u,
+                             "oscillation sim retains >1 MiB of text (loop converged, got " +
+                                 std::to_string(out.size()) + ")");
+                VZ_CHECK_MSG(out.find("[truncated]") != std::string::npos,
+                             "oscillation sim marks truncation");
+            }
+        }
+        // (b) 3.5 MiB quote-filled text (doubles on escape, >7 MiB dumped).
+        {
+            vibezoo::mcp::ToolResult tr;
+            tr.text.assign(3u * 1024u * 1024u + 512u * 1024u, '"');
+            const std::string line =
+                vibezoo::mcp::serialize_tool_result(vibezoo::mcp::json(2), tr);
+            VZ_CHECK_MSG(line.size() <= kCap,
+                         "quote-filled 3.5 MiB text dumps <= 4 MiB (got " +
+                             std::to_string(line.size()) + ")");
+            const json j = json::parse(line, nullptr, false);
+            if (!j.is_discarded()) {
+                const std::string& out = j["result"]["content"][0]["text"].get<std::string>();
+                VZ_CHECK_MSG(out.size() > 64u * 1024u,
+                             "quote-filled sim retains content (got " +
+                                 std::to_string(out.size()) + ")");
+            } else {
+                VZ_CHECK_MSG(false, "quote-filled sim reply parses");
+            }
+        }
+        // (c) 4.2 MiB image_base64: the image block is dropped FIRST, with a
+        // note appended to the text; total response <= 4 MiB.
+        {
+            vibezoo::mcp::ToolResult tr;
+            tr.text = "caption text";
+            tr.image_base64 = std::string(4u * 1024u * 1024u + 200u * 1024u, 'A');
+            tr.image_mime = "image/png";
+            const std::string line =
+                vibezoo::mcp::serialize_tool_result(vibezoo::mcp::json(3), tr);
+            VZ_CHECK_MSG(line.size() <= kCap,
+                         "4.2 MiB image response dumps <= 4 MiB (got " +
+                             std::to_string(line.size()) + ")");
+            VZ_CHECK_MSG(line.find("\"image\"") == std::string::npos,
+                         "image block dropped from payload");
+            const json j = json::parse(line, nullptr, false);
+            VZ_CHECK_MSG(!j.is_discarded() && j["result"]["content"].is_array() &&
+                             j["result"]["content"].size() == 1 &&
+                             j["result"]["content"][0]["type"] == "text",
+                         "content has only the text block after image drop");
+            if (!j.is_discarded()) {
+                const std::string& out = j["result"]["content"][0]["text"].get<std::string>();
+                VZ_CHECK_MSG(
+                    out.find("[inline image omitted: response exceeded 4 MiB cap]") !=
+                        std::string::npos,
+                    "image-omitted note appended to text");
+                VZ_CHECK_MSG(out.find("caption text") == 0, "original text preserved");
+            }
+        }
+        logf("[tier2] direct strictness + 4 MiB cap proofs done\n");
     }
 
     std::string spawn_error;
@@ -176,12 +339,44 @@ int main() {
                      "{\"jsonrpc\":\"2.0\",\"id\":603,\"method\":\"initialize\",\"params\":"
                      "{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":123,"
                      "\"version\":null}}}",
-                     -32603, "initialize clientInfo.name=123");
+                     -32602, "initialize clientInfo.name=123");
         RpcReply ping = vztest::rpc_roundtrip(s, {{"jsonrpc", "2.0"},
                                                   {"id", 604},
                                                   {"method", "ping"}});
         VZ_CHECK_MSG(ping.ok && ping.msg.contains("result"),
                      "server survives non-string clientInfo");
+    }
+
+    // ---- FIX-075: JSON-RPC 2.0 strictness over the live pipe --------------
+    {
+        expect_error(s, "{\"jsonrpc\":\"1.0\",\"id\":610,\"method\":\"ping\"}", -32600,
+                     "jsonrpc:1.0");
+        expect_error(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", -32600,
+                     "id:null");
+        expect_error(s, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}", -32600,
+                     "id:true");
+        expect_error(s,
+                     "{\"jsonrpc\":\"2.0\",\"id\":611,\"method\":\"ping\",\"params\":[1,2]}",
+                     -32602, "params:[1,2]");
+        // 250k-node nested array inside params -> -32602 (total node cap).
+        {
+            std::string frame =
+                "{\"jsonrpc\":\"2.0\",\"id\":612,\"method\":\"ping\",\"params\":{\"a\":[";
+            frame.reserve(frame.size() + 600000);
+            for (int i = 0; i < 250000; ++i) {
+                frame += "1";
+                if (i != 249999) frame += ',';
+            }
+            frame += "]}}";
+            expect_error(s, frame, -32602, "250k-node nested array");
+        }
+        // Whitespace-only frame is ignored: the next ping must still answer.
+        VZ_CHECK_MSG(s.send_line("   \t "), "send whitespace-only frame");
+        RpcReply ping = vztest::rpc_roundtrip(s, {{"jsonrpc", "2.0"},
+                                                  {"id", 613},
+                                                  {"method", "ping"}});
+        VZ_CHECK_MSG(ping.ok && ping.msg.contains("result"),
+                     "ping after whitespace-only frame (no reply to whitespace)");
     }
 
     // Post-parse width cap: a 300k-element array -> -32602 (not a crash/OOM).

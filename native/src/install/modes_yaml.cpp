@@ -1,6 +1,7 @@
 // VibeZoo native -- custom_modes.yaml block-scalar-safe merger (§7.4).
 #include "install/modes_yaml.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <set>
@@ -54,6 +55,20 @@ std::vector<std::string> split_yaml_lines(std::string_view text) {
     return lines;
 }
 
+std::string normalize_newlines(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') continue;
+            out.push_back('\n');
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
 int indent_of(const std::string& line) {
     int i = 0;
     const int n = static_cast<int>(line.size());
@@ -102,6 +117,81 @@ std::vector<std::string> reindent_lines(const std::vector<std::string>& lines, i
                       line.substr(static_cast<std::size_t>(ind)));
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-line quoted scalar tracking (FIX-065). A `'` or `"` only opens a
+// quoted scalar at the start of a scalar value (line start, after `- `, or
+// after `key: `), so an apostrophe inside a plain scalar ("don't") cannot
+// leave the parser stuck in quote mode. Escapes: `''` (single), `\"` (double).
+// ---------------------------------------------------------------------------
+struct QuoteState {
+    bool sq = false;
+    bool dq = false;
+};
+
+void scan_quotes(std::string_view line, QuoteState& st) {
+    bool at_scalar_start = !st.sq && !st.dq;
+    const std::size_t n = line.size();
+    std::size_t i = 0;
+    while (i < n) {
+        const char c = line[i];
+        if (st.sq) {
+            if (c == '\'') {
+                if (i + 1 < n && line[i + 1] == '\'') {
+                    i += 2;
+                    continue;
+                }
+                st.sq = false;
+                at_scalar_start = false;
+            }
+            ++i;
+            continue;
+        }
+        if (st.dq) {
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '"') {
+                st.dq = false;
+                at_scalar_start = false;
+            }
+            ++i;
+            continue;
+        }
+        if (at_scalar_start) {
+            if (c == ' ' || c == '\t') {
+                ++i;
+                continue;
+            }
+            if (c == '-' && (i + 1 == n || line[i + 1] == ' ' || line[i + 1] == '\t')) {
+                i += 2;
+                continue;  // sequence indicator: the scalar starts after it
+            }
+            if (c == '#') break;  // comment-only remainder
+            if (c == '\'') {
+                st.sq = true;
+                ++i;
+                continue;
+            }
+            if (c == '"') {
+                st.dq = true;
+                ++i;
+                continue;
+            }
+            at_scalar_start = false;
+            ++i;
+            continue;
+        }
+        if (c == ':' && (i + 1 == n || line[i + 1] == ' ' || line[i + 1] == '\t')) {
+            at_scalar_start = true;
+            i += (i + 1 < n) ? 2 : 1;
+            continue;
+        }
+        if (c == '#' && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t')) break;
+        ++i;
+    }
 }
 
 // True when the line's value is a block scalar opener. YAML header syntax is
@@ -189,9 +279,15 @@ std::string parse_slug_value(std::string_view content) {
     return value;
 }
 
-std::string extract_slug_from_block(const std::vector<std::string>& lines) {
+// FIX-065: only the item's own key column (`item_indent + 2`) or the
+// `- slug:` dash line may declare a slug. Lines inside block scalars or
+// multi-line quoted scalars are skipped so user prompt text like "slug: code"
+// can never impersonate a mode slug.
+std::string extract_slug_from_block(const std::vector<std::string>& lines, int item_indent) {
     bool in_block = false;
     int parent_indent = -1;
+    QuoteState quote;
+    const int key_indent = item_indent + 2;
     for (const std::string& line : lines) {
         const int ind = indent_of(line);
         const std::string t = trim_copy(line);
@@ -199,18 +295,26 @@ std::string extract_slug_from_block(const std::vector<std::string>& lines) {
             if (t.empty() || ind > parent_indent) continue;
             in_block = false;
         }
+        if (quote.sq || quote.dq) {
+            scan_quotes(line, quote);
+            continue;
+        }
         if (t.empty() || t.front() == '#') continue;
-        std::string_view content = t;
-        if (is_dash_line(content)) {
-            content = std::string_view(content).substr(1);
+        if (ind == item_indent && is_dash_line(t)) {
+            std::string_view content = t;
+            content.remove_prefix(1);
             while (!content.empty() && (content.front() == ' ' || content.front() == '\t')) {
                 content.remove_prefix(1);
             }
+            if (const std::string slug = parse_slug_value(content); !slug.empty()) return slug;
+        } else if (ind == key_indent) {
+            if (const std::string slug = parse_slug_value(t); !slug.empty()) return slug;
         }
-        if (const std::string slug = parse_slug_value(content); !slug.empty()) return slug;
         if (opens_block_scalar(line)) {
             in_block = true;
             parent_indent = block_scalar_parent_indent(line);
+        } else {
+            scan_quotes(line, quote);
         }
     }
     return {};
@@ -219,6 +323,7 @@ std::string extract_slug_from_block(const std::vector<std::string>& lines) {
 void split_block_trailing(ModeBlock& block) {
     bool in_block = false;
     int parent_indent = -1;
+    QuoteState quote;
     std::vector<bool> trivia(block.core.size(), false);
     for (std::size_t j = 0; j < block.core.size(); ++j) {
         const int ind = indent_of(block.core[j]);
@@ -227,6 +332,10 @@ void split_block_trailing(ModeBlock& block) {
             if (t.empty() || ind > parent_indent) continue;  // literal scalar body
             in_block = false;
         }
+        if (quote.sq || quote.dq) {
+            scan_quotes(block.core[j], quote);  // quoted scalar continuation
+            continue;
+        }
         if (t.empty() || t.front() == '#') {
             trivia[j] = true;
             continue;
@@ -234,12 +343,20 @@ void split_block_trailing(ModeBlock& block) {
         if (opens_block_scalar(block.core[j])) {
             in_block = true;
             parent_indent = block_scalar_parent_indent(block.core[j]);
+        } else {
+            scan_quotes(block.core[j], quote);
         }
     }
     std::size_t cut = block.core.size();
     while (cut > 0 && trivia[cut - 1]) --cut;
     block.trailing.assign(block.core.begin() + static_cast<std::ptrdiff_t>(cut), block.core.end());
     block.core.resize(cut);
+}
+
+std::string strip_inline_comment(std::string value) {
+    const std::size_t hash = value.find(" #");
+    if (hash != std::string::npos) value = trim_copy(std::string_view(value).substr(0, hash));
+    return value;
 }
 
 }  // namespace
@@ -249,28 +366,83 @@ ModesDoc parse_modes_document(std::string_view text) {
     const std::vector<std::string> lines = split_yaml_lines(text);
 
     std::size_t key_index = lines.size();
+    QuoteState key_quote;
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (indent_of(lines[i]) != 0) continue;
-        const std::string t = trim_copy(lines[i]);
-        if (t.size() >= 11 && t.compare(0, 11, "customModes") == 0) {
-            const std::string rest = trim_copy(std::string_view(t).substr(11));
-            if (!rest.empty() && rest[0] == ':') {
-                key_index = i;
-                break;
+        const std::string& line = lines[i];
+        const bool in_quote = key_quote.sq || key_quote.dq;
+        if (!in_quote && indent_of(line) == 0) {
+            const std::string t = trim_copy(line);
+            if (t.size() >= 11 && t.compare(0, 11, "customModes") == 0) {
+                const std::string rest = trim_copy(std::string_view(t).substr(11));
+                if (!rest.empty() && rest[0] == ':') {
+                    key_index = i;
+                    break;
+                }
             }
         }
+        scan_quotes(line, key_quote);
     }
+
     if (key_index == lines.size()) {
+        // FIX-065: a non-empty file without a top-level customModes: key is not
+        // appended to; merging fails closed and leaves the file untouched.
+        for (const std::string& line : lines) {
+            const std::string t = trim_copy(line);
+            if (!t.empty() && t.front() != '#') {
+                out.has_key = false;
+                out.parse_error = true;
+                out.error =
+                    "existing custom_modes.yaml has no top-level customModes: key; left untouched";
+                return out;
+            }
+        }
         out.header = lines;
         return out;
     }
+
     out.has_key = true;
     out.header.assign(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(key_index));
+
+    // Inspect the value on the customModes: line itself.
+    {
+        const std::string t = trim_copy(lines[key_index]);
+        const std::string rest = trim_copy(std::string_view(t).substr(11));
+        std::string value = trim_copy(std::string_view(rest).substr(1));
+        value = strip_inline_comment(value);
+        if (!value.empty()) {
+            if (value == "[]" || value == "null" || value == "Null" || value == "NULL" ||
+                value == "~") {
+                // Empty sequence / null: handled as zero items.
+            } else if (value.front() == '[' || value.front() == '{') {
+                // FIX-065: inline flow sequence/mapping is rejected safely:
+                // never deleted, never rewritten.
+                out.parse_error = true;
+                out.error =
+                    "customModes uses an inline flow sequence/mapping (" + value.substr(0, 40) +
+                    "); convert it to a block sequence before installing (file left untouched)";
+                return out;
+            } else {
+                out.parse_error = true;
+                out.error = "unsupported inline value for customModes: (file left untouched)";
+                return out;
+            }
+        }
+    }
 
     int item_indent = -1;
     bool in_block = false;
     int block_parent_indent = 0;
+    QuoteState quote;
     std::ptrdiff_t current = -1;
+
+    auto append_content = [&](const std::string& line, bool scan) {
+        if (current >= 0) {
+            out.items[static_cast<std::size_t>(current)].core.push_back(line);
+        } else {
+            out.pre_items.push_back(line);
+        }
+        (void)scan;
+    };
 
     for (std::size_t i = key_index + 1; i < lines.size(); ++i) {
         const std::string& line = lines[i];
@@ -278,21 +450,20 @@ ModesDoc parse_modes_document(std::string_view text) {
         const std::string t = trim_copy(line);
         if (in_block) {
             if (t.empty() || ind > block_parent_indent) {
-                if (current >= 0) {
-                    out.items[static_cast<std::size_t>(current)].core.push_back(line);
-                } else {
-                    out.pre_items.push_back(line);
-                }
+                append_content(line, false);
                 continue;
             }
             in_block = false;
         }
+        if (quote.sq || quote.dq) {
+            // Continuation of a multi-line quoted scalar: content, never a
+            // mode boundary, slug or footer (FIX-065).
+            scan_quotes(line, quote);
+            append_content(line, true);
+            continue;
+        }
         if (t.empty() || t.front() == '#') {
-            if (current >= 0) {
-                out.items[static_cast<std::size_t>(current)].core.push_back(line);
-            } else {
-                out.pre_items.push_back(line);
-            }
+            append_content(line, false);
             continue;
         }
         if (item_indent < 0) item_indent = ind;
@@ -304,6 +475,8 @@ ModesDoc parse_modes_document(std::string_view text) {
             if (opens_block_scalar(line)) {
                 in_block = true;
                 block_parent_indent = block_scalar_parent_indent(line);
+            } else {
+                scan_quotes(line, quote);
             }
             continue;
         }
@@ -320,26 +493,32 @@ ModesDoc parse_modes_document(std::string_view text) {
             break;
         }
         if (current >= 0 && ind <= item_indent) {
-            out.items[static_cast<std::size_t>(current)].core.push_back(line);
+            append_content(line, false);
+            scan_quotes(line, quote);
             continue;
         }
         if (current < 0) {
-            out.pre_items.push_back(line);
+            append_content(line, false);
             if (opens_block_scalar(line)) {
                 in_block = true;
                 block_parent_indent = block_scalar_parent_indent(line);
+            } else {
+                scan_quotes(line, quote);
             }
             continue;
         }
-        out.items[static_cast<std::size_t>(current)].core.push_back(line);
+        append_content(line, false);
         if (opens_block_scalar(line)) {
             in_block = true;
             block_parent_indent = block_scalar_parent_indent(line);
+        } else {
+            scan_quotes(line, quote);
         }
     }
 
+    const int effective_indent = item_indent < 0 ? 0 : item_indent;
     for (ModeBlock& block : out.items) {
-        block.slug = extract_slug_from_block(block.core);
+        block.slug = extract_slug_from_block(block.core, effective_indent);
         split_block_trailing(block);
     }
     if (item_indent > 0) out.item_indent = item_indent;
@@ -354,6 +533,7 @@ std::string render_modes_document(const ModesDoc& doc, const std::vector<ModeBlo
     const int target_indent = doc.items.empty() ? tpl_indent : doc.item_indent;
 
     std::vector<std::string> out_lines = doc.header;
+    const std::size_t key_line = out_lines.size();
     out_lines.push_back("customModes:");
     for (const std::string& line : doc.pre_items) out_lines.push_back(line);
 
@@ -402,6 +582,9 @@ std::string render_modes_document(const ModesDoc& doc, const std::vector<ModeBlo
         for (const std::string& line : tpl.trailing) out_lines.push_back(line);
         any_item = true;
     }
+    // FIX-065: an empty customModes must render as a flow empty sequence, not
+    // YAML null (`customModes:` with nothing under it).
+    if (!any_item) out_lines[key_line] = "customModes: []";
     for (const std::string& line : doc.footer) out_lines.push_back(line);
 
     while (!out_lines.empty() && trim_copy(out_lines.back()).empty()) out_lines.pop_back();
@@ -435,8 +618,13 @@ FileOpResult merge_custom_modes(const std::filesystem::path& modes_file, bool dr
     }
 
     const ModesDoc doc = parse_modes_document(existing);
+    if (doc.parse_error) {
+        r.status = "error";
+        r.message = doc.error;
+        return r;
+    }
     const std::string rendered = render_modes_document(doc, tpl_items);
-    if (exists && rendered == existing) {
+    if (exists && rendered == normalize_newlines(existing)) {
         r.status = "unchanged";
         r.message = "already canonical";
         return r;
@@ -468,21 +656,26 @@ FileOpResult merge_custom_modes(const std::filesystem::path& modes_file, bool dr
 std::string render_custom_modes_without_vibezoo(std::string_view yaml) {
     const std::string original(yaml);
     const ModesDoc doc = parse_modes_document(yaml);
-    if (!doc.has_key) return original;
+    if (!doc.has_key || doc.parse_error) return original;
     bool removed = false;
-    std::vector<std::string> out = doc.header;
-    out.push_back("customModes:");
-    for (const auto& line : doc.pre_items) out.push_back(line);
+    bool any_remaining = false;
     for (const auto& item : doc.items) {
         if (is_vibezoo_mode_slug(item.slug)) {
             removed = true;
-            continue;
+        } else {
+            any_remaining = true;
         }
+    }
+    if (!removed) return original;
+    std::vector<std::string> out = doc.header;
+    out.push_back(any_remaining ? "customModes:" : "customModes: []");
+    for (const auto& line : doc.pre_items) out.push_back(line);
+    for (const auto& item : doc.items) {
+        if (is_vibezoo_mode_slug(item.slug)) continue;
         for (const auto& line : item.core) out.push_back(line);
         for (const auto& line : item.trailing) out.push_back(line);
     }
     for (const auto& line : doc.footer) out.push_back(line);
-    if (!removed) return original;
     while (!out.empty() && trim_copy(out.back()).empty()) out.pop_back();
     std::string text;
     for (const auto& line : out) {
@@ -507,6 +700,17 @@ FileOpResult remove_vibezoo_modes(const std::filesystem::path& modes_file) {
         return r;
     }
     const ModesDoc before = parse_modes_document(*text);
+    if (before.parse_error) {
+        if (!before.has_key) {
+            // A file without customModes holds no VibeZoo modes to remove.
+            r.status = "unchanged";
+            return r;
+        }
+        // Inline flow sequence etc: refuse to rewrite/delete anything.
+        r.status = "error";
+        r.message = before.error;
+        return r;
+    }
     std::size_t removed = 0;
     for (const auto& item : before.items) {
         if (is_vibezoo_mode_slug(item.slug)) ++removed;
@@ -527,6 +731,7 @@ FileOpResult remove_vibezoo_modes(const std::filesystem::path& modes_file) {
         r.message = "atomic write failed";
         return r;
     }
+    touch_mtime(modes_file);
     r.status = "cleaned";
     r.changed = true;
     return r;

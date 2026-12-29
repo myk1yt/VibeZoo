@@ -16,8 +16,62 @@ namespace {
 
 constexpr std::size_t kMaxEntries = 100;
 
+// Canonical registry directory: <VIBEZOO_HOME>\.vibezoo-errors when
+// VIBEZOO_HOME is non-empty, else <USERPROFILE>\.vibezoo-errors (legacy
+// home-level location kept for users without an override).
 std::filesystem::path registry_dir() {
+    if (const auto v = platform::getenv_utf8("VIBEZOO_HOME"); v && !v->empty()) {
+        return platform::path_from_utf8(*v) / L".vibezoo-errors";
+    }
     return platform::home_dir() / L".vibezoo-errors";
+}
+
+// Keys whose values carry patches, commands, credentials or request payloads;
+// recorded values are replaced with a byte-count summary.
+bool is_sensitive_key(std::string_view lower_key) {
+    static constexpr std::string_view kSensitive[] = {
+        "diff", "edits", "commands", "headers", "body",
+        "api_key", "token", "password", "secret"};
+    for (const std::string_view k : kSensitive) {
+        if (lower_key == k) return true;
+    }
+    return false;
+}
+
+std::size_t json_payload_bytes(const ordered_json& v) {
+    if (v.is_string()) return v.get_ref<const std::string&>().size();
+    if (v.is_null()) return 0;
+    return v.dump(-1, ' ', false, ordered_json::error_handler_t::replace).size();
+}
+
+// Drops the query string, fragment and userinfo from a URL, keeping only
+// scheme + host[:port] + path.
+std::string redact_url(std::string_view url) {
+    std::string out(url);
+    if (const auto cut = out.find_first_of("?#"); cut != std::string::npos) {
+        out.erase(cut);
+    }
+    const auto scheme = out.find("://");
+    if (scheme != std::string::npos) {
+        const auto auth_start = scheme + 3;
+        const auto slash = out.find('/', auth_start);
+        const auto auth_end = slash == std::string::npos ? out.size() : slash;
+        if (auth_end > auth_start) {
+            const auto at = out.rfind('@', auth_end - 1);
+            if (at != std::string::npos && at >= auth_start) {
+                out.erase(auth_start, at - auth_start + 1);
+            }
+        }
+    }
+    return out;
+}
+
+std::string json_string_or(const ordered_json& j, const char* key,
+                           std::string_view fallback = {}) {
+    if (!j.is_object()) return std::string(fallback);
+    const auto it = j.find(key);
+    if (it != j.end() && it->is_string()) return it->get<std::string>();
+    return std::string(fallback);
 }
 
 // Replaces the user's home / VIBEZOO_HOME prefix with "~" (text-level
@@ -86,7 +140,8 @@ std::string anonymize_text(std::string_view text) {
     return out;
 }
 
-// Recursively anonymizes every string value (keys stay as-is).
+// Recursively anonymizes every string value (keys stay as-is). Sensitive keys
+// are reduced to a byte-count summary; url values keep scheme+host+path only.
 ordered_json anonymize_json(const ordered_json& j) {
     if (j.is_string()) return ordered_json(anonymize_text(j.get_ref<const std::string&>()));
     if (j.is_array()) {
@@ -97,7 +152,22 @@ ordered_json anonymize_json(const ordered_json& j) {
     if (j.is_object()) {
         ordered_json out = ordered_json::object();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            out[it.key()] = anonymize_json(it.value());
+            const std::string key = it.key();
+            std::string lower = key;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (is_sensitive_key(lower)) {
+                out[key] = "[redacted: " + std::to_string(json_payload_bytes(it.value())) +
+                           " bytes]";
+                continue;
+            }
+            if (lower == "url" && it.value().is_string()) {
+                out[key] =
+                    anonymize_text(redact_url(it.value().get_ref<const std::string&>()));
+                continue;
+            }
+            out[key] = anonymize_json(it.value());
         }
         return out;
     }
@@ -219,7 +289,7 @@ bool ErrorRegistry::mark_auto_fix(const std::string& entry_id, bool success) {
     ordered_json entries = read_registry_array(path);
     bool found = false;
     for (auto& e : entries) {
-        if (e.is_object() && e.value("id", "") == entry_id) {
+        if (e.is_object() && json_string_or(e, "id") == entry_id) {
             e["auto_fix_attempted"] = true;
             e["auto_fix_success"] = success;
             found = true;

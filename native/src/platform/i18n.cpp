@@ -10,10 +10,16 @@
 #include <cctype>
 #include <cstdlib>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "platform/platform.hpp"
 #include "locales/ar.hpp"
 #include "locales/bg.hpp"
 #include "locales/cs.hpp"
@@ -114,17 +120,21 @@ static_assert(kCatalogEn.page_count == 8, "English catalog must define 8 pages")
 constexpr bool registry_catalogs_valid() {
     for (const LocaleCatalog* c : kRegistry) {
         if (c == nullptr || c->tag.empty()) return false;
+        if (c->command_count != kCatalogEn.command_count) return false;
         if (c->pages == nullptr) continue;
         if (c->page_count != kCatalogEn.page_count) return false;
         for (std::size_t i = 0; i < c->page_count; ++i) {
             if (c->pages[i].command != kCatalogEn.pages[i].command) return false;
+            // FIX-069: every page's row count must match English exactly.
+            if (c->pages[i].row_count != kCatalogEn.pages[i].row_count) return false;
         }
     }
     return true;
 }
 
 static_assert(registry_catalogs_valid(),
-              "every catalog needs a non-empty tag and 8 pages in English command order");
+              "every catalog needs a non-empty tag, 8 pages in English command order, and "
+              "identical row/command counts");
 
 std::string normalize_lang(std::string_view raw) {
     std::string s{raw};
@@ -152,10 +162,22 @@ std::string_view lang_subtag(std::string_view tag) {
     return dash == std::string_view::npos ? tag : tag.substr(0, dash);
 }
 
-// Active catalog resolved from VIBEZOO_LANG. Never nullptr.
-const LocaleCatalog& resolve() {
+// Global --lang override (set by main() from argv), normalized; empty = unset.
+std::mutex g_override_mutex;
+std::string g_override_locale;
+
+std::string requested_lang() {
+    {
+        std::lock_guard<std::mutex> lock(g_override_mutex);
+        if (!g_override_locale.empty()) return g_override_locale;
+    }
     const char* env = std::getenv("VIBEZOO_LANG");
-    const std::string lang = env == nullptr ? std::string{} : normalize_lang(env);
+    return env == nullptr ? std::string{} : normalize_lang(env);
+}
+
+// Active catalog resolved from --lang override or VIBEZOO_LANG. Never nullptr.
+const LocaleCatalog& resolve() {
+    const std::string lang = requested_lang();
     if (lang.empty()) return kCatalogEn;
     for (const LocaleCatalog* c : kRegistry) {
         if (normalize_lang(c->tag) == lang) return *c;
@@ -191,25 +213,22 @@ struct ResolvedPage {
     std::string_view example;
 };
 
-// Merges a locale row array over the English one: same-length arrays expected;
-// on a length mismatch only the shared prefix is used, with per-row fallback
-// on empty descriptions.
+// Merges a locale row array over the English one: ALWAYS iterates all
+// English rows (FIX-069: no std::min truncation); a missing or empty locale
+// entry falls back to the English row per field.
 std::vector<HelpRowL> merge_rows(const HelpRowL* en_rows,
                                           std::size_t en_count,
                                           const HelpRowL* loc_rows,
                                           std::size_t loc_count) {
     std::vector<HelpRowL> out;
     if (en_rows == nullptr) return out;
-    if (loc_rows == nullptr) {
-        out.assign(en_rows, en_rows + en_count);
-        return out;
-    }
-    const std::size_t n = std::min(en_count, loc_count);
-    out.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        HelpRowL row = loc_rows[i];
-        if (row.key.empty()) row.key = en_rows[i].key;
-        if (row.desc.empty()) row.desc = en_rows[i].desc;
+    out.reserve(en_count);
+    for (std::size_t i = 0; i < en_count; ++i) {
+        HelpRowL row = en_rows[i];
+        if (loc_rows != nullptr && i < loc_count) {
+            if (!loc_rows[i].key.empty()) row.key = loc_rows[i].key;
+            if (!loc_rows[i].desc.empty()) row.desc = loc_rows[i].desc;
+        }
         out.push_back(row);
     }
     return out;
@@ -318,6 +337,38 @@ bool is_korean() { return active_tag() == "ko"; }
 std::string_view language_tag() { return active_tag(); }
 
 std::string_view active_tag() { return resolve().tag; }
+
+void set_override_locale(std::string_view tag) {
+    const std::string normalized = normalize_lang(tag);
+    std::lock_guard<std::mutex> lock(g_override_mutex);
+    g_override_locale = normalized;
+}
+
+std::string detect_system_locale() {
+#ifdef _WIN32
+    const LANGID langid = ::GetUserDefaultUILanguage();
+    wchar_t name[LOCALE_NAME_MAX_LENGTH] = {};
+    const LCID lcid = MAKELCID(langid, SORT_DEFAULT);
+    if (::LCIDToLocaleName(lcid, name, LOCALE_NAME_MAX_LENGTH, 0) == 0) return "en";
+    const std::string raw = platform::utf16_to_utf8(name);
+#else
+    const char* env = std::getenv("LC_ALL");
+    if (env == nullptr || *env == '\0') env = std::getenv("LC_MESSAGES");
+    if (env == nullptr || *env == '\0') env = std::getenv("LANG");
+    const std::string raw = (env == nullptr || *env == '\0') ? std::string{} : std::string(env);
+#endif
+    std::string tag = normalize_lang(raw);
+    if (const std::size_t dot = tag.find('.'); dot != std::string::npos) tag.erase(dot);
+    if (tag.empty()) return "en";
+    for (const LocaleCatalog* c : kRegistry) {
+        if (normalize_lang(c->tag) == tag) return std::string(c->tag);
+    }
+    const std::string_view wanted = lang_subtag(tag);
+    for (const LocaleCatalog* c : kRegistry) {
+        if (lang_subtag(normalize_lang(c->tag)) == wanted) return std::string(c->tag);
+    }
+    return "en";
+}
 
 std::string_view tr(Msg id) {
     const CatalogEntry& e = kCatalog[static_cast<std::size_t>(id)];

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vibezoo::platform {
@@ -26,6 +27,17 @@ struct ProcessSpec {
     std::optional<std::string> stdin_data;  // none -> child stdin is the NUL device
     std::size_t max_output_bytes = 4 * 1024 * 1024;  // per-stream cap
     std::uint32_t timeout_ms = 15000;                // wall-clock
+    // Environment handed to the child. Inheritance is off by default: only a
+    // minimal allowlist (PATH, PATHEXT, SystemRoot, ComSpec, TEMP, TMP,
+    // USERPROFILE, HOME, APPDATA, LOCALAPPDATA, ProgramFiles,
+    // ProgramFiles(x86), NUMBER_OF_PROCESSORS, LANG, LC_ALL, TESSDATA_PREFIX,
+    // GOPATH, GOROOT, GOCACHE, NODE_PATH) is copied from the parent, so
+    // EXA_API_KEY, AWS_*, GITHUB_*, OPENAI_*, ANTHROPIC_*, *_TOKEN, *_SECRET
+    // and *_KEY never reach child tools. Set inherit_secrets=true to opt into
+    // the full parent environment; extra_env entries are merged on top of
+    // whichever base is selected.
+    bool inherit_secrets = false;
+    std::vector<std::pair<std::wstring, std::wstring>> extra_env;
 };
 
 struct ProcessResult {

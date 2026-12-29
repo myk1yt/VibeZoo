@@ -28,6 +28,7 @@
 #include "install/templates_embedded.hpp"
 #include "mcp/tool_schemas.hpp"
 #include "platform/crypto_hash.hpp"
+#include "platform/i18n.hpp"
 #include "platform/platform.hpp"
 #include "version.hpp"
 
@@ -87,11 +88,19 @@ ordered_json build_vibezoo_entry(const std::filesystem::path& command_path,
         const auto env_it = existing->find("env");
         if (env_it != existing->end() && env_it->is_object()) old_env = &(*env_it);
     }
-    std::string lang = "en";
+    std::string lang;
     if (old_env != nullptr) {
         const auto lang_it = old_env->find("VIBEZOO_LANG");
         if (lang_it != old_env->end() && lang_it->is_string()) lang = lang_it->get<std::string>();
     }
+    if (lang.empty()) {
+        if (const auto env_lang = platform::getenv_utf8("VIBEZOO_LANG");
+            env_lang && !env_lang->empty()) {
+            lang = *env_lang;
+        }
+    }
+    if (lang.empty()) lang = i18n::detect_system_locale();
+    if (lang.empty()) lang = "en";
     ordered_json env = ordered_json::object();
     env["VIBEZOO_HOME"] = path_to_utf8(platform::vibezoo_home());
     env["VIBEZOO_LANG"] = lang;
@@ -105,12 +114,13 @@ ordered_json build_vibezoo_entry(const std::filesystem::path& command_path,
 
     if (zoo_code_extras) {
         entry["timeout"] = 120;
+        // FIX-001: least-privilege default for NEW entries: only the read-only
+        // code graph tool is auto-approved. Existing non-retired user
+        // additions are preserved on merge; retired names are purged.
         ordered_json always = ordered_json::array();
         std::set<std::string> seen;
-        for (const std::string& name : canonical_tool_names()) {
-            always.push_back(name);
-            seen.insert(name);
-        }
+        always.push_back("vz_code_graph");
+        seen.insert("vz_code_graph");
         if (existing != nullptr) {
             const auto allow_it = existing->find("alwaysAllow");
             if (allow_it != existing->end() && allow_it->is_array()) {
@@ -534,6 +544,16 @@ std::filesystem::path resolve_settings_file(const std::filesystem::path& explici
     }
     const std::vector<std::filesystem::path> dirs = platform::vscode_user_dirs();
     if (dirs.empty()) return {};
+    for (const std::filesystem::path& dir : dirs) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(dir, ec)) return dir / L"mcp_settings.json";
+    }
+    for (const std::filesystem::path& dir : dirs) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(dir.parent_path(), ec)) {
+            return dir / L"mcp_settings.json";
+        }
+    }
     return dirs.front() / L"mcp_settings.json";
 }
 
@@ -598,23 +618,51 @@ std::size_t count_retired_tool_refs(std::string_view text) {
 // Installer driver
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// FIX-066 rollback: restore the previous binary after a failed self-probe.
+// A displaced old binary (rename-aside) is moved back; otherwise the freshly
+// copied target goes to the Recycle Bin.
+bool rollback_installed_binary(const std::filesystem::path& target, bool renamed_aside,
+                               const std::filesystem::path& old_path) {
+    std::error_code ec;
+#ifdef _WIN32
+    if (renamed_aside && !old_path.empty() && std::filesystem::exists(old_path, ec)) {
+        return ::MoveFileExW(platform::path_for_io(old_path).c_str(),
+                             platform::path_for_io(target).c_str(),
+                             MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+#else
+    if (renamed_aside && !old_path.empty() && std::filesystem::exists(old_path, ec)) {
+        std::filesystem::rename(old_path, target, ec);
+        return !ec;
+    }
+#endif
+    return platform::move_to_recycle_bin(target);
+}
+
+}  // namespace
+
 int run_install(const InstallOptions& opts) {
     ToolTargets targets;
     if (!parse_tool_targets(opts.tools, targets)) {
         std::fprintf(stderr, "vibezoo install: unknown --tools value '%s'\n", opts.tools.c_str());
         return 2;
     }
+    const bool explicit_ide_targets = opts.tools != "all";
 
     std::vector<std::string> errors;
 
     // ---- steps 1-7: atomic self-copy + probe ----
     const std::filesystem::path self = running_executable_path();
-    const std::filesystem::path target = resolve_install_target(opts.bin_dir, !opts.dry_run);
+    std::string target_error;
+    const std::filesystem::path target =
+        resolve_install_target(opts.bin_dir, !opts.dry_run, &target_error);
     const std::string self_hash = sha256_file_hex(self);
 
     ordered_json bin = ordered_json::object();
     bin["source"] = self.empty() ? ordered_json(nullptr) : ordered_json(path_to_utf8(self));
-    bin["target"] = ordered_json(path_to_utf8(target));
+    bin["target"] = target.empty() ? ordered_json(nullptr) : ordered_json(path_to_utf8(target));
     bin["sha256"] = self_hash.empty() ? ordered_json(nullptr) : ordered_json(self_hash);
     bin["renamed_aside"] = false;
     bin["old_path"] = nullptr;
@@ -628,7 +676,10 @@ int run_install(const InstallOptions& opts) {
     std::filesystem::path old_path;
     std::vector<LockingProcess> locking;
 
-    if (self.empty() || self_hash.empty()) {
+    if (target.empty()) {
+        bin_status = "error";
+        bin_error = target_error.empty() ? "cannot resolve the install target" : target_error;
+    } else if (self.empty() || self_hash.empty()) {
         bin_status = "error";
         bin_error = "cannot resolve the running executable path";
     } else {
@@ -655,6 +706,41 @@ int run_install(const InstallOptions& opts) {
             }
         }
     }
+
+    // Step 7: hidden `<target> --version --json` self-probe. Runs BEFORE the
+    // PATH registration and every IDE settings write (FIX-066 probe-before-
+    // mutate): on failure the copied binary is rolled back and no settings
+    // are touched.
+    ordered_json probe = ordered_json::object();
+    probe["ok"] = false;
+    probe["status"] = "skipped";
+    probe["version"] = nullptr;
+    probe["tool_count"] = nullptr;
+    probe["error"] = nullptr;
+    bool probe_failed = false;
+    if (!opts.dry_run && bin_status != "error") {
+        const ProbeOutcome outcome = probe_binary(target);
+        probe["ok"] = outcome.ok;
+        probe["status"] = outcome.ok ? "pass" : "fail";
+        if (!outcome.version.empty()) probe["version"] = outcome.version;
+        if (outcome.tool_count > 0) probe["tool_count"] = outcome.tool_count;
+        if (!outcome.ok) {
+            probe["error"] = outcome.error;
+            errors.push_back("probe: " + outcome.error);
+            probe_failed = true;
+            if (bin_status == "installed") {
+                if (rollback_installed_binary(target, renamed_aside, old_path)) {
+                    bin_status = "rolled_back";
+                    bin["renamed_aside"] = false;
+                    renamed_aside = false;
+                } else {
+                    bin_status = "error";
+                    bin_error = "self-probe failed and the copied binary could not be rolled back";
+                }
+            }
+        }
+    }
+
     bin["status"] = bin_status;
     bin["renamed_aside"] = renamed_aside;
     if (!old_path.empty()) bin["old_path"] = path_to_utf8(old_path);
@@ -671,35 +757,21 @@ int run_install(const InstallOptions& opts) {
     }
     bin["locking_processes"] = std::move(lock_arr);
 
+    // A failed binary step or a failed self-probe skips EVERY settings and
+    // PATH mutation (FIX-066).
+    const bool can_mutate = opts.dry_run || (bin_status != "error" && !probe_failed);
+
     // ---- user PATH registration (convenience; never fatal) ----
     std::string path_entry_status = "skipped";
     std::string path_entry_error;
-    if (user_path_entry_applies() && is_canonical_user_bin_dir(target.parent_path())) {
+    if (can_mutate && !target.empty() && user_path_entry_applies() &&
+        is_canonical_user_bin_dir(target.parent_path())) {
         if (opts.dry_run) {
             path_entry_status = "dry-run";
-        } else if (bin_status != "error") {
+        } else {
             const PathEntryOutcome outcome = update_user_path(true);
             path_entry_status = outcome.status;
             path_entry_error = outcome.error;
-        }
-    }
-
-    // Step 7: hidden `<target> --version --json` self-probe.
-    ordered_json probe = ordered_json::object();
-    probe["ok"] = false;
-    probe["status"] = "skipped";
-    probe["version"] = nullptr;
-    probe["tool_count"] = nullptr;
-    probe["error"] = nullptr;
-    if (!opts.dry_run && bin_status != "error") {
-        const ProbeOutcome outcome = probe_binary(target);
-        probe["ok"] = outcome.ok;
-        probe["status"] = outcome.ok ? "pass" : "fail";
-        if (!outcome.version.empty()) probe["version"] = outcome.version;
-        if (outcome.tool_count > 0) probe["tool_count"] = outcome.tool_count;
-        if (!outcome.ok) {
-            probe["error"] = outcome.error;
-            errors.push_back("probe: " + outcome.error);
         }
     }
 
@@ -711,7 +783,7 @@ int run_install(const InstallOptions& opts) {
     mcp["always_allow"] = 0;
     mcp["error"] = nullptr;
     std::string mcp_status = "skipped";
-    if (targets.zoo_code) {
+    if (can_mutate && targets.zoo_code) {
         const std::filesystem::path settings_file = resolve_settings_file(opts.zoo_settings);
         if (settings_file.empty()) {
             mcp["error"] = "no Zoo Code settings directory could be resolved";
@@ -737,7 +809,9 @@ int run_install(const InstallOptions& opts) {
     modes["backup"] = nullptr;
     modes["error"] = nullptr;
     std::string modes_status = "skipped";
-    if (opts.no_modes) {
+    if (!can_mutate) {
+        modes_status = "skipped";
+    } else if (opts.no_modes) {
         modes_status = "disabled";
         modes["status"] = "disabled";
     } else if (targets.zoo_code || !opts.zoo_settings.empty()) {
@@ -764,7 +838,7 @@ int run_install(const InstallOptions& opts) {
     user_cfg["status"] = "skipped";
     user_cfg["error"] = nullptr;
     std::string user_cfg_status = "skipped";
-    {
+    if (can_mutate) {
         const FileOpResult fr = ensure_user_config(opts.dry_run);
         user_cfg_status = fr.status;
         user_cfg["path"] = fr.path;
@@ -782,7 +856,7 @@ int run_install(const InstallOptions& opts) {
     clean["backup"] = nullptr;
     clean["error"] = nullptr;
     std::string clean_status = "skipped";
-    if (!opts.clean_project.empty()) {
+    if (can_mutate && !opts.clean_project.empty()) {
         const FileOpResult fr = clean_project_mcp(opts.clean_project, opts.dry_run);
         clean_status = fr.status;
         clean["path"] = fr.path;
@@ -803,7 +877,8 @@ int run_install(const InstallOptions& opts) {
         entry["path"] = path_to_utf8(file_path);
         entry["status"] = "skipped";
         entry["error"] = nullptr;
-        if (enabled) {
+        const bool was_enabled = enabled && can_mutate;
+        if (was_enabled) {
             std::error_code iec;
             if (require_existing_dir && !std::filesystem::is_directory(file_path.parent_path(), iec)) {
                 entry["error"] = "IDE directory not present";
@@ -813,21 +888,31 @@ int run_install(const InstallOptions& opts) {
                                                                opts.dry_run);
                     entry["status"] = fr.status;
                     if (fr.status == "written") other_written = true;
-                    if (fr.status == "error") entry["error"] = fr.message;
+                    if (fr.status == "error") {
+                        entry["error"] = fr.message;
+                        // Explicit --tools X failures are hard errors; --tools all
+                        // only configures IDEs whose directory already exists.
+                        errors.push_back(std::string("other_targets(") + id + "): " + fr.message);
+                    }
                 } catch (const std::exception& e) {
                     entry["status"] = "error";
                     entry["error"] = e.what();
+                    errors.push_back(std::string("other_targets(") + id + "): " + e.what());
                 }
             }
         }
         others.push_back(std::move(entry));
     };
     add_ide_target("antigravity", targets.antigravity,
-                   home / ".gemini" / "config" / "plugins" / "vibezoo" / "mcp_config.json", false);
+                   home / ".gemini" / "config" / "plugins" / "vibezoo" / "mcp_config.json",
+                   !explicit_ide_targets);
     add_ide_target("claude-code", targets.claude_code,
-                   home / ".claude" / "plugins" / "vibezoo" / ".mcp.json", false);
-    add_ide_target("cursor", targets.cursor, home / ".cursor" / "mcp.json", false);
-    add_ide_target("cline", targets.cline, home / ".cline" / "mcp_settings.json", true);
+                   home / ".claude" / "plugins" / "vibezoo" / ".mcp.json",
+                   !explicit_ide_targets);
+    add_ide_target("cursor", targets.cursor, home / ".cursor" / "mcp.json",
+                   !explicit_ide_targets);
+    add_ide_target("cline", targets.cline, home / ".cline" / "mcp_settings.json",
+                   !explicit_ide_targets);
 
     // ---- overall status ----
     std::string status;
@@ -946,10 +1031,20 @@ int run_uninstall_cli(const std::vector<std::string>& args) {
     bool tools_seen = false;
     for (std::size_t i = 2; i < args.size(); ++i) {
         if (args[i] == "--tools") {
-            if (i + 1 >= args.size() || args[++i] != "zoo-code") {
-                std::fprintf(stderr, "vibezoo uninstall: --tools must be zoo-code\n");
+            if (i + 1 >= args.size()) {
+                std::fprintf(stderr, "vibezoo uninstall: missing value for --tools\n");
                 return 2;
             }
+            const std::string& value = args[++i];
+            ToolTargets probe;
+            if (!parse_tool_targets(value, probe)) {
+                std::fprintf(stderr,
+                             "vibezoo uninstall: invalid --tools value '%s' "
+                             "(expected all|zoo-code|antigravity|claude-code|cursor|cline)\n",
+                             value.c_str());
+                return 2;
+            }
+            opts.tools = value;
             tools_seen = true;
         } else if (args[i] == "--zoo-settings") {
             if (i + 1 >= args.size()) {
@@ -965,7 +1060,9 @@ int run_uninstall_cli(const std::vector<std::string>& args) {
         }
     }
     if (!tools_seen) {
-        std::fprintf(stderr, "vibezoo uninstall: --tools zoo-code is required\n");
+        std::fprintf(stderr,
+                     "vibezoo uninstall: --tools is required "
+                     "(all|zoo-code|antigravity|claude-code|cursor|cline)\n");
         return 2;
     }
     try {
@@ -977,9 +1074,14 @@ int run_uninstall_cli(const std::vector<std::string>& args) {
 }
 
 int run_uninstall(const UninstallOptions& opts) {
-    const std::filesystem::path settings_file = resolve_settings_file(opts.zoo_settings);
+    ToolTargets targets;
+    if (!parse_tool_targets(opts.tools, targets)) {
+        std::fprintf(stderr, "vibezoo uninstall: unknown --tools value '%s'\n",
+                     opts.tools.c_str());
+        return 2;
+    }
     ordered_json mcp = ordered_json::object();
-    mcp["path"] = settings_file.empty() ? ordered_json(nullptr) : ordered_json(path_to_utf8(settings_file));
+    mcp["path"] = nullptr;
     mcp["status"] = "skipped";
     mcp["removed"] = false;
     mcp["backup"] = nullptr;
@@ -1001,33 +1103,81 @@ int run_uninstall(const UninstallOptions& opts) {
             out["error"] = r.message;
         }
     };
-    if (!settings_file.empty()) {
-        const FileOpResult mcp_result = remove_mcp_vibezoo(settings_file, false);
-        apply(mcp_result, mcp, nullptr);
-        const FileOpResult modes_result = remove_vibezoo_modes(settings_file.parent_path() / "custom_modes.yaml");
-        apply(modes_result, modes, "removed");
-        failed = mcp_result.status == "error" || mcp_result.status == "invalid" ||
-                 modes_result.status == "error";
+    if (targets.zoo_code) {
+        const std::filesystem::path settings_file = resolve_settings_file(opts.zoo_settings);
+        mcp["path"] = settings_file.empty() ? ordered_json(nullptr)
+                                            : ordered_json(path_to_utf8(settings_file));
+        if (!settings_file.empty()) {
+            const FileOpResult mcp_result = remove_mcp_vibezoo(settings_file, false);
+            apply(mcp_result, mcp, nullptr);
+            const FileOpResult modes_result =
+                remove_vibezoo_modes(settings_file.parent_path() / "custom_modes.yaml");
+            apply(modes_result, modes, "removed");
+            if (mcp_result.status == "error" || mcp_result.status == "invalid" ||
+                modes_result.status == "error") {
+                failed = true;
+            }
+        }
     }
+
+    // Uninstall is symmetric with install: every IDE target install can
+    // register is removable here too (FIX-066).
+    ordered_json others = ordered_json::array();
+    const std::filesystem::path home = platform::home_dir();
+    auto remove_ide_target = [&](const char* id, bool enabled,
+                                 const std::filesystem::path& file_path) {
+        if (!enabled) return;
+        ordered_json entry = ordered_json::object();
+        entry["id"] = id;
+        entry["path"] = path_to_utf8(file_path);
+        entry["status"] = "skipped";
+        entry["removed"] = false;
+        entry["backup"] = nullptr;
+        entry["error"] = nullptr;
+        const FileOpResult fr = remove_mcp_vibezoo(file_path, false);
+        entry["status"] = fr.status;
+        entry["removed"] = fr.changed;
+        if (!fr.backup.empty()) entry["backup"] = fr.backup;
+        if (fr.status == "error" || fr.status == "invalid") {
+            entry["error"] = fr.message;
+            failed = true;
+        }
+        others.push_back(std::move(entry));
+    };
+    remove_ide_target("antigravity", targets.antigravity,
+                      home / ".gemini" / "config" / "plugins" / "vibezoo" / "mcp_config.json");
+    remove_ide_target("claude-code", targets.claude_code,
+                      home / ".claude" / "plugins" / "vibezoo" / ".mcp.json");
+    remove_ide_target("cursor", targets.cursor, home / ".cursor" / "mcp.json");
+    remove_ide_target("cline", targets.cline, home / ".cline" / "mcp_settings.json");
+
     const bool changed = mcp.value("removed", false) || modes.value("removed", 0) != 0;
+    bool other_changed = false;
+    for (const auto& entry : others) {
+        if (entry.value("removed", false)) other_changed = true;
+    }
     // User PATH cleanup: only when the default bin dir is the canonical
     // %USERPROFILE%\.vibezoo\bin; non-fatal like install.
     std::string path_entry_status = "skipped";
     std::string path_entry_error;
-    if (user_path_entry_applies()) {
+    if (targets.zoo_code && user_path_entry_applies()) {
         const PathEntryOutcome outcome = update_user_path(false);
         path_entry_status = outcome.status;
         path_entry_error = outcome.error;
     }
     const bool path_changed = path_entry_status == "removed";
     const std::string status =
-        failed ? "failed" : (changed || path_changed ? "uninstalled" : "unchanged");
+        failed ? "failed"
+               : (changed || other_changed || path_changed ? "uninstalled" : "unchanged");
     ordered_json report = ordered_json::object();
     report["version"] = VIBEZOO_VERSION;
     report["status"] = status;
-    report["tools"] = ordered_json::array({"zoo-code"});
+    ordered_json tools_json = ordered_json::array();
+    for (const std::string& name : targets.names) tools_json.push_back(name);
+    report["tools"] = std::move(tools_json);
     report["mcp_settings"] = std::move(mcp);
     report["custom_modes"] = std::move(modes);
+    report["other_targets"] = std::move(others);
     report["path_entry"] = path_entry_status;
     report["path_entry_error"] =
         path_entry_error.empty() ? ordered_json(nullptr) : ordered_json(path_entry_error);
@@ -1042,6 +1192,10 @@ int run_uninstall(const UninstallOptions& opts) {
                     string_field(report["custom_modes"], "status").c_str(),
                     string_field(report["custom_modes"], "path").c_str(),
                     integer_field(report["custom_modes"], "removed"));
+        for (const auto& t : report["other_targets"]) {
+            std::printf("  other_targets: %s %s -> %s\n", string_field(t, "id").c_str(),
+                        string_field(t, "status").c_str(), string_field(t, "path").c_str());
+        }
         std::string path_suffix;
         if (path_entry_status == "error") {
             const std::string detail = string_field(report, "path_entry_error");

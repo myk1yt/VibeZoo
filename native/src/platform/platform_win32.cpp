@@ -1,11 +1,13 @@
 // VibeZoo native -- Win32 implementation of the platform OS boundary.
 #include "platform.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <system_error>
 #include <thread>
 
@@ -17,6 +19,8 @@
 
 #include "nlohmann/json.hpp"
 
+#include "platform/crypto_hash.hpp"
+
 #pragma warning(push)
 #pragma warning(disable : 4668)  // stb headers probe undefined macros
 #include "stb/stb_image_write.h"
@@ -25,9 +29,6 @@
 namespace vibezoo::platform {
 
 namespace {
-
-// process-wide monotonic temp-file sequence for atomic_write_text
-std::atomic<std::uint32_t> g_temp_seq{0};
 
 std::wstring widen(const std::filesystem::path& p) { return p.native(); }
 
@@ -143,13 +144,27 @@ std::string path_to_utf8(const std::filesystem::path& path) {
 }
 
 std::filesystem::path path_for_io(const std::filesystem::path& path) {
-    if (path.empty() || path.native().size() <= 240 || path.is_relative()) return path;
-    std::wstring wide = path.native();
-    if (wide.rfind(L"\\\\?\\", 0) == 0 || wide.rfind(L"\\\\.\\", 0) == 0) return path;
-    std::wstring absolute = std::filesystem::absolute(path).native();
-    if (absolute.rfind(L"\\\\?\\", 0) == 0) return std::filesystem::path(absolute);
-    absolute = L"\\\\?\\" + absolute;
-    return std::filesystem::path(absolute);
+    if (path.empty()) return path;
+    std::wstring raw = path.native();
+    std::replace(raw.begin(), raw.end(), L'/', L'\\');
+    if (raw.rfind(L"\\\\?\\", 0) == 0 || raw.rfind(L"\\\\.\\", 0) == 0) {
+        return std::filesystem::path(raw);
+    }
+    std::error_code ec;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, ec);
+    std::wstring wide = (ec ? path : absolute).lexically_normal().native();
+    std::replace(wide.begin(), wide.end(), L'/', L'\\');
+    if (wide.rfind(L"\\\\?\\", 0) == 0 || wide.rfind(L"\\\\.\\", 0) == 0) {
+        return std::filesystem::path(wide);
+    }
+    if (wide.rfind(L"\\\\", 0) == 0) {
+        // UNC \\server\share\... -> \\?\UNC\server\share\...
+        return std::filesystem::path(L"\\\\?\\UNC\\" + wide.substr(2));
+    }
+    if (wide.size() >= 240) {
+        return std::filesystem::path(L"\\\\?\\" + wide);
+    }
+    return std::filesystem::path(wide);
 }
 
 std::string last_os_error_text() {
@@ -263,60 +278,86 @@ std::optional<std::wstring> short_path_name(const std::filesystem::path& p) {
 }
 
 // ---------------------------------------------------------------------------
+namespace {
+
+bool write_all(HANDLE h, std::string_view contents) {
+    const char* data = contents.data();
+    std::size_t remaining = contents.size();
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 1u << 30));
+        DWORD written = 0;
+        if (::WriteFile(h, data, chunk, &written, nullptr) == 0 || written == 0) return false;
+        data += written;
+        remaining -= written;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool atomic_write_text(const std::filesystem::path& target, std::string_view contents) {
     std::error_code ec;
     const auto parent = target.parent_path();
     if (!parent.empty()) std::filesystem::create_directories(path_for_io(parent), ec);
 
     const auto pid = ::GetCurrentProcessId();
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        const auto seq = static_cast<unsigned long>(g_temp_seq.fetch_add(1) + 1);
-        const auto tmp = path_for_io(target.parent_path() /
-                         (target.filename().wstring() + L".tmp." + std::to_wstring(pid) + L"." +
-                          std::to_wstring(seq)));
+    const std::filesystem::path io_target = path_for_io(target);
+    DWORD last_error = ERROR_ACCESS_DENIED;
+    constexpr int kBackoffMs[6] = {10, 20, 40, 80, 160, 320};
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        // Unpredictable sibling temp name; CREATE_NEW + OPEN_REPARSE_POINT
+        // refuses to follow a pre-planted symlink/reparse point.
+        const std::string hex = crypto::random_hex8();
+        std::wstring tmp_name =
+            target.filename().wstring() + L".tmp." + std::to_wstring(pid) + L".";
+        tmp_name.append(hex.begin(), hex.end());
+        const std::filesystem::path tmp = path_for_io(target.parent_path() / tmp_name);
 
-        // write temp file
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                std::error_code del_ec;
-                std::filesystem::remove(tmp, del_ec);
-                return false;
+        HANDLE h = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+                last_error = err;
+                continue;  // name collision: retry with a fresh random suffix
             }
-            ofs.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-            ofs.flush();
-            if (!ofs) {
-                ofs.close();
-                std::error_code del_ec;
-                std::filesystem::remove(tmp, del_ec);
-                return false;
-            }
+            ::SetLastError(err);
+            return false;
         }
-        // flush to disk best-effort
-        if (HANDLE h = ::CreateFileW(path_for_io(tmp).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                     FILE_ATTRIBUTE_NORMAL, nullptr);
-            h != INVALID_HANDLE_VALUE) {
-            ::FlushFileBuffers(h);
+        const bool wrote = write_all(h, contents) && ::FlushFileBuffers(h) != 0;
+        if (!wrote) {
+            const DWORD err = ::GetLastError();
             ::CloseHandle(h);
+            ::DeleteFileW(tmp.c_str());
+            ::SetLastError(err);
+            return false;
         }
+        ::CloseHandle(h);
 
-        if (::MoveFileExW(path_for_io(tmp).c_str(), path_for_io(target).c_str(),
-                          MOVEFILE_REPLACE_EXISTING) != 0) {
+        if (::MoveFileExW(tmp.c_str(), io_target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
             return true;
         }
-        const DWORD err = ::GetLastError();
-        std::error_code del_ec;
-        std::filesystem::remove(tmp, del_ec);
-        if (!is_lock_error(err)) return false;
+        // Capture the rename error before cleanup so last_os_error_text()
+        // reports the real code instead of whatever DeleteFileW sets.
+        const DWORD move_err = ::GetLastError();
+        ::DeleteFileW(tmp.c_str());
+        last_error = move_err;
+        if (!is_lock_error(move_err)) {
+            ::SetLastError(move_err);
+            return false;
+        }
         // 10/20/40/80/160/320 ms backoff on OneDrive-style lock errors
-        constexpr int kBackoffMs[6] = {10, 20, 40, 80, 160, 320};
-        std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[attempt]));
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(kBackoffMs[attempt < 6 ? attempt : 5]));
     }
+    ::SetLastError(last_error);
     return false;
 }
 
 std::optional<std::string> read_file_text(const std::filesystem::path& p, std::size_t max_bytes) {
-    auto bytes = read_file_bytes(p, max_bytes + 3);  // tolerate a UTF-8 BOM within the cap
+    constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
+    const std::size_t read_cap = max_bytes > kMaxSize - 3 ? kMaxSize : max_bytes + 3;
+    auto bytes = read_file_bytes(p, read_cap);  // tolerate a UTF-8 BOM within the cap
     if (!bytes) return std::nullopt;
     std::string text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
     if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
@@ -330,8 +371,9 @@ std::optional<std::string> read_file_text(const std::filesystem::path& p, std::s
 
 std::optional<std::vector<std::uint8_t>> read_file_bytes(const std::filesystem::path& p,
                                                          std::size_t max_bytes) {
-    HANDLE h = ::CreateFileW(path_for_io(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = ::CreateFileW(path_for_io(p).c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return std::nullopt;
 
     // Size comes from the opened handle (no path-level stat race).
@@ -428,7 +470,21 @@ std::optional<std::string> read_credential_exa_key() {
 }
 
 bool move_to_recycle_bin(const std::filesystem::path& p) {
-    const std::wstring wide = widen(path_for_io(p));
+    if (p.empty()) return false;
+    // SHFileOperationW rejects the \\?\ extended prefix. Undo it, normalize to
+    // a plain absolute path with backslashes, and double-NUL terminate.
+    std::wstring wide = p.native();
+    std::replace(wide.begin(), wide.end(), L'/', L'\\');
+    if (wide.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        wide = L"\\\\" + wide.substr(8);
+    } else if (wide.rfind(L"\\\\?\\", 0) == 0 || wide.rfind(L"\\\\.\\", 0) == 0) {
+        wide = wide.substr(4);
+    }
+    std::error_code ec;
+    const std::filesystem::path abs =
+        std::filesystem::absolute(std::filesystem::path(wide), ec);
+    wide = (ec ? std::filesystem::path(wide) : abs).lexically_normal().native();
+
     std::wstring with_nul = wide;
     with_nul.push_back(L'\0');  // double-NUL terminated list
 
@@ -436,7 +492,8 @@ bool move_to_recycle_bin(const std::filesystem::path& p) {
     op.wFunc = FO_DELETE;
     op.pFrom = with_nul.c_str();
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-    return ::SHFileOperationW(&op) == 0;
+    if (::SHFileOperationW(&op) != 0) return false;
+    return op.fAnyOperationsAborted == FALSE;
 }
 
 // ---------------------------------------------------------------------------
@@ -458,41 +515,54 @@ bool capture_screen_png(std::vector<std::uint8_t>& out_png) {
     const int vh = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
     if (vw <= 0 || vh <= 0) return false;
 
-    HDC screen_dc = ::CreateDCW(L"DISPLAY", nullptr, nullptr, nullptr);
-    if (screen_dc == nullptr) return false;
-
-    bool ok = false;
-    HDC mem_dc = ::CreateCompatibleDC(screen_dc);
-    HBITMAP bmp = ::CreateCompatibleBitmap(screen_dc, vw, vh);
-    if (mem_dc != nullptr && bmp != nullptr) {
-        const HGDIOBJ old = ::SelectObject(mem_dc, bmp);
-        if (::BitBlt(mem_dc, 0, 0, vw, vh, screen_dc, vx, vy, SRCCOPY) != 0) {
-            BITMAPINFO bmi{};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = vw;
-            bmi.bmiHeader.biHeight = -vh;  // top-down
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            std::vector<std::uint8_t> rgba(static_cast<std::size_t>(vw) *
-                                           static_cast<std::size_t>(vh) * 4u);
-            if (::GetDIBits(screen_dc, bmp, 0, static_cast<UINT>(vh), rgba.data(), &bmi,
-                            DIB_RGB_COLORS) != 0) {
-                // BGRA (DIB) -> RGBA (stb)
-                for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
-                    std::swap(rgba[i], rgba[i + 2]);
-                }
-                ok = stbi_write_png_to_func(&png_write_cb, &out_png, vw, vh, 4, rgba.data(),
-                                            vw * 4) != 0;
-            }
+    // RAII guards keep GDI handles leak-free even when vector allocation throws.
+    struct DcGuard {
+        HDC h = nullptr;
+        ~DcGuard() {
+            if (h != nullptr) ::DeleteDC(h);
         }
-        ::SelectObject(mem_dc, old);
+    };
+    struct BitmapGuard {
+        HBITMAP h = nullptr;
+        ~BitmapGuard() {
+            if (h != nullptr) ::DeleteObject(h);
+        }
+    };
+
+    DcGuard screen{::CreateDCW(L"DISPLAY", nullptr, nullptr, nullptr)};
+    if (screen.h == nullptr) return false;
+    DcGuard mem{::CreateCompatibleDC(screen.h)};
+    BitmapGuard bmp{::CreateCompatibleBitmap(screen.h, vw, vh)};
+    if (mem.h == nullptr || bmp.h == nullptr) return false;
+
+    const HGDIOBJ old = ::SelectObject(mem.h, bmp.h);
+    if (old == nullptr || old == HGDI_ERROR) return false;
+    const BOOL blt = ::BitBlt(mem.h, 0, 0, vw, vh, screen.h, vx, vy, SRCCOPY | CAPTUREBLT);
+    // GetDIBits requires the bitmap NOT to be selected into any DC.
+    ::SelectObject(mem.h, old);
+    if (blt == 0) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = vw;
+    bmi.bmiHeader.biHeight = -vh;  // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(vw) *
+                                   static_cast<std::size_t>(vh) * 4u);
+    if (::GetDIBits(screen.h, bmp.h, 0, static_cast<UINT>(vh), rgba.data(), &bmi,
+                    DIB_RGB_COLORS) == 0) {
+        return false;
     }
-    if (bmp != nullptr) ::DeleteObject(bmp);
-    if (mem_dc != nullptr) ::DeleteDC(mem_dc);
-    ::DeleteDC(screen_dc);
-    return ok;
+    // BGRA (DIB) -> RGBA (stb); the DIB alpha byte is undefined (often 0x00),
+    // so force every pixel opaque.
+    for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        std::swap(rgba[i], rgba[i + 2]);
+        rgba[i + 3] = 0xFF;
+    }
+    return stbi_write_png_to_func(&png_write_cb, &out_png, vw, vh, 4, rgba.data(), vw * 4) != 0;
 }
 
 // ---------------------------------------------------------------------------

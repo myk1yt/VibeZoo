@@ -218,6 +218,7 @@ set(VIBEZOO_SOURCES
   src/main.cpp
   src/settings.cpp
   src/platform/platform_doctor.cpp
+  src/platform/debug_log.cpp
   src/platform/crypto_hash.cpp
   src/platform/process.cpp
   src/platform/i18n.cpp
@@ -351,7 +352,9 @@ endif()
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8 /fp:precise /Zc:__cplusplus /Zc:preprocessor /EHsc)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-  # Whole-program optimization shrinks the static binary well below the 6.5 MiB budget
+  # Whole-program optimization (LTCG + OPT:REF/ICF) shrinks the static binary
+  # to ~10.14 MiB with 7 Tree-sitter grammars, 20 locale catalogs, and the
+  # vendored vision/HTTP stacks linked in (FIX-087 budget note).
   add_compile_options($<$<CONFIG:Release>:/GL>)
   add_link_options($<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 else()

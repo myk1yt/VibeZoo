@@ -1,4 +1,4 @@
-// VibeZoo native -- streaming HTML to Markdown converter (blueprint §5.5 #5).
+// VibeZoo native -- HTML to Markdown conversion and text extraction.
 #pragma once
 
 #include <cstddef>
@@ -7,10 +7,11 @@
 
 namespace vibezoo::web {
 
-// Linear-time state-machine tokenizer (zero regex). Drops script/style/noscript/
-// svg/nav/footer/aside/head subtrees and converts headings, lists, links, inline
-// code, pre blocks and tables into Markdown, truncated at max_length bytes.
-std::string html_to_markdown(std::string_view html, std::size_t max_length = 50000);
+// Converts HTML to Markdown with linear-time tag and entity scanning. Script,
+// style, and other non-content subtrees are omitted. Output is limited to
+// max_length bytes and out_truncated reports whether content was omitted.
+std::string html_to_markdown(std::string_view html, std::size_t max_length = 50000,
+                             bool* out_truncated = nullptr);
 
 // Removes tags and decodes entities; collapses whitespace to single spaces.
 std::string strip_html_tags(std::string_view html);

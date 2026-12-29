@@ -6,12 +6,14 @@
 #include <cctype>
 #include <cmath>
 #include <ctime>
+#include <limits>
 #include <sstream>
 
 #include "platform/crypto_hash.hpp"
 #include "platform/platform.hpp"
 
 #include "mcp/mcp_stdio.hpp"
+#include "storage/error_registry.hpp"
 
 namespace vibezoo::storage::ipc {
 
@@ -19,6 +21,16 @@ namespace {
 
 std::filesystem::path home_file(std::wstring_view name) {
     return platform::home_dir() / name;
+}
+
+// Tolerant string getter: a missing key or a non-string value (null, number,
+// object) yields the default instead of throwing json::type_error.
+std::string json_string_or(const ordered_json& j, const char* key,
+                           std::string_view fallback = {}) {
+    if (!j.is_object()) return std::string(fallback);
+    const auto it = j.find(key);
+    if (it != j.end() && it->is_string()) return it->get<std::string>();
+    return std::string(fallback);
 }
 
 // Per-workspace IPC directory. The key must match the extension's
@@ -50,8 +62,8 @@ ordered_json upload_to_json(const UploadRecord& u) {
 UploadRecord upload_from_json(const ordered_json& j) {
     UploadRecord u;
     if (!j.is_object()) return u;
-    u.file_path = j.value("file_path", "");
-    u.file_name = j.value("file_name", "");
+    u.file_path = json_string_or(j, "file_path");
+    u.file_name = json_string_or(j, "file_name");
     if (const auto it = j.find("size"); it != j.end() && it->is_number()) {
         u.size = it->get<std::int64_t>();
     }
@@ -110,12 +122,26 @@ std::int64_t parse_fraction_ms(const std::string& s, std::size_t pos) {
 
 std::int64_t coerce_timestamp_ms(const ordered_json& j) {
     if (j.is_number_integer() || j.is_number_unsigned()) {
-        const std::int64_t v = j.get<std::int64_t>();
+        std::int64_t v = 0;
+        if (j.is_number_unsigned()) {
+            const auto u = j.get<std::uint64_t>();
+            v = u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                    ? std::numeric_limits<std::int64_t>::max()
+                    : static_cast<std::int64_t>(u);
+        } else {
+            v = j.get<std::int64_t>();
+        }
         if (v > 0 && v < 100000000000LL) return v * 1000;  // legacy epoch-seconds
         return v;
     }
     if (j.is_number_float()) {
         const double d = j.get<double>();
+        if (!std::isfinite(d)) return 0;
+        // [INT64_MIN, INT64_MAX] as doubles: INT64_MAX rounds up to 2^63, so
+        // the upper bound must be exclusive.
+        constexpr double kMinInt64 = -9223372036854775808.0;
+        constexpr double kMaxInt64Exclusive = 9223372036854775808.0;
+        if (d < kMinInt64 || d >= kMaxInt64Exclusive) return 0;
         // Float epoch-seconds (< 1e11) carry a fractional part; keep the
         // fraction as milliseconds instead of truncating to integer seconds.
         if (d > 0.0 && d < 1.0e11) {
@@ -286,7 +312,7 @@ std::optional<DzSession> read_dz_session(const std::string& workspace_root) {
     if (const auto it = j->find("started_at"); it != j->end()) {
         s.started_at = coerce_timestamp_ms(*it);
     }
-    s.action = j->value("action", "dropzone_open");
+    s.action = json_string_or(*j, "action", "dropzone_open");
     if (const auto it = j->find("last_upload"); it != j->end() && it->is_object()) {
         s.last_upload = upload_from_json(*it);
     }
@@ -304,7 +330,7 @@ std::optional<UploadRecord> read_latest_upload(const std::string& workspace_root
 
 // ---------------------------------------------------------------------------
 std::filesystem::path error_registry_path() {
-    return platform::home_dir() / L".vibezoo-errors" / L"registry.json";
+    return ErrorRegistry::instance().registry_path();
 }
 
 }  // namespace vibezoo::storage::ipc

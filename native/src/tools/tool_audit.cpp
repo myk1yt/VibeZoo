@@ -749,11 +749,7 @@ bool git_available(std::wstring& git_path) {
 
 platform::ProcessSpec git_spec(const std::wstring& git, const fs::path& root,
                                std::vector<std::wstring> args) {
-    platform::ProcessSpec spec;
-    spec.command = git;
-    spec.args = std::move(args);
-    spec.cwd = root.wstring();
-    return spec;
+    return make_hardened_git_spec(git, root, std::move(args));
 }
 
 struct Hunk {

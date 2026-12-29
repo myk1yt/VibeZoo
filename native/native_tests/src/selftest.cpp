@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include "harness.hpp"
+#include "platform/platform.hpp"
 #include "version.hpp"
 
 namespace {
@@ -354,18 +355,13 @@ int main() {
                 VZ_CHECK_MSG(entry["args"].is_array() && entry["args"].size() == 1 &&
                                  entry["args"][0] == "serve-stdio",
                              "entry.args == [serve-stdio]");
+                // FIX-001: fresh installs auto-approve ONLY the read-only
+                // vz_code_graph tool.
                 const json& allow = entry["alwaysAllow"];
-                VZ_CHECK_MSG(allow.is_array() && allow.size() == 6,
-                             "alwaysAllow has 6 entries");
-                if (allow.is_array() && allow.size() == 6) {
-                    for (const char* name : kExpectedNames) {
-                        const bool found =
-                            std::any_of(allow.begin(), allow.end(), [&](const json& a) {
-                                return a.is_string() && a.get<std::string>() == name;
-                            });
-                        VZ_CHECK_MSG(found, std::string("alwaysAllow contains ") + name);
-                    }
-                }
+                VZ_CHECK_MSG(allow.is_array() && allow.size() == 1 &&
+                                 allow[0].is_string() &&
+                                 allow[0].get<std::string>() == "vz_code_graph",
+                             "fresh install alwaysAllow == [\"vz_code_graph\"]");
                 for (const char* legacy : {"url", "type", "transport", "headers", "oauth"}) {
                     VZ_CHECK_MSG(entry.find(legacy) == entry.end(),
                                  std::string("no legacy key ") + legacy);
@@ -415,7 +411,7 @@ int main() {
                          "doctor version == " VIBEZOO_VERSION);
             VZ_CHECK_MSG(j.value("tool_count", 0) == 6, "doctor tool_count == 6");
             const json& checks = j["checks"];
-            VZ_CHECK_MSG(checks.is_array() && checks.size() == 8, "doctor has 8 checks");
+            VZ_CHECK_MSG(checks.is_array() && checks.size() == 9, "doctor has 9 checks");
             bool any_fail = false;
             for (const auto& c : checks) {
                 if (c.value("status", "") == "fail") {
@@ -464,6 +460,93 @@ int main() {
         VZ_CHECK_MSG(again.exit_code == 0, "second uninstall exit 0");
         const json second = json::parse(again.out, nullptr, false);
         VZ_CHECK_MSG(second.value("status", "") == "unchanged", "uninstall is idempotent");
+    }
+
+    // ---- N12: --lang override + --version/serve-stdio arg rejection -------
+    {
+        const vztest::RunResult help_ko =
+            vztest::run_exe(exe, {L"--help", L"--lang", L"ko"}, td.path());
+        VZ_CHECK_MSG(help_ko.exit_code == 0, "N12 --help --lang ko exit 0");
+        VZ_CHECK_MSG(help_ko.out.find("사용법") != std::string::npos,
+                     "N12 --help --lang ko renders Korean");
+        const vztest::RunResult lang_eq =
+            vztest::run_exe(exe, {L"--help", L"--lang=ko"}, td.path());
+        VZ_CHECK_MSG(lang_eq.exit_code == 0 && lang_eq.out.find("사용법") != std::string::npos,
+                     "N12 --lang=ko form works");
+        const vztest::RunResult doctor_ko =
+            vztest::run_exe(exe, {L"doctor", L"--lang", L"ko"}, td.path());
+        VZ_CHECK_MSG(doctor_ko.exit_code == 0,
+                     "N12 doctor --lang ko exit 0 (got " +
+                         std::to_string(doctor_ko.exit_code) + "): " + doctor_ko.err);
+        VZ_CHECK_MSG(doctor_ko.err.find("unknown argument") == std::string::npos,
+                     "N12 --lang stripped before doctor parsing");
+        VZ_CHECK_MSG(doctor_ko.out.find("전체 상태") != std::string::npos,
+                     "N12 doctor --lang ko renders Korean header");
+        const vztest::RunResult bad_after_version =
+            vztest::run_exe(exe, {L"--version", L"--bogus"}, td.path());
+        VZ_CHECK_MSG(bad_after_version.exit_code == 2,
+                     "N12 unknown arg after --version exits 2");
+        const vztest::RunResult bad_after_stdio =
+            vztest::run_exe(exe, {L"serve-stdio", L"--bogus"}, td.path());
+        VZ_CHECK_MSG(bad_after_stdio.exit_code == 2,
+                     "N12 unknown arg after serve-stdio exits 2");
+        const vztest::RunResult version_json =
+            vztest::run_exe(exe, {L"--version", L"--json"}, td.path());
+        const json vj = json::parse(version_json.out, nullptr, false);
+        VZ_CHECK_MSG(version_json.exit_code == 0 && !vj.is_discarded() &&
+                         vj.value("toolCount", 0) == 6,
+                     "N12 --version --json toolCount from kToolCount");
+    }
+
+    // ---- N12: VIBEZOO_DEBUG=1 JSONL logger writes no stdout/stderr ---------
+    {
+        const std::filesystem::path dbg_home = td.sub("debug_home");
+        vztest::EnvOverrides env = {
+            {L"VIBEZOO_HOME", dbg_home.wstring()},
+            {L"VIBEZOO_DEBUG", L"1"},
+        };
+        std::string spawn_error;
+        auto session = vztest::ChildSession::spawn(exe, {L"serve-stdio"}, td.path(), env,
+                                                   &spawn_error);
+        VZ_CHECK_MSG(session != nullptr, "N12 spawn debug serve-stdio: " + spawn_error);
+        if (session) {
+            std::string init_error;
+            VZ_CHECK_MSG(vztest::do_initialize(*session, 1, &init_error),
+                         "N12 debug session initialize");
+            const vztest::RpcReply tools = vztest::rpc_roundtrip(
+                *session, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/list"},
+                           {"params", json::object()}});
+            VZ_CHECK_MSG(tools.ok, "N12 debug session tools/list reply");
+            session->close_stdin();
+            long long code = -1;
+            VZ_CHECK_MSG(session->wait_exit(5000, &code) && code == 0,
+                         "N12 debug session exits 0");
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            VZ_CHECK_MSG(session->stderr_text().empty(),
+                         "N12 VIBEZOO_DEBUG writes 0 stderr pollution");
+            const auto log_text =
+                vibezoo::platform::read_file_text(dbg_home / "logs" / "mcp.jsonl", 1024 * 1024);
+            VZ_CHECK_MSG(log_text.has_value(), "N12 debug log file written");
+            if (log_text) {
+                int lines = 0;
+                std::size_t start = 0;
+                bool all_valid = true;
+                while (start < log_text->size()) {
+                    const std::size_t nl = log_text->find('\n', start);
+                    const std::string line = log_text->substr(
+                        start, nl == std::string::npos ? std::string::npos : nl - start);
+                    if (!line.empty()) {
+                        ++lines;
+                        if (json::parse(line, nullptr, false).is_discarded()) all_valid = false;
+                    }
+                    if (nl == std::string::npos) break;
+                    start = nl + 1;
+                }
+                VZ_CHECK_MSG(lines >= 2 && all_valid,
+                             "N12 debug log has >= 2 valid JSONL lines (got " +
+                                 std::to_string(lines) + ")");
+            }
+        }
     }
 
     return vztest::report("tier0_selftest");

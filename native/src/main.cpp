@@ -2,7 +2,9 @@
 #include "version.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -10,6 +12,11 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "ast/ast_engine.hpp"
 #include "cli/cli_helpers.hpp"
 #include "cli/config.hpp"
 #include "cli/doctor.hpp"
@@ -36,6 +43,57 @@ std::vector<std::string> to_utf8_args(int argc, char** argv) {
     args.reserve(static_cast<std::size_t>(argc));
     for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
     return args;
+}
+
+#ifdef _WIN32
+// FIX-085: graceful CTRL_C/CTRL_CLOSE handling. The stdio server has no
+// persistent state to unwind (stdout is flushed per response), so an
+// immediate exit 0 leaves no torn frames or stray stderr bytes.
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            std::fflush(nullptr);
+            std::_Exit(0);
+        default:
+            return FALSE;
+    }
+}
+#endif
+
+// FIX-069: global `--lang <tag>` / `--lang=<tag>` preprocessing. The flag is
+// accepted in any position after argv[0] and stripped before subcommand
+// parsing, so `vibezoo --help --lang ko` and `vibezoo doctor --lang ko` work.
+bool extract_lang_flag(std::vector<std::string>& args) {
+    bool ok = true;
+    std::vector<std::string> kept;
+    kept.reserve(args.size());
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& arg = args[i];
+        if (i > 0 && arg == "--lang") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                ok = false;
+                break;
+            }
+            vibezoo::i18n::set_override_locale(args[i + 1]);
+            ++i;
+            continue;
+        }
+        if (i > 0 && arg.rfind("--lang=", 0) == 0) {
+            const std::string tag = arg.substr(7);
+            if (tag.empty()) {
+                ok = false;
+                break;
+            }
+            vibezoo::i18n::set_override_locale(tag);
+            continue;
+        }
+        kept.push_back(arg);
+    }
+    if (ok) args.swap(kept);
+    return ok;
 }
 
 void print_help(std::FILE* stream, std::string_view command) {
@@ -67,13 +125,27 @@ bool is_help_page_command(std::string_view cmd) {
 #ifdef _WIN32
 int wmain(int argc, wchar_t** wargv) {
     vibezoo::platform::prepare_standard_streams();  // blueprint §3.1: VERY FIRST
-    const std::vector<std::string> args = to_utf8_args(argc, wargv);
+    ::SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    std::vector<std::string> args = to_utf8_args(argc, wargv);
 #else
 int main(int argc, char** argv) {
     vibezoo::platform::prepare_standard_streams();
-    const std::vector<std::string> args = to_utf8_args(argc, argv);
+    std::vector<std::string> args = to_utf8_args(argc, argv);
 #endif
     using namespace vibezoo;
+
+    // Fail fast when the vendored Tree-sitter grammar ABI does not match the
+    // runtime; this throws a clear diagnostic instead of crashing mid-parse.
+    try {
+        ast::AstEngine::instance().assert_grammars_compatible();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vibezoo: %s\n", e.what());
+        return 1;
+    }
+
+    if (!extract_lang_flag(args)) {
+        return print_usage_line();
+    }
 
     if (args.size() < 2) {
         print_help(stderr, "");  // bare invocation: full help on stderr, exit 2
@@ -92,12 +164,20 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "--version") {
-        const bool json = args.size() >= 3 && args[2] == "--json";
+        bool json = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--json") {
+                json = true;
+            } else {
+                std::fprintf(stderr, "vibezoo: unknown argument '%s'\n", args[i].c_str());
+                return 2;
+            }
+        }
         if (json) {
             std::printf(
                 "{\"name\":\"vibezoo\",\"version\":\"%s\",\"protocolVersion\":"
-                "\"2025-06-18\",\"toolCount\":6}\n",
-                VIBEZOO_VERSION);
+                "\"2025-06-18\",\"toolCount\":%d}\n",
+                VIBEZOO_VERSION, static_cast<int>(mcp::kToolCount));
         } else {
             std::printf("vibezoo %s\n", VIBEZOO_VERSION);
         }
@@ -105,6 +185,11 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "serve-stdio") {
+        if (args.size() > 2) {
+            std::fprintf(stderr, "vibezoo serve-stdio: unknown argument '%s'\n",
+                         args[2].c_str());
+            return 2;
+        }
         // ZC-1(c): process-wide Job Object (kill-on-close) before any child.
         platform::register_process_job();
 

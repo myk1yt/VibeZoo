@@ -227,6 +227,13 @@ std::string uuid4() {
     return out;
 }
 
-std::string random_hex8() { return hex_encode(std::string_view(uuid4())).substr(0, 8); }
+std::string random_hex8() {
+    const std::uint64_t r = random_u64();
+    std::array<std::uint8_t, 4> bytes{};
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<std::uint8_t>((r >> (i * 8u)) & 0xFFu);
+    }
+    return hex_encode(bytes.data(), bytes.size());
+}
 
 }  // namespace vibezoo::crypto

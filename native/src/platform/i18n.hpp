@@ -14,10 +14,18 @@ enum class Msg {
     CliNotImplemented,  // "subcommand X is not yet implemented in this build"
 };
 
-// Active language resolved from VIBEZOO_LANG.
+// Active language resolved from VIBEZOO_LANG (or a --lang CLI override).
 bool is_korean();
 std::string_view language_tag();  // resolved tag ("en", "ko", ... once added)
 std::string_view active_tag();    // resolved BCP-47 tag, "en" when unmatched
+
+// Global `--lang <tag>` override set by main() before subcommand parsing.
+// Stored normalized; an empty tag clears the override.
+void set_override_locale(std::string_view tag);
+
+// OS UI locale mapped to a supported catalog tag ("ko", "ja", ...); returns
+// "en" when the OS locale is unsupported or cannot be read.
+std::string detect_system_locale();
 
 std::string_view tr(Msg id);
 

@@ -162,7 +162,13 @@ async function main() {
     env: process.env,
     stderr: "pipe",
   });
-  const client = new Client({ name: "verify-zoocode-e2e", version: "0.17.0" });
+  // FIX-006 DoD: strict-capabilities client. Without capabilities.tools in
+  // the initialize result, connect()/listTools() throws before any assertion
+  // below can run -- this is the hard gate for strict MCP SDK clients.
+  const client = new Client(
+    { name: "verify-zoocode-e2e", version: "0.17.0" },
+    { enforceStrictCapabilities: true }
+  );
 
   const connectStart = Date.now();
   await client.connect(transport);
@@ -170,13 +176,40 @@ async function main() {
   if (connectMs >= 500) fail(`connect took ${connectMs} ms (must be < 500 ms)`);
   console.log(`[verify_zoocode_e2e] connect ${connectMs} ms`);
 
+  // FIX-006: the initialize result must declare capabilities.tools (and the
+  // prompts/resources the server actually answers).
+  const caps = client.getServerCapabilities();
+  if (!caps || typeof caps !== "object") {
+    fail(`initialize result.capabilities missing: ${JSON.stringify(caps)}`);
+  }
+  if (!("tools" in caps)) {
+    fail(`initialize result.capabilities.tools missing: ${JSON.stringify(caps)}`);
+  }
+  if (!("prompts" in caps)) {
+    fail(`initialize result.capabilities.prompts missing: ${JSON.stringify(caps)}`);
+  }
+  if (!("resources" in caps)) {
+    fail(`initialize result.capabilities.resources missing: ${JSON.stringify(caps)}`);
+  }
+  console.log("[verify_zoocode_e2e] initialize capabilities.tools/prompts/resources present");
+
   const instructions = client.getInstructions();
   if (typeof instructions !== "string" || instructions.trim().length === 0) {
     fail("getInstructions() is empty");
   }
 
-  const { tools } = await client.listTools();
-  if (tools.length !== 6) fail(`listTools returned ${tools.length} tools (expected 6)`);
+  // Hard assertion: with enforceStrictCapabilities this throws
+  // "Server does not support tools (required for tools/list)" if the
+  // capability is absent; the length check below is not optional either.
+  let tools;
+  try {
+    ({ tools } = await client.listTools());
+  } catch (err) {
+    fail(`listTools() failed under enforceStrictCapabilities: ${err && err.message}`);
+  }
+  if (!Array.isArray(tools) || tools.length !== 6) {
+    fail(`listTools returned ${tools && tools.length} tools (expected 6)`);
+  }
   const names = new Set(tools.map((t) => t.name));
   if (names.size !== 6 || [...EXPECTED].some((n) => !names.has(n))) {
     fail(`tool names mismatch: ${[...names].join(", ")}`);

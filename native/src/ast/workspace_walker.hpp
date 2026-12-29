@@ -30,4 +30,9 @@ bool matches_file_patterns(const std::filesystem::path& root,
 std::string relative_display(const std::filesystem::path& root,
                              const std::filesystem::path& path);
 
+// Windows reparse tag predicate: true only for traversal reparse points
+// (IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT). Cloud placeholders
+// (OneDrive Files On-Demand), ProjFS etc. return false.
+bool is_traversal_reparse_tag(std::uint32_t tag) noexcept;
+
 }  // namespace vibezoo::ast

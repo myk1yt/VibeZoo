@@ -52,10 +52,30 @@ RegPathValue read_environment_path(HKEY key) {
         out.error = ERROR_INVALID_DATA;
         return out;
     }
-    std::wstring buffer(static_cast<std::size_t>(size) / sizeof(wchar_t), L'\0');
-    DWORD read_size = size;
-    rc = ::RegQueryValueExW(key, L"Path", nullptr, &type,
-                            reinterpret_cast<LPBYTE>(buffer.data()), &read_size);
+    // FIX-064: the value can grow between the size query and the read (another
+    // process expanding HKCU\Environment\Path); reallocate and retry up to 4x.
+    std::wstring buffer;
+    DWORD read_size = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        buffer.assign(static_cast<std::size_t>(size) / sizeof(wchar_t), L'\0');
+        read_size = size;
+        rc = ::RegQueryValueExW(key, L"Path", nullptr, &type,
+                                reinterpret_cast<LPBYTE>(buffer.data()), &read_size);
+        if (rc == ERROR_MORE_DATA) {
+            if (read_size < size) {
+                DWORD requery = 0;
+                const LONG qrc = ::RegQueryValueExW(key, L"Path", nullptr, nullptr, nullptr, &requery);
+                if (qrc == ERROR_SUCCESS && requery > read_size) read_size = requery;
+            }
+            if (read_size % sizeof(wchar_t) != 0) {
+                out.error = ERROR_INVALID_DATA;
+                return out;
+            }
+            size = read_size;
+            continue;
+        }
+        break;
+    }
     if (rc != ERROR_SUCCESS) {
         out.error = static_cast<DWORD>(rc);
         return out;

@@ -1228,10 +1228,11 @@ mcp::ToolResult run_fetch(const json& args) {
             md += md_code_block("json", truncate_utf8(formatted, max_len)) + "\n";
         }
     } else if (is_html) {
-        std::string markdown = web::html_to_markdown(response.body, max_len);
+        bool truncated = false;
+        std::string markdown = web::html_to_markdown(response.body, max_len, &truncated);
         if (markdown.empty()) markdown = "(no readable text content extracted)";
         md += markdown + "\n";
-        if (markdown.size() >= max_len) {
+        if (truncated) {
             md += "\n...[truncated at " + std::to_string(max_len) + " chars]\n";
         }
     } else {

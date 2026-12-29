@@ -23,7 +23,7 @@ inline constexpr HelpRowL kCommandsEn[] = {
     {"serve-stdio", "Run the MCP stdio server (Zoo Code connects here)"},
     {"install", "Install or upgrade the binary, Zoo Code MCP entry, custom modes"},
     {"uninstall", "Remove the vibezoo MCP entry and VibeZoo custom modes"},
-    {"doctor", "Read-only health check (8 checks; --json, --workspace <dir>)"},
+    {"doctor", "Read-only health check (9 checks; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "List the 6 vz_* MCP tools (--json)"},
     {"config default", "Print the built-in default config.json"},
     {"config validate", "Validate %VIBEZOO_HOME%\\config.json"},
@@ -48,7 +48,8 @@ inline constexpr HelpRowL kInstallFlagsEn[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsEn[] = {
-    {"--tools <target>", "Must be zoo-code (required)"},
+    {"--tools <target>",
+     "Target(s): all|zoo-code|antigravity|claude-code|cursor|cline (required)"},
     {"--zoo-settings <path>",
      "Explicit Zoo Code mcp_settings.json path (or its directory)"},
     {"--json", "Print the machine-readable JSON report"},
@@ -128,7 +129,7 @@ inline constexpr HelpPageL kPagesEn[] = {
     {
         /* command */ "doctor",
         /* usage */ "Usage: vibezoo doctor [flags]",
-        /* summary */ "Read-only health check: runs 8 checks and reports "
+        /* summary */ "Read-only health check: runs 9 checks and reports "
                       "healthy|degraded|critical.\nNever writes to disk.",
         /* rows_label */ "Flags",
         /* rows */ kDoctorFlagsEn,

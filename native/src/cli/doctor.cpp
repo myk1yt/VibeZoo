@@ -16,8 +16,10 @@
 
 #include "install/installer.hpp"
 #include "mcp/tool_schemas.hpp"
+#include "platform/i18n.hpp"
 #include "platform/platform.hpp"
 #include "settings.hpp"
+#include "storage/error_registry.hpp"
 #include "storage/ipc_state.hpp"
 #include "version.hpp"
 
@@ -232,6 +234,8 @@ ordered_json check_zoo_code_mcp_config(const install::JsonFileDoc& doc,
     ordered_json legacy_present = ordered_json::array();
     std::uint64_t always_allow_count = 0;
     ordered_json missing_tools = ordered_json::array();
+    bool graph_auto_approved = false;
+    ordered_json extra_auto_approved = ordered_json::array();
     bool disabled = false;
 
     if (doc.exists && doc.parse_ok && doc.is_object) {
@@ -273,8 +277,15 @@ ordered_json check_zoo_code_mcp_config(const install::JsonFileDoc& doc,
                         if (item.is_string()) allowed.insert(item.get<std::string>());
                     }
                 }
-                for (const std::string& name : install::canonical_tool_names()) {
+                const std::vector<std::string> canonical = install::canonical_tool_names();
+                for (const std::string& name : canonical) {
                     if (allowed.count(name) == 0) missing_tools.push_back(name);
+                }
+                // FIX-001: least-privilege default is vz_code_graph only.
+                graph_auto_approved = allowed.count("vz_code_graph") != 0;
+                for (const std::string& name : allowed) {
+                    if (name == "vz_code_graph") continue;
+                    extra_auto_approved.push_back(name);
                 }
                 if (entry.contains("disabled") && entry["disabled"].is_boolean()) {
                     disabled = entry["disabled"].get<bool>();
@@ -288,11 +299,13 @@ ordered_json check_zoo_code_mcp_config(const install::JsonFileDoc& doc,
     detail["legacy_keys_present"] = std::move(legacy_present);
     detail["always_allow_count"] = always_allow_count;
     detail["missing_tools"] = std::move(missing_tools);
+    detail["vz_code_graph_auto_approved"] = graph_auto_approved;
+    detail["extra_auto_approved_tools"] = extra_auto_approved;
     detail["disabled"] = disabled;
 
     std::string status = "pass";
     std::string message =
-        "Global Zoo Code mcp_settings.json is valid stdio config with 6/6 vz_* tools";
+        "Global Zoo Code mcp_settings.json is valid stdio config (least-privilege alwaysAllow)";
     std::string remediation;
     if (!doc.exists) {
         status = "warn";
@@ -327,11 +340,20 @@ ordered_json check_zoo_code_mcp_config(const install::JsonFileDoc& doc,
         status = "fail";
         message = "vibezoo args must be [\"serve-stdio\"]";
         remediation = "Run `vibezoo install --tools zoo-code`";
-    } else if (!detail["missing_tools"].empty()) {
-        status = "fail";
-        message = "alwaysAllow is missing " +
-                  std::to_string(detail["missing_tools"].size()) + " of 6 vz_* tools";
-        remediation = "Run `vibezoo install --tools zoo-code`";
+    } else if (!graph_auto_approved) {
+        status = "warn";
+        message = "alwaysAllow does not include vz_code_graph (the read-only code graph tool)";
+        remediation = "Add vz_code_graph to alwaysAllow, or run `vibezoo install --tools zoo-code`";
+    } else if (!detail["extra_auto_approved_tools"].empty()) {
+        status = "warn";
+        std::string names;
+        for (const auto& n : detail["extra_auto_approved_tools"]) {
+            if (!names.empty()) names += ", ";
+            names += n.get<std::string>();
+        }
+        message = std::to_string(detail["extra_auto_approved_tools"].size()) +
+                  " tool(s) are auto-approved in alwaysAllow beyond vz_code_graph: " + names;
+        remediation = "Remove tools you do not want auto-approved from alwaysAllow";
     } else if (disabled) {
         status = "warn";
         message = "vibezoo MCP server is disabled in Zoo Code";
@@ -635,14 +657,17 @@ ordered_json check_workspace_config(const std::filesystem::path& workspace_root)
     return make_check("workspace_config", status, message, std::move(detail), remediation);
 }
 
-ordered_json check_ipc_and_storage() {
+ordered_json check_ipc_and_storage(const std::filesystem::path& workspace_root) {
     ordered_json detail = ordered_json::object();
     const std::filesystem::path home = platform::home_dir();
-    const std::filesystem::path registry_path = storage::ipc::error_registry_path();
+    const std::string workspace = install::path_to_utf8(workspace_root);
+    // FIX-067: inspect the ACTIVE workspace's IPC files (per-workspace key) and
+    // the canonical VIBEZOO_HOME-aware error registry path.
+    const std::filesystem::path registry_path = storage::ErrorRegistry::instance().registry_path();
     const std::filesystem::path ipc_files[7] = {
-        storage::ipc::whiteboard_path(),      storage::ipc::whiteboard_action_path(),
-        storage::ipc::ui_action_path(),       storage::ipc::dropzone_action_path(),
-        storage::ipc::dz_session_path(),      storage::ipc::latest_upload_path(),
+        storage::ipc::whiteboard_path(workspace),      storage::ipc::whiteboard_action_path(workspace),
+        storage::ipc::ui_action_path(workspace),       storage::ipc::dropzone_action_path(workspace),
+        storage::ipc::dz_session_path(workspace),      storage::ipc::latest_upload_path(workspace),
         registry_path,
     };
     ordered_json invalid_files = ordered_json::array();
@@ -660,6 +685,10 @@ ordered_json check_ipc_and_storage() {
     const bool writable = dir_writable(platform::vibezoo_home());
 
     detail["home_dir"] = install::path_to_utf8(home);
+    detail["vibezoo_home"] = install::path_to_utf8(platform::vibezoo_home());
+    detail["workspace"] = workspace;
+    detail["workspace_key"] = storage::ipc::workspace_key(workspace);
+    detail["registry_path"] = install::path_to_utf8(registry_path);
     detail["invalid_json_files"] = std::move(invalid_files);
     // Field name kept for §7.5 schema compatibility: writability of VIBEZOO_HOME.
     detail["yocto_dir_writable"] = writable;
@@ -681,17 +710,78 @@ ordered_json check_ipc_and_storage() {
     return make_check("ipc_and_storage", status, message, std::move(detail), remediation);
 }
 
+bool find_program_on_path(const char* exe_name) {
+    const auto path_env = platform::getenv_utf8("PATH");
+    if (!path_env) return false;
+    std::size_t start = 0;
+    while (start <= path_env->size()) {
+        const std::size_t sep = path_env->find(';', start);
+        std::string dir = path_env->substr(start, sep == std::string::npos ? std::string::npos
+                                                                           : sep - start);
+        while (!dir.empty() && (dir.front() == ' ' || dir.front() == '"')) dir.erase(dir.begin());
+        while (!dir.empty() && (dir.back() == ' ' || dir.back() == '"')) dir.pop_back();
+        if (!dir.empty()) {
+            std::error_code ec;
+            const std::filesystem::path candidate =
+                install::path_from_utf8(dir) / install::path_from_utf8(exe_name);
+            if (std::filesystem::is_regular_file(candidate, ec)) return true;
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    return false;
+}
+
+// FIX-067: optional tools are informational only (never degraded).
+ordered_json check_optional_tools() {
+    ordered_json detail = ordered_json::object();
+    const bool git = find_program_on_path("git.exe");
+    const bool tesseract = find_program_on_path("tesseract.exe");
+    const bool pdftotext = find_program_on_path("pdftotext.exe");
+    bool exa_set = false;
+    if (const auto env = platform::getenv_utf8("EXA_API_KEY"); env && !env->empty()) exa_set = true;
+    if (!exa_set) {
+        if (const auto cred = platform::read_credential_exa_key(); cred && !cred->empty()) {
+            exa_set = true;
+        }
+    }
+    // Booleans only: the API key value is NEVER read into the report.
+    detail["git"] = git;
+    detail["tesseract"] = tesseract;
+    detail["pdftotext"] = pdftotext;
+    detail["exa_api_key_set"] = exa_set;
+    const bool all = git && tesseract && pdftotext && exa_set;
+    std::string message = "Optional tools: git=" +
+                          std::string(git ? "available" : "not found") + ", tesseract=" +
+                          std::string(tesseract ? "available" : "not found") + ", pdftotext=" +
+                          std::string(pdftotext ? "available" : "not found") + ", EXA_API_KEY=" +
+                          std::string(exa_set ? "set" : "not set");
+    return make_check("optional_tools", all ? "pass" : "info", message, std::move(detail));
+}
+
 void print_doctor_human(const ordered_json& report) {
-    std::printf("vibezoo doctor %s  overall: %s\n",
-                report.at("version").get<std::string>().c_str(),
-                report.at("overall").get<std::string>().c_str());
+    const bool ko = i18n::is_korean();
+    const std::string overall = report.at("overall").get<std::string>();
+    const char* localized_overall = overall.c_str();
+    if (ko) {
+        if (overall == "healthy") localized_overall = "정상";
+        else if (overall == "degraded") localized_overall = "저하";
+        else if (overall == "critical") localized_overall = "치명적";
+        std::printf("vibezoo doctor %s  전체 상태: %s (검사 %llu개)\n",
+                    report.at("version").get<std::string>().c_str(), localized_overall,
+                    static_cast<unsigned long long>(report.at("checks").size()));
+    } else {
+        std::printf("vibezoo doctor %s  overall: %s\n",
+                    report.at("version").get<std::string>().c_str(), localized_overall);
+    }
     for (const auto& check : report.at("checks")) {
         std::printf("  [%s] %s: %s\n", check.at("status").get<std::string>().c_str(),
                     check.at("id").get<std::string>().c_str(),
                     check.at("message").get<std::string>().c_str());
         const auto rem_it = check.find("remediation");
         if (rem_it != check.end() && rem_it->is_string()) {
-            std::printf("         remediation: %s\n", rem_it->get<std::string>().c_str());
+            std::printf(ko ? "         해결 방법: %s\n" : "         remediation: %s\n",
+                        rem_it->get<std::string>().c_str());
         }
     }
 }
@@ -711,8 +801,8 @@ ordered_json build_doctor_report(const DoctorOptions& opts) {
     const std::string installed_sha =
         installed_exists ? install::sha256_file_hex(installed) : std::string();
 
-    const std::filesystem::path settings_dir = install::resolve_settings_dir({});
-    const std::filesystem::path settings_file = install::resolve_settings_file({});
+    const std::filesystem::path settings_dir = install::resolve_settings_dir(opts.zoo_settings);
+    const std::filesystem::path settings_file = install::resolve_settings_file(opts.zoo_settings);
     const install::JsonFileDoc mcp_doc =
         settings_file.empty() ? install::JsonFileDoc{}
                               : install::read_json_document(settings_file, 16u * 1024u * 1024u);
@@ -727,7 +817,8 @@ ordered_json build_doctor_report(const DoctorOptions& opts) {
     checks.push_back(check_legacy_remnants());
     checks.push_back(check_crow_companion(mcp_doc));
     checks.push_back(check_workspace_config(workspace_root));
-    checks.push_back(check_ipc_and_storage());
+    checks.push_back(check_ipc_and_storage(workspace_root));
+    checks.push_back(check_optional_tools());
 
     int worst = 0;
     for (const auto& check : checks) {
@@ -779,6 +870,12 @@ int run_doctor_cli(const std::vector<std::string>& args) {
                 return 2;
             }
             opts.workspace = install::path_from_utf8(args[++i]);
+        } else if (arg == "--zoo-settings") {
+            if (i + 1 >= args.size()) {
+                std::fprintf(stderr, "vibezoo doctor: missing value for --zoo-settings\n");
+                return 2;
+            }
+            opts.zoo_settings = install::path_from_utf8(args[++i]);
         } else {
             std::fprintf(stderr, "vibezoo doctor: unknown argument '%s'\n", arg.c_str());
             return 2;

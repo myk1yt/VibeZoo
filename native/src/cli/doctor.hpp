@@ -1,5 +1,5 @@
-// VibeZoo native -- `vibezoo doctor [--json] [--workspace <dir>]`
-// (blueprint §7.5). Strictly read-only: 8 checks, overall healthy|degraded|critical.
+// VibeZoo native -- `vibezoo doctor [--json] [--workspace <dir>] [--zoo-settings <path>]`
+// (blueprint §7.5). Strictly read-only: 9 checks, overall healthy|degraded|critical.
 #pragma once
 
 #include <filesystem>
@@ -12,7 +12,8 @@ namespace vibezoo::cli {
 
 struct DoctorOptions {
     bool json = false;
-    std::filesystem::path workspace;  // defaults to the current directory
+    std::filesystem::path workspace;     // defaults to the current directory
+    std::filesystem::path zoo_settings;  // explicit Zoo Code mcp_settings.json path/dir
 };
 
 // Builds the full §7.5 report object (no disk writes, one 100 ms loopback probe).

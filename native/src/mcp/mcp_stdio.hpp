@@ -22,7 +22,7 @@ inline constexpr std::size_t kMaxInputFrameBytes = 8 * 1024 * 1024;  // 8 MiB (C
 inline constexpr std::size_t kMaxResponseBytes   = 4 * 1024 * 1024;  // 4 MiB (< Zoo Code 10 MiB cap)
 inline constexpr std::size_t kMaxFrameDepth      = 1000;             // Pre-DOM nesting cap
 inline constexpr std::size_t kMaxTopLevelChildren = 200000;          // Post-parse DOM width cap
-inline constexpr std::size_t kReadChunkBytes     = 65536;            // 64 KiB stream chunk
+inline constexpr std::size_t kMaxTotalJsonNodes  = 200000;           // Post-parse DOM node-count cap
 inline constexpr std::size_t kMaxToolNameLen     = 50;               // 64 - strlen("mcp--vibezoo--")
 
 inline constexpr std::string_view kDefaultProtocolVersion = "2025-06-18";
@@ -78,13 +78,23 @@ private:
 class StdioServer {
 public:
     explicit StdioServer(ServerContext& ctx);  // Fail-open constructor
-    std::optional<json> handle_frame(std::string_view raw_frame);  // Pure, unit-testable
-    std::optional<json> handle_message(const json& msg);
+    // Pure, unit-testable: returns the exact NDJSON response line (no trailing
+    // newline) for raw_frame, or nullopt when the frame produces no response
+    // (blank/whitespace-only frames, notifications). The line is dumped exactly
+    // once here -- callers write it to stdout as-is (no second dump in run()).
+    std::optional<std::string> handle_frame(std::string_view raw_frame);
+    std::optional<std::string> handle_message(const json& msg);
     int run(std::istream& in, std::FILE* out);  // 0 on stdin EOF or broken stdout pipe
 
 private:
     ServerContext& ctx_;
 };
+
+// Serializes a tool result into the full JSON-RPC response envelope (single
+// dump) while enforcing the ZC-8 4 MiB cap on the final payload: over the cap
+// the image block is dropped first, then the text shrinks monotonically
+// (FIX-021). Exposed for direct regression tests.
+std::string serialize_tool_result(const json& id, const ToolResult& tr);
 
 // String-aware pre-DOM nesting depth scan (runs BEFORE json::parse()).
 bool json_nesting_within(std::string_view raw, std::size_t max_depth);

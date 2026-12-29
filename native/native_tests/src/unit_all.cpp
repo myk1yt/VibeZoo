@@ -18,9 +18,11 @@
 #include "cli/doctor.hpp"
 #include "harness.hpp"
 #include "install/installer.hpp"
+#include "install/modes_yaml.hpp"
 #include "mcp/mcp_stdio.hpp"
 #include "mcp/tool_schemas.hpp"
 #include "platform/crypto_hash.hpp"
+#include "platform/debug_log.hpp"
 #include "platform/platform.hpp"
 #include "platform/process.hpp"
 #include "settings.hpp"
@@ -205,6 +207,119 @@ void suite_platform(const std::filesystem::path& root) {
                      "default search order includes appended engines");
     }
 
+    // ---- N12: FIX-068 validation allowlist, builtin merge, hot reload -----
+    {
+        const json bad_root = json::parse(R"({"refactr":{}})");
+        const auto bad_root_result = vibezoo::settings::validate_document(bad_root);
+        VZ_CHECK_MSG(!bad_root_result.valid, "N12 unknown root key rejects config");
+        bool named = false;
+        for (const auto& e : bad_root_result.errors) {
+            if (e.find("unknown key 'refactr'") != std::string::npos) named = true;
+        }
+        VZ_CHECK_MSG(named, "N12 unknown key error names the key");
+
+        const json ddg_override =
+            json::parse(R"({"web":{"engines":[{"name":"ddg","url":"https://html.duckduckgo.com/html/"}]}})");
+        VZ_CHECK_MSG(vibezoo::settings::validate_document(ddg_override).valid,
+                     "N12 partial builtin ddg override validates");
+
+        const json bad_method =
+            json::parse(R"({"web":{"engines":[{"name":"my","type":"json_api","method":"PUT",)"
+                       R"("url":"https://example.com/x","results_path":"a","title_path":"b",)"
+                       R"("link_path":"c"}]}})");
+        const auto bad_method_result = vibezoo::settings::validate_document(bad_method);
+        VZ_CHECK_MSG(!bad_method_result.valid, "N12 engine.method PUT rejected");
+        bool method_named = false;
+        for (const auto& e : bad_method_result.errors) {
+            if (e.find("method must be GET or POST") != std::string::npos) method_named = true;
+        }
+        VZ_CHECK_MSG(method_named, "N12 method error explains GET/POST");
+
+        const json json_api_no_snippet =
+            json::parse(R"({"web":{"engines":[{"name":"my","type":"json_api","method":"POST",)"
+                       R"("url":"https://example.com/x","results_path":"a","title_path":"b",)"
+                       R"("link_path":"c"}]}})");
+        VZ_CHECK_MSG(vibezoo::settings::validate_document(json_api_no_snippet).valid,
+                     "N12 json_api snippet_path is optional");
+
+        const json bad_accept = json::parse(R"({"web":{"accept_language":5}})");
+        VZ_CHECK_MSG(!vibezoo::settings::validate_document(bad_accept).valid,
+                     "N12 non-string web.accept_language rejected");
+
+        const auto defaults = vibezoo::settings::default_settings();
+        VZ_CHECK_MSG(defaults.web.accept_language == "en-US,en;q=0.9",
+                     "N12 default web.accept_language");
+
+        const auto missing_validation =
+            vibezoo::settings::validate_file(dir / "does_not_exist_config.json");
+        VZ_CHECK_MSG(missing_validation.valid && !missing_validation.exists &&
+                         missing_validation.errors.empty() &&
+                         !missing_validation.warnings.empty() &&
+                         missing_validation.warnings[0].find("config.json not found") !=
+                             std::string::npos,
+                     "N12 validate_file missing file is valid with warning");
+
+        // Hot reload: config.json edits are picked up without restart; a
+        // parse failure keeps the last valid settings.
+        const std::filesystem::path cfg = vibezoo::platform::vibezoo_home() / "config.json";
+        vztest::write_text(cfg, R"({"audit":{"entropy_threshold":5.2}})");
+        const double first = vibezoo::settings::instance().audit.entropy_threshold;
+        VZ_CHECK_MSG(first == 5.2, "N12 hot reload initial read (" + std::to_string(first) + ")");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        vztest::write_text(cfg, R"({"audit":{"entropy_threshold":5.7}})");
+        const double second = vibezoo::settings::instance().audit.entropy_threshold;
+        VZ_CHECK_MSG(second == 5.7, "N12 hot reload picks up edit (" + std::to_string(second) + ")");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        vztest::write_text(cfg, "{broken json");
+        const double third = vibezoo::settings::instance().audit.entropy_threshold;
+        VZ_CHECK_MSG(third == 5.7,
+                     "N12 hot reload keeps last valid on parse failure (" +
+                         std::to_string(third) + ")");
+    }
+
+    // ---- N12: FIX-086 debug_log JSONL + 5 MiB rotation ---------------------
+    {
+        const std::filesystem::path log_path = vibezoo::debug_log::log_path();
+        std::error_code log_ec;
+        std::filesystem::remove(log_path, log_ec);
+        const std::filesystem::path rotated_path = vibezoo::platform::path_from_utf8(
+            vibezoo::platform::path_to_utf8(log_path) + ".1");
+        std::filesystem::remove(rotated_path, log_ec);
+        vibezoo::debug_log::Entry entry;
+        entry.method = "tools/call";
+        entry.tool = "vz_code_graph";
+        entry.action = "outline";
+        entry.duration_ms = 12;
+        entry.workspace_key = vibezoo::debug_log::workspace_key("C:/Work/Project");
+        entry.is_error = true;
+        entry.error_code = "tool_error";
+        VZ_CHECK_MSG(vibezoo::debug_log::emit(entry), "N12 debug_log emit succeeds");
+        const auto text = vibezoo::platform::read_file_text(log_path, 64 * 1024);
+        VZ_CHECK_MSG(text.has_value(), "N12 debug_log file exists");
+        if (text) {
+            const json line = json::parse(*text, nullptr, false);
+            VZ_CHECK_MSG(!line.is_discarded() && line.value("method", "") == "tools/call" &&
+                             line.value("tool", "") == "vz_code_graph" &&
+                             line.value("action", "") == "outline" &&
+                             line.value("is_error", false) &&
+                             line.value("error_code", "") == "tool_error" &&
+                             line.contains("ts_ms") && line.contains("duration_ms") &&
+                             line.contains("workspace_key"),
+                         "N12 debug_log entry has the documented field set");
+            VZ_CHECK_MSG(line.dump().find("Work/Project") == std::string::npos,
+                         "N12 debug_log stores workspace key, not raw path");
+        }
+        // Rotation: an over-5-MiB file moves to mcp.jsonl.1 before append.
+        vztest::write_text(log_path, std::string(5u * 1024u * 1024u + 16u, 'x'));
+        VZ_CHECK_MSG(vibezoo::debug_log::emit(entry), "N12 debug_log emit after rotation");
+        VZ_CHECK_MSG(std::filesystem::exists(rotated_path),
+                     "N12 debug_log rotated mcp.jsonl.1 created");
+        const auto after = vibezoo::platform::read_file_text(log_path, 64 * 1024);
+        VZ_CHECK_MSG(after && after->size() < 4096 &&
+                         !json::parse(*after, nullptr, false).is_discarded(),
+                     "N12 debug_log new file holds only the fresh JSONL line");
+    }
+
     const std::filesystem::path file = dir / "atomic.txt";
     VZ_CHECK(vibezoo::platform::atomic_write_text(file, "hello"));
     VZ_CHECK(vztest::read_text(file) == "hello");
@@ -332,6 +447,399 @@ void suite_platform(const std::filesystem::path& root) {
                          std::to_string(ms) + " ms)");
         VZ_CHECK_MSG(res.exit_code == 0 && !res.timed_out,
                      "grandchild helper exited cleanly");
+    }
+
+    // ---- FIX-022 / FIX-024 regressions ------------------------------------
+    {
+        namespace fs = std::filesystem;
+        const auto read_env_wide = [](const wchar_t* name) -> std::optional<std::wstring> {
+            const DWORD n = ::GetEnvironmentVariableW(name, nullptr, 0);
+            if (n == 0) return std::nullopt;
+            std::wstring v(n, L'\0');
+            const DWORD w = ::GetEnvironmentVariableW(name, v.data(), n);
+            if (w == 0 || w >= n) return std::nullopt;
+            v.resize(w);
+            return v;
+        };
+        std::wstring cmd_exe = vibezoo::platform::resolve_executable(L"cmd");
+        if (cmd_exe.empty()) cmd_exe = L"C:\\Windows\\System32\\cmd.exe";
+
+        // (a) Allowlist environment: secrets set in the parent never reach the
+        // child; allowlisted vars and extra_env do.
+        {
+            const std::vector<std::wstring> secret_names = {
+                L"EXA_API_KEY",    L"AWS_SECRET_ACCESS_KEY", L"GITHUB_TOKEN",
+                L"OPENAI_API_KEY", L"ANTHROPIC_API_KEY",     L"VZ_CUSTOM_TOKEN",
+                L"VZ_CUSTOM_SECRET", L"VZ_CUSTOM_KEY"};
+            std::vector<std::pair<std::wstring, std::optional<std::wstring>>> saved;
+            for (const auto& n : secret_names) {
+                saved.emplace_back(n, read_env_wide(n.c_str()));
+                ::SetEnvironmentVariableW(n.c_str(), L"secret_test");
+            }
+            vibezoo::platform::ProcessSpec spec;
+            spec.command = cmd_exe;
+            spec.args = {L"/c", L"set"};
+            spec.timeout_ms = 10000;
+            spec.extra_env = {{L"VZ_EXTRA_PROBE", L"extra_value"}};
+            const auto res = vibezoo::platform::ProcessRunner::run(spec);
+            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0, "cmd /c set env probe runs");
+            std::string leaked;
+            for (const auto& n : secret_names) {
+                const std::string needle = vibezoo::platform::utf16_to_utf8(n) + "=";
+                if (res.stdout_text.find(needle) != std::string::npos) leaked = needle;
+            }
+            VZ_CHECK_MSG(leaked.empty(), "secret env vars are not inherited by children: " + leaked);
+            VZ_CHECK_MSG(res.stdout_text.find("SystemRoot=") != std::string::npos ||
+                             res.stdout_text.find("SYSTEMROOT=") != std::string::npos,
+                         "allowlisted SystemRoot is present");
+            VZ_CHECK_MSG(res.stdout_text.find("PATH=") != std::string::npos ||
+                             res.stdout_text.find("Path=") != std::string::npos,
+                         "allowlisted PATH is present");
+            VZ_CHECK_MSG(res.stdout_text.find("VZ_EXTRA_PROBE=extra_value") != std::string::npos,
+                         "extra_env entries reach the child");
+            vibezoo::platform::ProcessSpec inherit_spec = spec;
+            inherit_spec.inherit_secrets = true;
+            inherit_spec.extra_env.clear();
+            const auto inherit_res = vibezoo::platform::ProcessRunner::run(inherit_spec);
+            VZ_CHECK_MSG(
+                inherit_res.stdout_text.find("EXA_API_KEY=secret_test") != std::string::npos,
+                "inherit_secrets=true still passes the full parent env");
+            for (const auto& [name, value] : saved) {
+                ::SetEnvironmentVariableW(name.c_str(), value ? value->c_str() : nullptr);
+            }
+        }
+
+        // (b) 64 KiB stdin_data with an immediate-exit child and with a live
+        // grandchild holding the stdin read end: run() must return bounded.
+        {
+            vibezoo::platform::ProcessSpec spec;
+            spec.command = cmd_exe;
+            spec.args = {L"/c", L"exit", L"0"};
+            spec.stdin_data = std::string(64 * 1024, 'x');
+            spec.timeout_ms = 5000;
+            const auto start = std::chrono::steady_clock::now();
+            const auto res = vibezoo::platform::ProcessRunner::run(spec);
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 && ms < 3000,
+                         "64KiB stdin with an immediate-exit child returns without deadlock (" +
+                             std::to_string(ms) + " ms)");
+        }
+        {
+            vibezoo::platform::ProcessSpec spec;
+            spec.command = std::filesystem::path(VIBEZOO_GRANDCHILD_SPAWNER_PATH).wstring();
+            spec.stdin_data = std::string(64 * 1024, 'y');
+            spec.timeout_ms = 3000;
+            const auto start = std::chrono::steady_clock::now();
+            const auto res = vibezoo::platform::ProcessRunner::run(spec);
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 && ms < 2500,
+                         "64KiB stdin with a live grandchild returns without deadlock (" +
+                             std::to_string(ms) + " ms)");
+        }
+        {
+            // A child that reads stdin to EOF must see EOF right after the
+            // payload is flushed, not only when the child exits.
+            vibezoo::platform::ProcessSpec spec;
+            spec.command = cmd_exe;
+            spec.args = {L"/c", L"findstr /n .*"};
+            spec.stdin_data = std::string("alpha\nbeta\n");
+            spec.timeout_ms = 5000;
+            const auto res = vibezoo::platform::ProcessRunner::run(spec);
+            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 &&
+                             res.stdout_text.find("1:alpha") != std::string::npos &&
+                             res.stdout_text.find("2:beta") != std::string::npos,
+                         "stdin_data writer closes the pipe on completion (child sees EOF): " +
+                             res.stdout_text.substr(0, 120));
+        }
+
+        // (c) Timeout kills the child AND its grandchild (Job Object assigned
+        // before ResumeThread: cmd /c ping keeps a ping.exe grandchild alive).
+        {
+            const int before = vztest::count_processes_named(L"ping.exe");
+            vibezoo::platform::ProcessSpec spec;
+            spec.command = cmd_exe;
+            spec.args = {L"/c", L"ping -n 30 127.0.0.1"};
+            spec.timeout_ms = 400;
+            const auto res = vibezoo::platform::ProcessRunner::run(spec);
+            VZ_CHECK_MSG(res.timed_out, "cmd /c ping times out");
+            bool tree_dead = false;
+            for (int attempt = 0; attempt < 30 && !tree_dead; ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const int after = vztest::count_processes_named(L"ping.exe");
+                if (before < 0 || after <= before) tree_dead = true;
+            }
+            VZ_CHECK_MSG(tree_dead, "timeout kills the whole child+grandchild tree");
+        }
+
+        // (d) VIBEZOO_WORKSPACE_ROOT is the boundary for target_path.
+        {
+            const fs::path ws_root = dir / "env_ws_root";
+            const fs::path cwd_sub = ws_root / "cwd_sub";
+            const fs::path sibling = ws_root / "sibling";
+            const fs::path outside = dir / "env_ws_outside";
+            std::filesystem::create_directories(cwd_sub, ec);
+            std::filesystem::create_directories(sibling, ec);
+            std::filesystem::create_directories(outside, ec);
+            vztest::write_text(sibling / "target.ts", "export const t = 1;\n");
+            vztest::write_text(outside / "escape.ts", "export const e = 1;\n");
+            const auto saved_root = read_env_wide(L"VIBEZOO_WORKSPACE_ROOT");
+            const fs::path saved_cwd = fs::current_path(ec);
+            ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT", ws_root.c_str());
+            fs::current_path(cwd_sub, ec);
+            bool sibling_ok = false;
+            try {
+                const fs::path r = vibezoo::tools::resolve_workspace_root(
+                    std::optional<std::string>(vibezoo::platform::path_to_utf8(sibling / "target.ts")));
+                sibling_ok = vibezoo::tools::path_is_within(sibling, r) &&
+                             vibezoo::tools::path_is_within(r, sibling);
+            } catch (const std::exception&) {
+            }
+            VZ_CHECK_MSG(sibling_ok,
+                         "VIBEZOO_WORKSPACE_ROOT accepts target_path in a sibling dir of cwd");
+            bool rel_ok = false;
+            try {
+                const fs::path r =
+                    vibezoo::tools::resolve_workspace_root(std::optional<std::string>("sibling"));
+                rel_ok = vibezoo::tools::path_is_within(sibling, r) &&
+                         vibezoo::tools::path_is_within(r, sibling);
+            } catch (const std::exception&) {
+            }
+            VZ_CHECK_MSG(rel_ok, "relative target_path resolves against VIBEZOO_WORKSPACE_ROOT");
+            bool outside_rejected = false;
+            try {
+                vibezoo::tools::resolve_workspace_root(std::optional<std::string>(
+                    vibezoo::platform::path_to_utf8(outside)));
+            } catch (const std::exception&) {
+                outside_rejected = true;
+            }
+            VZ_CHECK_MSG(outside_rejected, "target_path outside VIBEZOO_WORKSPACE_ROOT is rejected");
+            ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT",
+                                      saved_root ? saved_root->c_str() : nullptr);
+            std::error_code cwd_ec;
+            fs::current_path(saved_cwd, cwd_ec);
+        }
+
+        // (e) confine_to_directory resolves relative candidates against root.
+        {
+            const fs::path sub_root = dir / "confine_sub";
+            std::filesystem::create_directories(sub_root, ec);
+            vztest::write_text(sub_root / "a.ts", "export const a = 1;\n");
+            bool resolved_ok = false;
+            try {
+                const fs::path confined =
+                    vibezoo::tools::confine_to_directory(sub_root, fs::path("a.ts"));
+                resolved_ok =
+                    vibezoo::tools::path_is_within(sub_root / "a.ts", confined) &&
+                    vibezoo::tools::path_is_within(confined, sub_root / "a.ts");
+            } catch (const std::exception&) {
+            }
+            VZ_CHECK_MSG(resolved_ok,
+                         "confine_to_directory resolves relative candidate against root");
+            bool new_ok = false;
+            try {
+                const fs::path confined =
+                    vibezoo::tools::confine_to_directory(sub_root, fs::path("new.ts"));
+                new_ok = vibezoo::tools::path_is_within(sub_root / "new.ts", confined) &&
+                         vibezoo::tools::path_is_within(confined, sub_root / "new.ts");
+            } catch (const std::exception&) {
+            }
+            VZ_CHECK_MSG(new_ok, "confine_to_directory resolves a new relative candidate");
+            bool escape_rejected = false;
+            try {
+                (void)vibezoo::tools::confine_to_directory(sub_root, fs::path("../escape.ts"));
+            } catch (const std::exception&) {
+                escape_rejected = true;
+            }
+            VZ_CHECK_MSG(escape_rejected, "relative ../ candidate escapes and is rejected");
+        }
+
+        // (f) Korean-named repo: git_repo_root + confine round-trip, and the
+        // hardened git spec injects the -c flags / --no-textconv.
+        {
+            const std::wstring git_exe = vibezoo::platform::resolve_executable(L"git");
+            if (git_exe.empty()) {
+                vztest::logf("[unit] platform Korean git test skipped: git not on PATH\n");
+            } else {
+                const fs::path repo = dir / vibezoo::platform::path_from_utf8(u8("한글_저장소")) /
+                                      vibezoo::platform::path_from_utf8(u8("작업공간"));
+                const fs::path sub = repo / vibezoo::platform::path_from_utf8(u8("하위"));
+                const fs::path korean_file = sub / vibezoo::platform::path_from_utf8(u8("파일.ts"));
+                std::filesystem::create_directories(sub, ec);
+                vztest::write_text(korean_file, "export const k = 1;\n");
+                auto git_run = [&](const std::vector<std::wstring>& args) {
+                    return vztest::run_exe(fs::path(git_exe), args, repo, 60000).exit_code;
+                };
+                VZ_CHECK(git_run({L"init"}) == 0);
+                std::string err;
+                const fs::path detected = vibezoo::tools::git_repo_root(repo, err);
+                VZ_CHECK_MSG(!detected.empty() &&
+                                 vibezoo::tools::path_is_within(detected, repo) &&
+                                 vibezoo::tools::path_is_within(repo, detected),
+                             "git_repo_root round-trips a Korean path: " + err);
+                const fs::path confined = vibezoo::tools::confine_to_directory(
+                    repo, vibezoo::platform::path_from_utf8(u8("하위/파일.ts")));
+                VZ_CHECK_MSG(vibezoo::tools::path_is_within(korean_file, confined) &&
+                                 vibezoo::tools::path_is_within(confined, korean_file),
+                             "confine_to_directory keeps Korean relative path intact: " +
+                                 vibezoo::platform::path_to_utf8(confined));
+                const auto diff_spec =
+                    vibezoo::tools::make_hardened_git_spec(git_exe, repo, {L"diff", L"--name-status"});
+                const bool flags_ok =
+                    diff_spec.args.size() == 11 && diff_spec.args[0] == L"-c" &&
+                    diff_spec.args[1] == L"core.fsmonitor=false" && diff_spec.args[2] == L"-c" &&
+                    diff_spec.args[3] == L"core.hooksPath=NUL" && diff_spec.args[4] == L"-c" &&
+                    diff_spec.args[5] == L"protocol.ext.allow=never" &&
+                    diff_spec.args[6] == L"-c" && diff_spec.args[7] == L"credential.helper=" &&
+                    diff_spec.args[8] == L"diff" && diff_spec.args[9] == L"--no-textconv" &&
+                    diff_spec.args[10] == L"--name-status";
+                VZ_CHECK_MSG(flags_ok, "make_hardened_git_spec injects -c flags and --no-textconv");
+                const auto diff_res = vibezoo::platform::ProcessRunner::run(diff_spec);
+                VZ_CHECK_MSG(!diff_res.timed_out && diff_res.exit_code == 0,
+                             "hardened git diff runs cleanly: " + diff_res.stderr_text.substr(0, 200));
+                // A repo-configured fsmonitor helper must never execute.
+                VZ_CHECK(git_run({L"config", L"core.fsmonitor",
+                                  std::filesystem::path(VIBEZOO_PLANTED_TOOL_PATH).wstring()}) == 0);
+                auto status_spec =
+                    vibezoo::tools::make_hardened_git_spec(git_exe, repo, {L"status", L"--porcelain"});
+                (void)vibezoo::platform::ProcessRunner::run(status_spec);
+                VZ_CHECK_MSG(!std::filesystem::exists(repo / "PLANTED_MARKER.txt", ec),
+                             "core.fsmonitor override prevents repo-config helper execution");
+            }
+        }
+    }
+
+    // FIX-023: path_for_io normalizes separators and applies \\?\ correctly.
+    {
+        using vibezoo::platform::path_for_io;
+        const std::filesystem::path unc =
+            path_for_io(std::filesystem::path(L"\\\\server\\share\\dir\\file.txt"));
+        VZ_CHECK_MSG(unc.native().rfind(L"\\\\?\\UNC\\server\\share\\dir\\file.txt", 0) == 0,
+                     "path_for_io maps UNC to \\\\?\\UNC\\: " +
+                         vibezoo::platform::path_to_utf8(unc));
+        std::wstring long_path = L"C:\\";
+        for (int i = 0; i < 30; ++i) long_path += L"segment_0123456789\\";
+        long_path += L"file.txt";
+        const std::filesystem::path long_io = path_for_io(std::filesystem::path(long_path));
+        VZ_CHECK_MSG(long_io.native().rfind(L"\\\\?\\C:\\", 0) == 0 &&
+                         long_io.native().size() > 260,
+                     "path_for_io prefixes >=240-char drive paths with \\\\?\\: " +
+                         vibezoo::platform::path_to_utf8(long_io).substr(0, 24));
+        const std::filesystem::path mixed =
+            path_for_io(std::filesystem::path(L"C:/foo//bar/../baz/qux.txt"));
+        VZ_CHECK_MSG(mixed.native() == L"C:\\foo\\baz\\qux.txt",
+                     "path_for_io normalizes mixed separators and ..: " +
+                         vibezoo::platform::path_to_utf8(mixed));
+        const std::filesystem::path prefixed =
+            path_for_io(std::filesystem::path(L"\\\\?\\C:\\keep\\me.txt"));
+        VZ_CHECK_MSG(prefixed.native() == L"\\\\?\\C:\\keep\\me.txt",
+                     "path_for_io passes existing \\\\?\\ prefix through");
+        const std::filesystem::path rel =
+            path_for_io(std::filesystem::path(L"relative_dir/../file.txt"));
+        VZ_CHECK_MSG(rel.is_absolute() && rel.native().find(L'/') == std::wstring::npos,
+                     "path_for_io returns absolute backslash path for relative input: " +
+                         vibezoo::platform::path_to_utf8(rel));
+    }
+
+    // FIX-076: random_hex8 draws 32 bits (full hex alphabet), not hex-of-ASCII.
+    {
+        int counts[16] = {};
+        std::vector<std::uint32_t> seen;
+        seen.reserve(10000);
+        bool well_formed = true;
+        for (int i = 0; i < 10000 && well_formed; ++i) {
+            const std::string h = vibezoo::crypto::random_hex8();
+            if (h.size() != 8) {
+                well_formed = false;
+                break;
+            }
+            for (const char c : h) {
+                int idx = -1;
+                if (c >= '0' && c <= '9') idx = c - '0';
+                else if (c >= 'a' && c <= 'f') idx = c - 'a' + 10;
+                if (idx < 0) {
+                    well_formed = false;
+                    break;
+                }
+                ++counts[idx];
+            }
+            if (well_formed) seen.push_back(static_cast<std::uint32_t>(std::stoul(h, nullptr, 16)));
+        }
+        VZ_CHECK_MSG(well_formed, "random_hex8 yields 8 lowercase hex chars");
+        const int min_count = *std::min_element(counts, counts + 16);
+        const int max_count = *std::max_element(counts, counts + 16);
+        VZ_CHECK_MSG(min_count > 0 && max_count < 10000,
+                     "random_hex8 covers all 16 hex digits (min " + std::to_string(min_count) +
+                         ", max " + std::to_string(max_count) + ")");
+        std::sort(seen.begin(), seen.end());
+        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+        VZ_CHECK_MSG(seen.size() > 9990,
+                     "random_hex8 has ~32 bits entropy (distinct " + std::to_string(seen.size()) +
+                         "/10000)");
+    }
+
+    // FIX-023/FIX-039: a busy target reports the real OS error after cleanup.
+    {
+        const std::filesystem::path busy = dir / "busy_target.txt";
+        VZ_CHECK(vibezoo::platform::atomic_write_text(busy, "original"));
+        HANDLE exclusive = ::CreateFileW(vibezoo::platform::path_for_io(busy).c_str(),
+                                         GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+        VZ_CHECK_MSG(exclusive != INVALID_HANDLE_VALUE, "open busy target exclusively");
+        if (exclusive != INVALID_HANDLE_VALUE) {
+            const bool written = vibezoo::platform::atomic_write_text(busy, "replacement");
+            const std::string os_text = vibezoo::platform::last_os_error_text();
+            ::CloseHandle(exclusive);
+            VZ_CHECK_MSG(!written, "atomic_write_text fails while target is exclusively locked");
+            VZ_CHECK_MSG(os_text.find("(0)") == std::string::npos &&
+                             (os_text.find("(32)") != std::string::npos ||
+                              os_text.find("(5)") != std::string::npos ||
+                              os_text.find("(33)") != std::string::npos),
+                         "last_os_error_text reports the real rename error: " + os_text);
+        }
+        VZ_CHECK_MSG(vztest::read_text(busy) == "original",
+                     "locked target content unchanged");
+        VZ_CHECK_MSG(vibezoo::platform::atomic_write_text(busy, "replacement"),
+                     "write succeeds once the lock is released");
+    }
+
+    // FIX-076: read_file_bytes shares delete so an atomic rename of the file
+    // being read succeeds (OneDrive-style replace via rename). MoveFileExW
+    // REPLACE_EXISTING is rejected for any open destination, so exercise the
+    // rename itself.
+    {
+        const std::filesystem::path race = dir / "read_race.txt";
+        const std::filesystem::path alt = dir / "read_race.alt";
+        VZ_CHECK(vibezoo::platform::atomic_write_text(race, "payload"));
+        std::atomic<bool> stop{false};
+        std::atomic<int> reads{0};
+        std::thread reader([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (vibezoo::platform::read_file_bytes(race, 1024)) ++reads;
+            }
+        });
+        int rename_failures = 0;
+        DWORD first_err = 0;
+        for (int i = 0; i < 300; ++i) {
+            if (::MoveFileExW(race.c_str(), alt.c_str(), 0) == 0) {
+                if (first_err == 0) first_err = ::GetLastError();
+                ++rename_failures;
+            }
+            if (::MoveFileExW(alt.c_str(), race.c_str(), 0) == 0) {
+                if (first_err == 0) first_err = ::GetLastError();
+                ++rename_failures;
+            }
+        }
+        stop.store(true);
+        reader.join();
+        VZ_CHECK_MSG(rename_failures == 0,
+                     "read_file_bytes shares delete so concurrent rename succeeds (" +
+                         std::to_string(rename_failures) + " failures, err " +
+                         std::to_string(first_err) + ")");
+        VZ_CHECK_MSG(reads.load() > 0, "concurrent reader completed reads");
     }
 }
 
@@ -470,6 +978,174 @@ void suite_error_registry(const std::filesystem::path& root) {
         VZ_CHECK_MSG(!fresh.is_discarded() && fresh.is_array() && fresh.size() == 1 &&
                          fresh[0].value("tool", "") == "vz_rot",
                      "fresh registry holds the new entry after rotation");
+    }
+
+    // FIX-025: ToolResult-based errors are recorded via guard(); success is not.
+    {
+        const ToolResult failed = vibezoo::storage::ErrorRegistry::instance().guard(
+            "vz_fake_tool", nlohmann::ordered_json::object(),
+            []() -> ToolResult {
+                ToolResult r;
+                r.text = "simulated tool failure detail";
+                r.is_error = true;
+                return r;
+            });
+        VZ_CHECK_MSG(failed.is_error && failed.text == "simulated tool failure detail",
+                     "guard passes the error ToolResult through unchanged");
+        const json guarded_entries =
+            json::parse(vztest::read_text(reg.registry_path()), nullptr, false);
+        const std::size_t before = guarded_entries.is_array() ? guarded_entries.size() : 0;
+        if (!guarded_entries.is_discarded() && guarded_entries.is_array() &&
+            !guarded_entries.empty()) {
+            VZ_CHECK_MSG(guarded_entries[0]["tool"] == "vz_fake_tool" &&
+                             guarded_entries[0]["exception_type"] == "ToolErrorResult",
+                         "guard records ToolResult is_error under ToolErrorResult");
+            VZ_CHECK_MSG(guarded_entries[0].value("exception_message", "").find(
+                             "simulated tool failure detail") != std::string::npos,
+                         "recorded ToolResult message carries the tool error text");
+        }
+        const ToolResult ok = vibezoo::storage::ErrorRegistry::instance().guard(
+            "vz_fake_tool", nlohmann::ordered_json::object(),
+            []() -> ToolResult {
+                ToolResult r;
+                r.text = "fine";
+                return r;
+            });
+        VZ_CHECK_MSG(!ok.is_error, "guard passes success through");
+        const json after_ok = json::parse(vztest::read_text(reg.registry_path()), nullptr, false);
+        VZ_CHECK_MSG(after_ok.is_array() && after_ok.size() == before,
+                     "guard does not record successful results");
+    }
+
+    // FIX-025: sensitive arguments are redacted; url keeps scheme+host+path.
+    {
+        nlohmann::ordered_json args;
+        args["diff"] = "*** Begin Patch secret diff body ***";
+        args["edits"] =
+            nlohmann::ordered_json::array({nlohmann::ordered_json{{"old", "secret_edit"}}});
+        args["commands"] = nlohmann::ordered_json::array({"rm -rf /secret"});
+        args["headers"] = nlohmann::ordered_json{{"Authorization", "Bearer topsecret"}};
+        args["body"] = "private request body";
+        args["api_key"] = "sk-live-12345";
+        args["token"] = "tok-abc";
+        args["password"] = "hunter2";
+        args["secret"] = "shh";
+        args["url"] = "https://user:pass@example.com:8443/path/to?q=secret_query&x=1#frag";
+        args["nested"] =
+            nlohmann::ordered_json{{"password", "nested-pw"}, {"keep", "visible"}};
+        args["file_path"] = "C:/workspace/src/app.ts";
+        reg.record("vz_redact", args, "E", "msg", "unit.cpp:2");
+        const std::string redact_raw = vztest::read_text(reg.registry_path());
+        const json redact_entries = json::parse(redact_raw, nullptr, false);
+        if (!redact_entries.is_discarded() && redact_entries.is_array() &&
+            !redact_entries.empty()) {
+            const json& params = redact_entries[0]["parameters"];
+            const auto redacted = [](const std::string& v) {
+                return v.rfind("[redacted: ", 0) == 0 && v.size() > 12 &&
+                       v.compare(v.size() - 7, 7, " bytes]") == 0;
+            };
+            VZ_CHECK_MSG(redacted(params.value("diff", "")),
+                         "diff redacted: " + params.value("diff", ""));
+            VZ_CHECK_MSG(redacted(params.value("edits", "")), "edits redacted");
+            VZ_CHECK_MSG(redacted(params.value("commands", "")), "commands redacted");
+            VZ_CHECK_MSG(redacted(params.value("headers", "")), "headers redacted");
+            VZ_CHECK_MSG(redacted(params.value("body", "")), "body redacted");
+            VZ_CHECK_MSG(redacted(params.value("api_key", "")), "api_key redacted");
+            VZ_CHECK_MSG(redacted(params.value("token", "")), "token redacted");
+            VZ_CHECK_MSG(redacted(params.value("password", "")), "password redacted");
+            VZ_CHECK_MSG(redacted(params.value("secret", "")), "secret redacted");
+            const json nested = params.value("nested", json::object());
+            VZ_CHECK_MSG(redacted(nested.value("password", "")), "nested password redacted");
+            VZ_CHECK_MSG(nested.value("keep", "") == "visible",
+                         "non-sensitive values kept");
+            VZ_CHECK_MSG(params.value("url", "") == "https://example.com:8443/path/to",
+                         "url keeps scheme+host+path only: " + params.value("url", ""));
+            VZ_CHECK_MSG(params.value("file_path", "") == "C:/workspace/src/app.ts",
+                         "file_path not redacted");
+        }
+        VZ_CHECK_MSG(redact_raw.find("secret diff body") == std::string::npos &&
+                         redact_raw.find("Bearer topsecret") == std::string::npos &&
+                         redact_raw.find("secret_query") == std::string::npos &&
+                         redact_raw.find("user:pass") == std::string::npos &&
+                         redact_raw.find("hunter2") == std::string::npos,
+                     "no sensitive plaintext persisted in registry.json");
+    }
+
+    // FIX-025: VIBEZOO_HOME override relocates the registry.
+    {
+        const auto env_home = vibezoo::platform::getenv_utf8("VIBEZOO_HOME");
+        VZ_CHECK_MSG(env_home && !env_home->empty(), "sandbox sets VIBEZOO_HOME");
+        if (env_home && !env_home->empty()) {
+            const auto expected = vibezoo::platform::path_from_utf8(*env_home) /
+                                  L".vibezoo-errors" / L"registry.json";
+            VZ_CHECK_MSG(vibezoo::storage::ErrorRegistry::instance().registry_path() == expected,
+                         "registry_path honors VIBEZOO_HOME: " +
+                             vibezoo::platform::path_to_utf8(
+                                 vibezoo::storage::ErrorRegistry::instance().registry_path()));
+            VZ_CHECK_MSG(vibezoo::storage::ipc::error_registry_path() == expected,
+                         "ipc error_registry_path honors VIBEZOO_HOME");
+        }
+    }
+
+    // FIX-076: type-poisoned registry entries must not throw.
+    {
+        const auto reg_path = reg.registry_path();
+        vztest::write_text(
+            reg_path, R"([{"id":null,"auto_fix_attempted":false},{"id":123},{"id":"ok"}])");
+        bool threw = false;
+        bool found = true;
+        try {
+            found = reg.mark_auto_fix("ffffffff", true);
+        } catch (...) {
+            threw = true;
+        }
+        VZ_CHECK_MSG(!threw && !found, "mark_auto_fix tolerates non-string ids without throwing");
+        bool threw_match = false;
+        bool marked = false;
+        try {
+            marked = reg.mark_auto_fix("ok", true);
+        } catch (...) {
+            threw_match = true;
+        }
+        VZ_CHECK_MSG(!threw_match && marked, "mark_auto_fix still matches a string id");
+    }
+
+    // FIX-076: type-poisoned IPC fields fall back without throwing.
+    {
+        using namespace vibezoo::storage::ipc;
+        const std::string ws = (root / "ipc_poison").string();
+        vztest::write_text(latest_upload_path(ws),
+                           R"({"file_path":null,"file_name":123,"size":"big","mime_type":null,)"
+                           R"("timestamp":null})");
+        bool latest_threw = false;
+        std::optional<UploadRecord> latest;
+        try {
+            latest = read_latest_upload(ws);
+        } catch (...) {
+            latest_threw = true;
+        }
+        VZ_CHECK_MSG(!latest_threw && latest && latest->file_path.empty() &&
+                         latest->file_name.empty() && !latest->size.has_value() &&
+                         latest->timestamp == 0,
+                     "upload_from_json tolerates type-poisoned fields");
+        vztest::write_text(dz_session_path(ws),
+                           R"({"started_at":1e300,"action":123,"last_upload":{"file_path":null},)"
+                           R"("history":[{"file_path":null,"file_name":123}]})");
+        bool dz_threw = false;
+        std::optional<DzSession> dz;
+        try {
+            dz = read_dz_session(ws);
+        } catch (...) {
+            dz_threw = true;
+        }
+        VZ_CHECK_MSG(!dz_threw && dz && dz->action == "dropzone_open" && dz->started_at == 0 &&
+                         dz->history.size() == 1 && dz->history[0].file_path.empty(),
+                     "read_dz_session tolerates type-poisoned fields");
+        VZ_CHECK_MSG(coerce_timestamp_ms(json(1e300)) == 0 &&
+                         coerce_timestamp_ms(json(-1e300)) == 0,
+                     "coerce_timestamp_ms rejects out-of-range floats");
+        VZ_CHECK_MSG(coerce_timestamp_ms(json(std::string("2026-12-28T03:34:56Z"))) > 0,
+                     "coerce_timestamp_ms keeps ISO-8601 parsing");
     }
 }
 
@@ -2724,6 +3400,110 @@ void suite_html_markdown(const std::filesystem::path& root) {
         VZ_CHECK_MSG(one.size() == 1 && one[0].title == "Single" && one[0].snippet == "Only",
                      "json_api treats an object results_path as one hit");
     }
+
+    {
+        const std::string flood(200000, '&');
+        vztest::Stopwatch sw;
+        const std::string decoded = vibezoo::web::decode_html_entities(flood);
+        const long long ms = sw.elapsed_ms();
+        VZ_CHECK(decoded == flood);
+        VZ_CHECK_MSG(ms < 200, "200k '&' decode < 200 ms (got " + std::to_string(ms) + " ms)");
+        logf("[html_markdown] 200k web entity flood: %lld ms\n", ms);
+    }
+
+    {
+        const std::string escaped = vibezoo::web::html_to_markdown(
+            "<script>var s = \"<script>don't\";</script><p>VISIBLE</p>", 50000);
+        VZ_CHECK_MSG(escaped.find("VISIBLE") != std::string::npos,
+                     "RAWTEXT string containing <script> and apostrophe keeps following body: " + escaped);
+    }
+
+    {
+        std::string malformed;
+        malformed.reserve(150000);
+        for (int k = 0; k < 50000; ++k) malformed += "<a ";
+        vztest::Stopwatch sw;
+        const std::string parsed = vibezoo::web::html_to_markdown(malformed, 50000);
+        const long long ms = sw.elapsed_ms();
+        (void)parsed;
+        VZ_CHECK_MSG(ms < 50, "50k unterminated <a tags parse < 50 ms (got " + std::to_string(ms) + " ms)");
+        logf("[html_markdown] unterminated tag flood: %lld ms\n", ms);
+    }
+
+    {
+        const std::string replacement = vibezoo::web::html_to_markdown("<p>&#55296;</p>", 50000);
+        VZ_CHECK_MSG(replacement.find("\xEF\xBF\xBD") != std::string::npos,
+                     "surrogate numeric entity becomes U+FFFD");
+        VZ_CHECK_MSG(vibezoo::web::decode_html_entities("&#1114112;").find("\xEF\xBF\xBD") !=
+                         std::string::npos,
+                     "out-of-range numeric entity becomes U+FFFD");
+        VZ_CHECK_MSG(vibezoo::web::html_to_markdown("A\x80\xC0\xC1\xF5\xFE\xFF") == "A",
+                     "orphan and illegal UTF-8 bytes are removed");
+    }
+
+    {
+        bool truncated = false;
+        std::string korean;
+        for (int k = 0; k < 8; ++k) korean += "\xED\x95\x9C";
+        const std::string valid = vibezoo::web::html_to_markdown("<p>" + korean + "</p>", 4, &truncated);
+        VZ_CHECK_MSG(truncated, "Korean truncation reports out_truncated");
+        VZ_CHECK_MSG(valid == "\xED\x95\x9C", "Korean truncation keeps a complete UTF-8 sequence: " + valid);
+    }
+
+    {
+        const std::string table = vibezoo::web::html_to_markdown(
+            "<table><tr><th>H1<th>H2<tr><td>A|B<br>C<td>D</table>", 50000);
+        VZ_CHECK_MSG(table.find("| H1 | H2 |") != std::string::npos,
+                     "unclosed header cells auto-close: " + table);
+        VZ_CHECK_MSG(table.find("| A\\|B C | D |") != std::string::npos,
+                     "unclosed row/cell auto-close, pipe escape, and br space: " + table);
+        const std::string nested = vibezoo::web::html_to_markdown(
+            "<table><tr><td>outer<table><tr><td>inner</table>end</table>", 50000);
+        VZ_CHECK_MSG(nested.find("| inner |") != std::string::npos &&
+                         nested.find("| outerend |") != std::string::npos,
+                     "nested table preserves its row and the outer cell: " + nested);
+    }
+
+    {
+        const std::string code = vibezoo::web::html_to_markdown(
+            "<pre>before ``` after</pre><pre/>", 50000);
+        VZ_CHECK_MSG(code == "````\nbefore ``` after\n````",
+                     "pre block uses a longer fence and respects self-closing pre: " + code);
+    }
+
+    {
+        VZ_CHECK(vibezoo::web::strip_html_tags("<b>hel</b>lo") == "hello");
+        VZ_CHECK(vibezoo::web::strip_html_tags("<p>one</p><p>two<br>three</p>") == "one two three");
+        VZ_CHECK(vibezoo::web::strip_html_tags("a<script>bad <b>body</b></script>b") == "ab");
+        VZ_CHECK(vibezoo::web::strip_html_tags("a<!-- hidden -->b") == "ab");
+    }
+
+    {
+        const std::string title_page = "<title>Reserved Title</title><p>" + std::string(1000, 'x') + "</p>";
+        const std::string titled = vibezoo::web::html_to_markdown(title_page, 128);
+        VZ_CHECK_MSG(titled.find("# Reserved Title") != std::string::npos,
+                     "long body reserves room for the document title: " + titled.substr(0, 160));
+    }
+
+    {
+        const std::string entities = vibezoo::web::html_to_markdown(
+            "<p>&AMP;|&NBSP;|&eacute;|&shy;|&plusmn;|&le;|&ge;|&divide;|&sect;|"
+            "&#128;|&#130;|&#150;|&#159;</p>", 50000);
+        VZ_CHECK_MSG(entities.find("&| |é|\xC2\xAD|±|≤|≥|÷|§|€|‚|–|Ÿ") != std::string::npos,
+                     "case-insensitive HTML5 and Windows-1252 C1 entities decode: " + entities);
+    }
+
+    {
+        const std::string links = vibezoo::web::html_to_markdown(
+            "<p><a href=\"https://example.test/a(b)\">x</a><a href=\"https://empty.test\"></a>"
+            "<strong/>tail</p><li>orphan</li>", 50000);
+        VZ_CHECK_MSG(links.find("[x](https://example.test/a(b\\))") != std::string::npos,
+                     "href parentheses are escaped: " + links);
+        VZ_CHECK_MSG(links.find("[") != std::string::npos && links.find("[") == links.rfind("["),
+                     "empty link does not leak an orphan bracket: " + links);
+        VZ_CHECK_MSG(links.find("tail") != std::string::npos, "self-closing strong does not swallow text");
+        VZ_CHECK_MSG(links.find("orphan") != std::string::npos, "orphan li keeps its text");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3048,6 +3828,254 @@ void suite_installer(const std::filesystem::path& root) {
                          "roundtrip: remove restores original PATH byte-for-byte");
         }
     }
+
+    // ---- N12: FIX-001 default alwaysAllow, FIX-065 modes YAML hardening ----
+    {
+        const std::filesystem::path inst = root / "n12_installer";
+        std::error_code n12_ec;
+        std::filesystem::create_directories(inst, n12_ec);
+        const std::filesystem::path exe = vztest::exe_path();
+        const std::filesystem::path settings = inst / "zoo" / "mcp_settings.json";
+        const std::filesystem::path bin_dir = inst / "bin";
+
+        // Fresh install: alwaysAllow == ["vz_code_graph"], VIBEZOO_LANG=ko recorded.
+        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"ko");
+        const vztest::RunResult fresh = vztest::run_exe(
+            exe,
+            {L"install", L"--tools", L"zoo-code", L"--bin-dir", bin_dir.wstring(),
+             L"--zoo-settings", settings.wstring(), L"--json"},
+            inst, 120000);
+        SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+        VZ_CHECK_MSG(fresh.exit_code == 0, "N12 fresh install exit 0: " + fresh.err);
+        {
+            const auto doc = vibezoo::install::read_json_document(settings);
+            VZ_CHECK_MSG(doc.parse_ok && doc.is_object, "N12 fresh mcp_settings parses");
+            const auto& entry = doc.doc["mcpServers"]["vibezoo"];
+            VZ_CHECK_MSG(entry.contains("alwaysAllow") && entry["alwaysAllow"].is_array() &&
+                             entry["alwaysAllow"].size() == 1 &&
+                             entry["alwaysAllow"][0].get<std::string>() == "vz_code_graph",
+                         "N12 fresh install alwaysAllow == [\"vz_code_graph\"]: " +
+                             entry["alwaysAllow"].dump());
+            VZ_CHECK_MSG(entry["env"]["VIBEZOO_LANG"] == "ko",
+                         "N12 VIBEZOO_LANG=ko recorded in fresh install env");
+        }
+
+        // Merge preserves non-retired user additions, purges retired names.
+        {
+            nlohmann::ordered_json seed = nlohmann::ordered_json::object();
+            seed["mcpServers"]["vibezoo"]["alwaysAllow"] = nlohmann::ordered_json::array(
+                {"vz_refactor", "recall_project", "my_custom_tool"});
+            seed["customKey"] = "keep-me";
+            std::string werr;
+            VZ_CHECK(vibezoo::install::write_json_document(settings, seed, werr));
+            const vztest::RunResult merge = vztest::run_exe(
+                exe,
+                {L"install", L"--tools", L"zoo-code", L"--bin-dir", bin_dir.wstring(),
+                 L"--zoo-settings", settings.wstring(), L"--json"},
+                inst, 120000);
+            VZ_CHECK_MSG(merge.exit_code == 0, "N12 merge install exit 0");
+            const auto doc = vibezoo::install::read_json_document(settings);
+            const std::string dumped = doc.doc["mcpServers"]["vibezoo"]["alwaysAllow"].dump();
+            VZ_CHECK_MSG(dumped.find("vz_code_graph") != std::string::npos &&
+                             dumped.find("vz_refactor") != std::string::npos &&
+                             dumped.find("my_custom_tool") != std::string::npos,
+                         "N12 user alwaysAllow additions preserved: " + dumped);
+            VZ_CHECK_MSG(dumped.find("recall_project") == std::string::npos,
+                         "N12 retired alwaysAllow names purged: " + dumped);
+            VZ_CHECK_MSG(doc.doc.value("customKey", "") == "keep-me",
+                         "N12 foreign top-level key preserved");
+        }
+
+        // Binary failure (target path blocked by a directory): zero settings
+        // or config.json writes, exit 1.
+        {
+            const std::filesystem::path blocker_file = inst / "blocker_file";
+            vztest::write_text(blocker_file, "a file cannot be a parent directory");
+            const std::filesystem::path fail_bin = blocker_file / "bin";
+            const std::filesystem::path fail_settings = inst / "binfail" / "mcp_settings.json";
+            vztest::write_text(fail_settings, R"({"mcpServers":{"foreign":{"command":"x"}}})");
+            const std::string before = vztest::read_text(fail_settings);
+            const std::filesystem::path cfg_path = vibezoo::platform::vibezoo_home() / "config.json";
+            std::error_code cfg_ec;
+            std::filesystem::remove(cfg_path, cfg_ec);
+            const vztest::RunResult failed = vztest::run_exe(
+                exe,
+                {L"install", L"--tools", L"zoo-code", L"--bin-dir", fail_bin.wstring(),
+                 L"--zoo-settings", fail_settings.wstring(), L"--json"},
+                inst, 60000);
+            VZ_CHECK_MSG(failed.exit_code == 1,
+                         "N12 blocked binary install exits 1 (got " +
+                             std::to_string(failed.exit_code) + ")");
+            VZ_CHECK_MSG(vztest::read_text(fail_settings) == before,
+                         "N12 blocked binary leaves mcp_settings byte-identical");
+            VZ_CHECK_MSG(!std::filesystem::exists(fail_settings.parent_path() / "custom_modes.yaml"),
+                         "N12 blocked binary writes no custom_modes.yaml");
+            VZ_CHECK_MSG(!std::filesystem::exists(cfg_path),
+                         "N12 blocked binary writes no config.json");
+            const auto report = nlohmann::ordered_json::parse(failed.out, nullptr, false);
+            VZ_CHECK_MSG(!report.is_discarded() && report.value("status", "") == "failed",
+                         "N12 blocked binary report status failed");
+        }
+
+        // Uninstall symmetry: --tools cursor removes only cursor; --tools all
+        // cleans every IDE target install registers.
+        {
+            const std::filesystem::path home = vibezoo::platform::home_dir();
+            const std::vector<std::pair<std::filesystem::path, std::string>> targets = {
+                {home / ".cursor" / "mcp.json", "vibezoo"},
+                {home / ".cline" / "mcp_settings.json", "vibezoo"},
+                {home / ".gemini" / "config" / "plugins" / "vibezoo" / "mcp_config.json",
+                 "vibezoo"},
+                {home / ".claude" / "plugins" / "vibezoo" / ".mcp.json", "vibezoo"},
+            };
+            for (const auto& [path, ignored] : targets) {
+                (void)ignored;
+                vztest::write_text(
+                    path,
+                    R"({"mcpServers":{"vibezoo":{"command":"vibezoo"},"foreign":{"command":"keep"}}})");
+            }
+            const vztest::RunResult cur = vztest::run_exe(
+                exe, {L"uninstall", L"--tools", L"cursor", L"--json"}, inst, 30000);
+            VZ_CHECK_MSG(cur.exit_code == 0, "N12 uninstall --tools cursor exit 0: " + cur.err);
+            const auto cursor_doc =
+                vibezoo::install::read_json_document(home / ".cursor" / "mcp.json");
+            VZ_CHECK_MSG(cursor_doc.parse_ok &&
+                             !cursor_doc.doc["mcpServers"].contains("vibezoo") &&
+                             cursor_doc.doc["mcpServers"].contains("foreign"),
+                         "N12 uninstall cursor removes vibezoo, keeps foreign");
+            const auto cline_doc =
+                vibezoo::install::read_json_document(home / ".cline" / "mcp_settings.json");
+            VZ_CHECK_MSG(cline_doc.parse_ok && cline_doc.doc["mcpServers"].contains("vibezoo"),
+                         "N12 uninstall cursor leaves cline untouched");
+
+            const vztest::RunResult all =
+                vztest::run_exe(exe, {L"uninstall", L"--tools", L"all", L"--json"}, inst, 30000);
+            VZ_CHECK_MSG(all.exit_code == 0, "N12 uninstall --tools all exit 0: " + all.err);
+            for (const auto& [path, ignored] : targets) {
+                (void)ignored;
+                const auto doc = vibezoo::install::read_json_document(path);
+                VZ_CHECK_MSG(doc.parse_ok &&
+                                 !doc.doc["mcpServers"].contains("vibezoo") &&
+                                 doc.doc["mcpServers"].contains("foreign"),
+                             "N12 uninstall all cleans " + vibezoo::install::path_to_utf8(path));
+            }
+            const vztest::RunResult bad =
+                vztest::run_exe(exe, {L"uninstall", L"--tools", L"bogus"}, inst, 30000);
+            VZ_CHECK_MSG(bad.exit_code == 2, "N12 uninstall unknown --tools exits 2");
+        }
+
+        // FIX-065 modes_yaml: quoted prompt containing "slug: code" and "- item"
+        // survives merge; flow sequence rejected (file untouched); empty render
+        // is customModes: []; file without customModes key rejected.
+        {
+            const std::filesystem::path modes = inst / "modes" / "custom_modes.yaml";
+            std::filesystem::create_directories(modes.parent_path(), n12_ec);
+            const std::string seeded =
+                "customModes:\n"
+                "  - slug: user-quoted\n"
+                "    name: User Quoted\n"
+                "    roleDefinition: \"You are helpful.\n"
+                "      Never write slug: code or\n"
+                "      - item here.\"\n"
+                "    whenToUse: 'single quoted\n"
+                "    slug: code\n"
+                "    - item\n"
+                "    end'\n"
+                "    description: plain\n";
+            vztest::write_text(modes, seeded);
+            const auto info = vibezoo::install::inspect_custom_modes(seeded);
+            VZ_CHECK_MSG(info.slugs.size() == 1 && info.slugs[0] == "user-quoted",
+                         "N12 quote-aware slug extraction (got " +
+                             (info.slugs.empty() ? std::string("none") : info.slugs[0]) + ")");
+            const std::string merged = vibezoo::install::render_merged_custom_modes(seeded);
+            VZ_CHECK_MSG(merged.find("slug: user-quoted") != std::string::npos &&
+                             merged.find("Never write slug: code or") != std::string::npos &&
+                             merged.find("- item here.") != std::string::npos,
+                         "N12 quoted prompt content preserved verbatim");
+            const auto merged_info = vibezoo::install::inspect_custom_modes(merged);
+            VZ_CHECK_MSG(merged_info.slugs.size() == 7,
+                         "N12 merged modes = 1 user + 6 VibeZoo (got " +
+                             std::to_string(merged_info.slugs.size()) + ")");
+            for (const std::string& slug : vibezoo::install::vibezoo_mode_slugs()) {
+                VZ_CHECK_MSG(merged.find("slug: " + slug) != std::string::npos,
+                             "N12 merged modes contain " + slug);
+            }
+            // Flow sequence: rejected, never deleted.
+            const std::filesystem::path flow = inst / "modes" / "flow_modes.yaml";
+            const std::string flow_text = "customModes: [{slug: user, name: U}]\n";
+            vztest::write_text(flow, flow_text);
+            const auto flow_result = vibezoo::install::merge_custom_modes(flow, false);
+            VZ_CHECK_MSG(flow_result.status == "error",
+                         "N12 flow sequence merge rejected: " + flow_result.status);
+            VZ_CHECK_MSG(vztest::read_text(flow) == flow_text,
+                         "N12 flow sequence file left untouched");
+            // Missing customModes key in a non-empty file: rejected.
+            const std::filesystem::path nokey = inst / "modes" / "no_key.yaml";
+            const std::string nokey_text = "someOtherKey: value\n";
+            vztest::write_text(nokey, nokey_text);
+            const auto nokey_result = vibezoo::install::merge_custom_modes(nokey, false);
+            VZ_CHECK_MSG(nokey_result.status == "error",
+                         "N12 non-empty file without customModes key rejected");
+            VZ_CHECK_MSG(vztest::read_text(nokey) == nokey_text,
+                         "N12 key-less file not appended to");
+            // Removing every VibeZoo mode renders customModes: [].
+            const std::filesystem::path empty_after = inst / "modes" / "only_vz.yaml";
+            vztest::write_text(empty_after,
+                               "customModes:\n  - slug: code\n    name: VibeZoo Code\n");
+            const auto removed = vibezoo::install::remove_vibezoo_modes(empty_after);
+            VZ_CHECK_MSG(removed.status == "cleaned" && removed.item_count == 1,
+                         "N12 remove_vibezoo_modes cleans one slug");
+            const std::string after_remove = vztest::read_text(empty_after);
+            VZ_CHECK_MSG(after_remove.find("customModes: []") != std::string::npos &&
+                             after_remove.find("customModes:\n") == std::string::npos,
+                         "N12 empty customModes renders as customModes: []: " + after_remove);
+        }
+
+        // FIX-064 resolve_install_target: never ProgramData/C:\vibezoo, fail-closed.
+        {
+            const auto ok_target =
+                vibezoo::install::resolve_install_target(bin_dir, true);
+            const std::string ok_text = vibezoo::install::path_to_utf8(ok_target);
+            VZ_CHECK_MSG(!ok_target.empty() &&
+                             ok_text.find("ProgramData") == std::string::npos &&
+                             ok_text.find("c:\\vibezoo") == std::string::npos,
+                         "N12 resolve_install_target returns user dir: " + ok_text);
+            const std::filesystem::path blocker = inst / "not_a_dir";
+            vztest::write_text(blocker, "file blocks directory creation");
+            std::string err;
+            const auto bad_target =
+                vibezoo::install::resolve_install_target(blocker / "bin", true, &err);
+            VZ_CHECK_MSG(bad_target.empty(), "N12 unresolvable target fails closed");
+            VZ_CHECK_MSG(err.find("VIBEZOO_HOME") != std::string::npos,
+                         "N12 failure guidance mentions VIBEZOO_HOME: " + err);
+        }
+
+        // FIX-066 Insiders settings discovery: only an existing Insiders
+        // globalStorage dir should win over the missing stable dir.
+        {
+            const std::filesystem::path appdata = inst / "appdata_insiders";
+            const std::filesystem::path insiders_dir =
+                appdata / "Code - Insiders" / "User" / "globalStorage" /
+                "zoocodeorganization.zoo-code" / "settings";
+            std::filesystem::create_directories(insiders_dir, n12_ec);
+            const auto saved_appdata = vibezoo::platform::getenv_utf8("APPDATA");
+            const std::string appdata_narrow = vibezoo::install::path_to_utf8(appdata);
+            SetEnvironmentVariableW(L"APPDATA", appdata.wstring().c_str());
+            _putenv_s("APPDATA", appdata_narrow.c_str());
+            const auto resolved = vibezoo::install::resolve_settings_file({});
+            if (saved_appdata) {
+                SetEnvironmentVariableW(L"APPDATA",
+                                        vibezoo::platform::utf8_to_utf16(*saved_appdata).c_str());
+                _putenv_s("APPDATA", saved_appdata->c_str());
+            } else {
+                SetEnvironmentVariableW(L"APPDATA", nullptr);
+                _putenv_s("APPDATA", "");
+            }
+            VZ_CHECK_MSG(vibezoo::install::same_path(resolved.parent_path(), insiders_dir),
+                         "N12 resolve_settings_file prefers existing Insiders dir: " +
+                             vibezoo::install::path_to_utf8(resolved));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3070,8 +4098,8 @@ void suite_doctor(const std::filesystem::path& root) {
         VZ_CHECK_MSG(false, std::string("build_doctor_report threw: ") + e.what());
         return;
     }
-    VZ_CHECK_MSG(report.contains("checks") && report["checks"].size() == 8,
-                 "8 checks on empty sandbox");
+    VZ_CHECK_MSG(report.contains("checks") && report["checks"].size() == 9,
+                 "9 checks on empty sandbox");
     static const char* const kAllowed[] = {"pass", "warn", "info", "fail"};
     int fail_count = 0;
     for (const auto& c : report["checks"]) {
@@ -3101,8 +4129,8 @@ void suite_doctor(const std::filesystem::path& root) {
                            R"("snippet_path":"description"},)"
                            R"({"name":"bad","type":"html_scrape","url":"https://example.com"}]}})");
         const auto warned = vibezoo::cli::build_doctor_report(opts);
-        VZ_CHECK_MSG(warned["checks"].size() == 8,
-                     "doctor keeps 8 checks after adding user config validation");
+        VZ_CHECK_MSG(warned["checks"].size() == 9,
+                     "doctor keeps 9 checks after adding user config validation");
         bool found = false;
         for (const auto& check : warned["checks"]) {
             if (check.value("id", "") != "workspace_config") continue;
@@ -3116,6 +4144,43 @@ void suite_doctor(const std::filesystem::path& root) {
                          "doctor detail names scheme, duplicate, and selector problems");
         }
         VZ_CHECK_MSG(found, "doctor workspace_config check is present");
+    }
+
+    // ---- N12: FIX-067 optional_tools + workspace IPC detail ---------------
+    {
+        bool found_optional = false;
+        bool found_ipc = false;
+        for (const auto& check : report["checks"]) {
+            const std::string id = check.value("id", "");
+            if (id == "optional_tools") {
+                found_optional = true;
+                VZ_CHECK_MSG(check.value("status", "") == "pass" ||
+                                 check.value("status", "") == "info",
+                             "optional_tools is info/pass, never degraded");
+                const auto& d = check["detail"];
+                VZ_CHECK_MSG(d.contains("git") && d["git"].is_boolean() &&
+                                 d.contains("tesseract") && d["tesseract"].is_boolean() &&
+                                 d.contains("pdftotext") && d["pdftotext"].is_boolean() &&
+                                 d.contains("exa_api_key_set") &&
+                                 d["exa_api_key_set"].is_boolean(),
+                             "optional_tools detail has boolean git/tesseract/pdftotext/exa flags");
+            }
+            if (id == "ipc_and_storage") {
+                found_ipc = true;
+                VZ_CHECK_MSG(check["detail"].contains("workspace_key") &&
+                                 check["detail"].contains("registry_path"),
+                             "ipc_and_storage reports workspace_key and registry_path");
+                const std::string home_env = vibezoo::platform::path_to_utf8(
+                    vibezoo::platform::vibezoo_home());
+                VZ_CHECK_MSG(home_env.empty() ||
+                                 check["detail"].value("registry_path", "").find(home_env) !=
+                                     std::string::npos,
+                             "registry_path is VIBEZOO_HOME-aware: " +
+                                 check["detail"].value("registry_path", ""));
+            }
+        }
+        VZ_CHECK_MSG(found_optional, "doctor includes optional_tools check");
+        VZ_CHECK_MSG(found_ipc, "doctor includes ipc_and_storage check");
     }
 }
 

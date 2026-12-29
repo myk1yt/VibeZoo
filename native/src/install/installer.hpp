@@ -86,16 +86,20 @@ std::optional<std::string> path_add_entry(std::string_view current, std::string_
 std::optional<std::string> path_remove_entry(std::string_view current, std::string_view entry);
 
 // Resolves the cmd.exe-safe install target (§7.2 step 2): default bin dir or
-// requested_bin_dir, 8.3 short-path alias when unsafe, then ProgramData /
-// SystemDrive fallbacks. create_dirs also creates parent directories.
+// requested_bin_dir, and the user-owned 8.3 short-path alias when the path is
+// unsafe. Shared machine directories are never used: on failure this returns
+// an empty path and fills *error_out with fail-closed guidance. create_dirs
+// also creates parent directories and verifies writability.
 std::filesystem::path resolve_install_target(const std::filesystem::path& requested_bin_dir,
-                                             bool create_dirs);
+                                             bool create_dirs,
+                                             std::string* error_out = nullptr);
 
 // Canonical path equality (case-insensitive on Windows).
 bool same_path(const std::filesystem::path& a, const std::filesystem::path& b);
 
-// Explicit --zoo-settings path (file or dir) else first discovered VS Code
-// globalStorage settings dir. Empty when nothing can be resolved.
+// Explicit --zoo-settings path (file or dir) else the first actually-existing
+// VS Code (or VS Code Insiders) globalStorage settings dir, else the first
+// discovered dir. Empty when nothing can be resolved.
 std::filesystem::path resolve_settings_file(const std::filesystem::path& explicit_path);
 std::filesystem::path resolve_settings_dir(const std::filesystem::path& explicit_path);
 
@@ -141,6 +145,7 @@ std::string render_custom_modes_without_vibezoo(std::string_view yaml);
 std::size_t count_retired_tool_refs(std::string_view text);
 
 struct UninstallOptions {
+    std::string tools = "all";            // all|zoo-code|antigravity|claude-code|cursor|cline
     std::filesystem::path zoo_settings;
     bool json = false;
 };

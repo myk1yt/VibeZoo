@@ -34,12 +34,16 @@
         "snippet_path": "description"
       }
     ],
-    "search_order": ["mysearch", "ddg"],
+    "search_order": [
+      "mysearch",
+      "ddg"
+    ],
     "fallback_on_empty": true,
     "fetch": {
       "max_redirects": 5,
       "timeout_ms": 15000
-    }
+    },
+    "accept_language": "en-US,en;q=0.9"
   },
   "audit": {
     "secret_patterns": [
@@ -48,10 +52,19 @@
     ],
     "entropy_threshold": 4.5,
     "oversized_function_lines": 80,
-    "god_class_methods": 15
+    "god_class_methods": 15,
+    "allow_linter": false,
+    "complexity_warn": 10,
+    "complexity_high": 15,
+    "max_nesting_depth": 4,
+    "complexity_spike_delta": 2
   },
   "code_graph": {
-    "exclude": ["dist/**", "**/*.generated.ts", "target/**"],
+    "exclude": [
+      "dist/**",
+      "**/*.generated.ts",
+      "target/**"
+    ],
     "max_file_bytes": 1048576
   },
   "inspect": {

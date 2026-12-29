@@ -643,7 +643,59 @@ async function main() {
     assert.ok(ko['vibezoo.showHelp.title'].includes('도움말'));
   });
 
-  // ── Summary ────────────────────────────────────────────────────────
+  // \u2500\u2500 NativeBinaryManager: --workspace/--zoo-settings pass-through \u2500
+  await test('NativeBinaryManager: doInstall + runDoctor pass --zoo-settings and --workspace', async () => {
+    const cp = require('child_process');
+    const calls = [];
+    const origExecFile = cp.execFile;
+    cp.execFile = (binary, args, options, cb) => {
+      calls.push({ binary, args });
+      const callback = typeof options === 'function' ? options : cb;
+      const payload = args.includes('doctor')
+        ? JSON.stringify({ overall: 'healthy', checks: [] })
+        : JSON.stringify({ status: 'installed', errors: [] });
+      process.nextTick(() => callback(null, payload, ''));
+    };
+    const origFolders = vscodeMock.workspace.workspaceFolders;
+    try {
+      const binDir = path.join(VIBEZOO_HOME, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const exe = path.join(binDir, EXE_NAME);
+      if (!fs.existsSync(exe)) fs.writeFileSync(exe, 'stub');
+      const wsRoot = path.join(SANDBOX, 'ws-root');
+      fs.mkdirSync(wsRoot, { recursive: true });
+      vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: wsRoot } }];
+      const modPath = require.resolve('../out/native/NativeBinaryManager');
+      delete require.cache[modPath];
+      const { NativeBinaryManager } = require('../out/native/NativeBinaryManager');
+      const mgr = new NativeBinaryManager({
+        extensionPath: path.join(__dirname, '..'),
+        extensionMode: vscodeMock.ExtensionMode.Production,
+      });
+      const report = await mgr.runDoctor(true);
+      assert.ok(report && report.overall === 'healthy', 'runDoctor returns parsed JSON');
+      const doctorCall = calls.find((c) => c.args[0] === 'doctor');
+      assert.ok(doctorCall, 'doctor invoked');
+      const wsIdx = doctorCall.args.indexOf('--workspace');
+      assert.ok(wsIdx > 0 && doctorCall.args[wsIdx + 1] === wsRoot, '--workspace <workspaceFolders[0]> passed');
+      const zsIdx = doctorCall.args.indexOf('--zoo-settings');
+      assert.ok(zsIdx > 0, 'doctor --zoo-settings passed');
+      assert.strictEqual(doctorCall.args[zsIdx + 1], getGlobalMcpSettingsPath(), 'doctor settings path matches VscodePaths');
+
+      const ok = await mgr.ensureInstalledAndConfigured();
+      assert.strictEqual(ok, true, 'doInstall succeeds with mocked JSON');
+      const installCall = calls.find((c) => c.args[0] === 'install');
+      assert.ok(installCall, 'install invoked');
+      const izIdx = installCall.args.indexOf('--zoo-settings');
+      assert.ok(izIdx > 0 && installCall.args[izIdx + 1] === getGlobalMcpSettingsPath(), 'install --zoo-settings passed');
+      assert.deepStrictEqual(installCall.args.slice(0, 3), ['install', '--tools', 'zoo-code']);
+    } finally {
+      vscodeMock.workspace.workspaceFolders = origFolders;
+      cp.execFile = origExecFile;
+    }
+  });
+
+  // \u2500\u2500 Summary \u2500───────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length > 0) {
     process.exitCode = 1;

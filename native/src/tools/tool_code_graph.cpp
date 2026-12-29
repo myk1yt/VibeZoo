@@ -722,10 +722,9 @@ std::vector<fs::path> changed_files(const fs::path& root, std::string* diag) {
     std::string root_error;
     const fs::path repo_root = git_repo_root(root, root_error);
     if (repo_root.empty()) return files;
-    platform::ProcessSpec spec;
-    spec.command = git;
-    spec.args = {L"diff", L"--name-status", L"-z", L"-M", L"--diff-filter=ACMRD", L"HEAD"};
-    spec.cwd = repo_root.wstring();
+    platform::ProcessSpec spec = make_hardened_git_spec(
+        git, repo_root,
+        {L"diff", L"--name-status", L"-z", L"-M", L"--diff-filter=ACMRD", L"HEAD"});
     platform::ProcessResult result;
     try {
         result = platform::ProcessRunner::run(spec);

@@ -10,15 +10,19 @@
 #include <vector>
 
 #include "mcp/mcp_stdio.hpp"
+#include "platform/process.hpp"
 
 namespace vibezoo::tools {
 
-// Priority: (a) explicit target_path (regular file -> parent_path()),
-// (b) VIBEZOO_WORKSPACE_ROOT, (c) current_path() (Zoo Code sets cwd to
-// workspaceFolders[0]). Throws mcp::ToolError on a forbidden root.
+// Workspace boundary: VIBEZOO_WORKSPACE_ROOT when set, else current_path()
+// (Zoo Code sets cwd to workspaceFolders[0]). An explicit target_path
+// (absolute, or relative to that boundary) is normalized and validated with
+// path_within(base_root); when it names a regular file its parent becomes the
+// returned root. Throws mcp::ToolError on escape or a forbidden root.
 std::filesystem::path resolve_workspace_root(const std::optional<std::string>& target_path);
 
-// Confines candidate inside root (both canonicalized first):
+// Confines candidate inside root (both canonicalized first). A relative
+// candidate resolves against root (root / candidate), never the process cwd:
 // - non-existent candidate: canonicalize parent_path() + filename, rejecting
 //   ".." / "." filenames;
 // - Windows: case-insensitive prefix match with trailing separator boundary
@@ -27,10 +31,19 @@ std::filesystem::path resolve_workspace_root(const std::optional<std::string>& t
 std::filesystem::path confine_to_directory(const std::filesystem::path& root,
                                            const std::filesystem::path& candidate);
 
-// Runs `git -C <root> rev-parse --show-toplevel` through the absolute git
-// resolved by platform::resolve_executable. Returns the repo root path (empty
-// when git is unavailable or root is not inside a work tree). `error` carries
-// a clean "git unavailable" message when resolution fails.
+// Builds a hardened git ProcessSpec running `git <subargs>` in `cwd`: injects
+// global config overrides that disable repo-controlled code execution
+// (-c core.fsmonitor=false -c core.hooksPath=NUL -c protocol.ext.allow=never
+// -c credential.helper=) and adds --no-textconv to `git diff` subcommands.
+platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
+                                             const std::filesystem::path& cwd,
+                                             std::vector<std::wstring> subargs);
+
+// Runs `git rev-parse --show-toplevel` through the absolute git resolved by
+// platform::resolve_executable (with make_hardened_git_spec). Returns the
+// repo root path (empty when git is unavailable or root is not inside a work
+// tree). `error` carries a clean "git unavailable" message when resolution
+// fails.
 std::filesystem::path git_repo_root(const std::filesystem::path& root, std::string& error);
 
 // Case-insensitive (Windows) / exact (POSIX) containment test with a trailing

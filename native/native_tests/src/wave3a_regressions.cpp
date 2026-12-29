@@ -132,6 +132,244 @@ void test_junction(const fs::path& root) {
     VZ_CHECK(vztest::read_text(ws / "inside.ts").find("junctionRenamed") != std::string::npos);
 }
 
+// ---- FIX-010 / FIX-032 / FIX-033 walker semantics -------------------------
+std::string rel_disp(const fs::path& root, const fs::path& p) {
+    return vibezoo::ast::relative_display(root, p);
+}
+
+bool contains_rel(const std::vector<fs::path>& files, const fs::path& root,
+                  const std::string& rel) {
+    for (const fs::path& f : files) {
+        if (vibezoo::ast::relative_display(root, f) == rel) return true;
+    }
+    return false;
+}
+
+void test_walker_semantics(const fs::path& root) {
+    namespace ast = vibezoo::ast;
+
+    // FIX-010: forward-slash relative convention + glob matching on Windows.
+    {
+        const fs::path ws = root / "walker_patterns";
+        vztest::write_text(ws / "src" / "sub" / "a.ts", "export const a = 1;\n");
+        vztest::write_text(ws / "src" / "top.ts", "export const t = 1;\n");
+        vztest::write_text(ws / "lib" / "b.ts", "export const b = 2;\n");
+        vztest::write_text(ws / "src" / "c++" / "main.cpp", "int main() { return 0; }\n");
+        vztest::write_text(ws / "src" / "c++" / "nested" / "deep.cpp", "int deep() { return 0; }\n");
+
+        const std::string disp = rel_disp(ws, ws / "src" / "sub" / "a.ts");
+        VZ_CHECK_MSG(disp == "src/sub/a.ts" && disp.find('\\') == std::string::npos,
+                     "relative_display uses forward slashes: " + disp);
+        VZ_CHECK_MSG(ast::relative_display(ws, ws / "src" / "sub" / "a.ts") ==
+                             ast::relative_display(ws / "", ws / "src" / "sub" / "a.ts") &&
+                         ast::relative_display(ws, ws) == ".",
+                     "relative_display handles trailing-slash root and the root itself");
+
+        const auto ts = ast::walk_workspace(ws, "src/**/*.ts");
+        VZ_CHECK_MSG(ts.size() == 2 && contains_rel(ts, ws, "src/sub/a.ts") &&
+                         contains_rel(ts, ws, "src/top.ts"),
+                     "file_patterns src/**/*.ts matches nested + top src files (got " +
+                         std::to_string(ts.size()) + ")");
+        VZ_CHECK_MSG(!contains_rel(ts, ws, "lib/b.ts"), "src/**/*.ts excludes lib/b.ts");
+
+        const auto cpp = ast::walk_workspace(ws, "src/c++/*.cpp");
+        VZ_CHECK_MSG(cpp.size() == 1 && contains_rel(cpp, ws, "src/c++/main.cpp"),
+                     "file_patterns src/c++/*.cpp matches exactly main.cpp (got " +
+                         std::to_string(cpp.size()) + ")");
+        VZ_CHECK_MSG(!contains_rel(cpp, ws, "src/c++/nested/deep.cpp"),
+                     "single * does not cross '/'");
+
+        const auto star_only = ast::walk_workspace(ws, "src/*.ts");
+        VZ_CHECK_MSG(star_only.size() == 1 && contains_rel(star_only, ws, "src/top.ts"),
+                     "src/*.ts does not match nested src/sub/a.ts");
+
+        // Fail-closed: malformed / empty-pattern input throws, never match-all.
+        bool threw = false;
+        try {
+            (void)ast::walk_workspace(ws, "src/[abc");
+        } catch (const std::exception& e) {
+            threw = std::string(e.what()).find("invalid file_patterns") != std::string::npos;
+        }
+        VZ_CHECK_MSG(threw, "malformed file_patterns throws instead of matching everything");
+        bool threw_empty = false;
+        try {
+            (void)ast::walk_workspace(ws, " , ; ");
+        } catch (const std::exception&) {
+            threw_empty = true;
+        }
+        VZ_CHECK_MSG(threw_empty, "blank-only file_patterns throws (no silent match-all)");
+        bool threw_match = false;
+        try {
+            (void)ast::matches_file_patterns(ws, ws / "src" / "top.ts", "[");
+        } catch (const std::exception&) {
+            threw_match = true;
+        }
+        VZ_CHECK_MSG(threw_match, "matches_file_patterns throws on invalid pattern");
+        VZ_CHECK_MSG(ast::matches_file_patterns(ws, ws / "src" / "top.ts", ""),
+                     "empty file_patterns keeps matching everything");
+    }
+
+    // FIX-033: gitignore semantics.
+    {
+        const fs::path ws = root / "walker_gitignore";
+        vztest::write_text(ws / ".gitignore", "src/test\nlogs/\nlogs_dir/\n");
+        vztest::write_text(ws / "src" / "test" / "foo.ts", "export const foo = 1;\n");
+        vztest::write_text(ws / "src" / "testing_utils.ts", "export const ok = 1;\n");
+        vztest::write_text(ws / "logs", "plain file named logs\n");
+        vztest::write_text(ws / "logs_dir" / "inner.ts", "export const nested = 1;\n");
+        const auto files = ast::walk_workspace(ws, "", false);
+        VZ_CHECK_MSG(contains_rel(files, ws, "src/testing_utils.ts"),
+                     "gitignore `src/test` does not ignore src/testing_utils.ts");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "src/test/foo.ts"),
+                     "gitignore `src/test` ignores the src/test directory");
+        VZ_CHECK_MSG(contains_rel(files, ws, "logs"),
+                     "gitignore `logs/` does not ignore a file named logs");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "logs_dir/inner.ts"),
+                     "gitignore `logs_dir/` ignores the logs_dir directory");
+        VZ_CHECK_MSG(contains_rel(files, ws, ".gitignore"), "root .gitignore file itself is walked");
+    }
+
+    // FIX-033: negation cannot override user-configured excludes; dir-only and
+    // internal-slash anchoring, `**/` zero segments.
+    {
+        const fs::path ws = root / "walker_exclude_priority";
+        vztest::write_text(ws / ".gitignore", "!keep.generated.ts\ngen/\n**/deep.ts\n");
+        vztest::write_text(ws / "keep.generated.ts", "export const keep = 1;\n");
+        vztest::write_text(ws / "plain.ts", "export const plain = 1;\n");
+        vztest::write_text(ws / "gen" / "a.ts", "export const a = 1;\n");
+        vztest::write_text(ws / "x" / "deep.ts", "export const d = 1;\n");
+        vztest::write_text(ws / "deep.ts", "export const top = 1;\n");
+        ast::WalkOptions options;
+        options.exclude = {"*.generated.ts"};
+        const auto files = ast::walk_workspace(ws, "", true, {}, &options);
+        VZ_CHECK_MSG(!contains_rel(files, ws, "keep.generated.ts"),
+                     "config exclude beats .gitignore negation");
+        VZ_CHECK_MSG(contains_rel(files, ws, "plain.ts"), "config exclude keeps unrelated files");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "gen/a.ts"), "gen/ ignores the gen directory");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "x/deep.ts") && !contains_rel(files, ws, "deep.ts"),
+                     "**/deep.ts matches at zero and one directory depth");
+    }
+
+    // FIX-033: hard-coded skips. build/dist/out/target only at depth 0.
+    {
+        const fs::path ws = root / "walker_skipped_dirs";
+        vztest::write_text(ws / "src" / "target" / "foo.ts", "export const t = 1;\n");
+        vztest::write_text(ws / "pkg" / "build" / "bar.ts", "export const b = 1;\n");
+        vztest::write_text(ws / "target" / "root.ts", "export const r = 1;\n");
+        vztest::write_text(ws / "build" / "root.ts", "export const r2 = 1;\n");
+        vztest::write_text(ws / "node_modules" / "pkg" / "index.ts", "export const n = 1;\n");
+        vztest::write_text(ws / ".git" / "hooks" / "hook.ts", "export const g = 1;\n");
+        vztest::write_text(ws / "__pycache__" / "x.ts", "export const p = 1;\n");
+        vztest::write_text(ws / ".cache" / "x.ts", "export const c = 1;\n");
+        vztest::write_text(ws / ".nuxt" / "x.ts", "export const nu = 1;\n");
+        const auto files = ast::walk_workspace(ws, "", true);
+        VZ_CHECK_MSG(contains_rel(files, ws, "src/target/foo.ts"),
+                     "src/target/foo.ts is still scanned (target skipped only at depth 0)");
+        VZ_CHECK_MSG(contains_rel(files, ws, "pkg/build/bar.ts"),
+                     "pkg/build/bar.ts is still scanned");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "target/root.ts") &&
+                         !contains_rel(files, ws, "build/root.ts"),
+                     "root-level target/ and build/ are skipped");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "node_modules/pkg/index.ts") &&
+                         !contains_rel(files, ws, ".git/hooks/hook.ts") &&
+                         !contains_rel(files, ws, "__pycache__/x.ts") &&
+                         !contains_rel(files, ws, ".cache/x.ts") &&
+                         !contains_rel(files, ws, ".nuxt/x.ts"),
+                     "vendor/cache directories are skipped at any depth");
+    }
+
+    // FIX-033: intermediate .gitignore along only_dir path is honored.
+    {
+        const fs::path ws = root / "walker_intermediate_ignore";
+        vztest::write_text(ws / "pkg" / ".gitignore", "skip.ts\n");
+        vztest::write_text(ws / "pkg" / "inner" / "skip.ts", "export const s = 1;\n");
+        vztest::write_text(ws / "pkg" / "inner" / "keep.ts", "export const k = 1;\n");
+        const auto files = ast::walk_workspace(ws, "", true, ws / "pkg" / "inner");
+        VZ_CHECK_MSG(!contains_rel(files, ws, "pkg/inner/skip.ts") &&
+                         contains_rel(files, ws, "pkg/inner/keep.ts"),
+                     "only_dir walk loads intermediate pkg/.gitignore");
+    }
+
+    // FIX-033: ReDoS payload runs in linear time.
+    {
+        const fs::path ws = root / "walker_redos";
+        const std::string name = std::string(200, 'a') + ".ts";
+        vztest::write_text(ws / ".gitignore", "*a*a*a*a*a*a*a*a*a*a*b\n");
+        vztest::write_text(ws / name, "export const x = 1;\n");
+        vztest::write_text(ws / "normal.ts", "export const n = 1;\n");
+        const std::string payload = "*a*a*a*a*a*a*a*a*a*a*b";
+        // warm up once (first-call thread_local row allocation)
+        (void)ast::matches_file_patterns(ws, ws / name, payload);
+        const auto start = std::chrono::steady_clock::now();
+        const bool hit = ast::matches_file_patterns(ws, ws / name, payload);
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+        VZ_CHECK_MSG(!hit && us < 10000,
+                     "ReDoS payload *a...b completes in linear time: " + std::to_string(us) + " us");
+        const auto wstart = std::chrono::steady_clock::now();
+        const auto files = ast::walk_workspace(ws, "", true);
+        const auto wms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - wstart)
+                             .count();
+        VZ_CHECK_MSG(wms < 500 && contains_rel(files, ws, "normal.ts") &&
+                         contains_rel(files, ws, name),
+                     "walk with ReDoS .gitignore completes fast: " + std::to_string(wms) + " ms");
+    }
+
+    // FIX-032: reparse tag predicate and long-path discovery.
+    {
+        VZ_CHECK_MSG(vibezoo::ast::is_traversal_reparse_tag(0xA0000003u),
+                     "IO_REPARSE_TAG_MOUNT_POINT is a traversal tag");
+        VZ_CHECK_MSG(vibezoo::ast::is_traversal_reparse_tag(0xA000000Cu),
+                     "IO_REPARSE_TAG_SYMLINK is a traversal tag");
+        VZ_CHECK_MSG(!vibezoo::ast::is_traversal_reparse_tag(0x9000001Au),
+                     "OneDrive cloud placeholder tag is traversable");
+        VZ_CHECK_MSG(!vibezoo::ast::is_traversal_reparse_tag(0x9000001Cu),
+                     "ProjFS tag is traversable");
+        VZ_CHECK_MSG(!vibezoo::ast::is_traversal_reparse_tag(0x80000017u),
+                     "WOF compression tag is traversable");
+
+        const fs::path ws = root / "walker_long";
+        fs::path deep = ws;
+        const std::string component(28, 'b');
+        for (int i = 0; i < 9; ++i) deep /= component + std::to_string(i);
+        const fs::path long_file = deep / "found.ts";
+        vztest::write_text(long_file, "export const longFound = 1;\n");
+        VZ_CHECK_MSG(long_file.wstring().size() > 300, "long fixture exceeds 300 chars");
+        const auto files = ast::walk_workspace(ws, "", true);
+        VZ_CHECK_MSG(files.size() == 1 &&
+                         fs::path(vibezoo::ast::relative_display(ws, files.front())).filename() ==
+                             "found.ts",
+                     "walker discovers a >260-char nested file (got " +
+                         std::to_string(files.size()) + ")");
+
+        // Symlink file (when the OS lets us create one) is skipped.
+        const fs::path link_ws = root / "walker_symlink_file";
+        vztest::write_text(link_ws / "real.ts", "export const real = 1;\n");
+        const fs::path link = link_ws / "linked.ts";
+        {
+            std::error_code stale_ec;
+            fs::remove(link, stale_ec);
+        }
+        const vztest::RunResult made = vztest::run_exe(
+            L"cmd.exe", {L"/c", L"mklink", link.wstring(), (link_ws / "real.ts").wstring()}, root,
+            15000);
+        if (made.exit_code == 0) {
+            const auto linked_files = ast::walk_workspace(link_ws, "", true);
+            VZ_CHECK_MSG(linked_files.size() == 1 &&
+                             linked_files.front().filename() == "real.ts",
+                         "walker skips symlinked file entries");
+        } else {
+            vztest::logf("[wave3a] symlink file fixture skipped: %s\n", made.err.c_str());
+        }
+        {
+            std::error_code cleanup_ec;
+            fs::remove(link, cleanup_ec);
+        }
+    }
+}
+
 void test_paths_and_long_path(const fs::path& root) {
     const std::string korean = "한글/경로/파일.ts";
     const fs::path roundtrip = vibezoo::platform::path_from_utf8(korean);
@@ -983,6 +1221,7 @@ int main() {
     fs::current_path(root);
     test_confinement(root);
     test_junction(root);
+    test_walker_semantics(root);
     test_paths_and_long_path(root);
     test_graph(root);
     test_git_impact(root);

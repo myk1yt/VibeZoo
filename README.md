@@ -45,7 +45,7 @@ VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code c
 
 macOS and Linux are not supported in v0.17. The extension declares `"os": ["win32"]` so it will not install on other platforms.
 
-After `vibezoo install`, `vibezoo` is available in new terminals: the installer adds `%USERPROFILE%\.vibezoo\bin` to your user `PATH` (restart your terminal to pick it up). If the installer falls back to a non-default bin directory (e.g. a user profile path that is unsafe for cmd), PATH registration is skipped and reported as `path: skipped`.
+After `vibezoo install`, `vibezoo` is available in new terminals: the installer adds `%USERPROFILE%\.vibezoo\bin` to your user `PATH` (restart your terminal to pick it up). When the user profile path is unsafe for cmd.exe, the installer tries the current user's 8.3 short-path alias; if neither is usable it fails closed (no shared-machine fallback directories) and asks you to set `VIBEZOO_HOME` to a user-owned space-free directory.
 
 ## Install
 
@@ -71,7 +71,7 @@ Install VibeZoo for me:
    ```powershell
    code --install-extension vibezoo-win32-x64-0.17.0.vsix
    ```
-3. Restart VS Code. On activation the extension runs `vibezoo.exe install --tools zoo-code --json`, which copies the bundled binary to `%USERPROFILE%\.vibezoo\bin\vibezoo.exe`, registers the `vibezoo` MCP server in Zoo Code's global `mcp_settings.json` (stdio, `serve-stdio`, the 6 tools in `alwaysAllow`), and merges the 6 custom modes into `custom_modes.yaml`.
+3. Restart VS Code. On activation the extension runs `vibezoo.exe install --tools zoo-code --json`, which copies the bundled binary to `%USERPROFILE%\.vibezoo\bin\vibezoo.exe`, registers the `vibezoo` MCP server in Zoo Code's global `mcp_settings.json` (stdio, `serve-stdio`; only the read-only `vz_code_graph` tool is auto-approved in `alwaysAllow`, you can add more tools yourself), and merges the 6 custom modes into `custom_modes.yaml`.
 
 If you prefer to install without the extension, download `vibezoo.exe` alone and run:
 
@@ -107,7 +107,7 @@ List every caller and every file that would break if I rename or move it.
 **2. Security audit before a commit**
 
 ```text
-Run vz_audit with action="diff" and base_ref="HEAD".
+Run vz_audit with action="diff" (base_ref="" or omitted audits all uncommitted work: staged, unstaged, and untracked files; base_ref="HEAD" compares the working tree to HEAD; base_ref="HEAD~1" audits a commit range).
 Show me any secret findings and functions over the complexity threshold in my uncommitted changes.
 ```
 
@@ -130,13 +130,15 @@ open the Image file path in the response, and transcribe what I wrote.
 
 Everything the tools do can be tuned in `%USERPROFILE%\.vibezoo\config.json` (created by `vibezoo install` on first install, with the built-in defaults). The binary only reads this file — delete it to reset everything to defaults.
 
-- `web` — search engines: add your own (`html_scrape` or `json_api` type), override the built-in exa/ddg by reusing their names, and set `search_order` for fallback chains. Placeholders: `{query}`, `{max_results}`, `{env:NAME}` for credentials. Every engine URL still passes the SSRF deny-list.
-- `audit` — extra `secret_patterns` (your own key formats), `entropy_threshold`, complexity thresholds.
+- `web` — search engines: add your own (`html_scrape` or `json_api` type), override the built-in exa/ddg by reusing their names (a partial override such as `{"name":"ddg","url":"..."}` merges over the built-in engine), and set `search_order` for fallback chains. `web.accept_language` (default `en-US,en;q=0.9`) sets the `Accept-Language` header for page fetches. Engine `method` accepts `GET` or `POST`; `json_api` engines require `results_path`, `title_path`, and `link_path` (`snippet_path` is optional). Placeholders: `{query}`, `{max_results}`, `{env:NAME}` for credentials. Every engine URL still passes the SSRF deny-list.
+- `audit` — `secret_patterns` (your own key formats), `entropy_threshold`, `oversized_function_lines`, `god_class_methods`, `complexity_warn` (10), `complexity_high` (15), `max_nesting_depth` (4), `complexity_spike_delta` (2), and `allow_linter` (default `false`: `vz_audit(run_linter=true)` is opt-in for security).
 - `code_graph` — additional `exclude` globs and `max_file_bytes` for parsing.
 - `inspect` — default OCR language and explicit `tesseract_path` / `pdftotext_path`.
 - `refactor` — `fuzzy_threshold` and `backup_keep_days` for old-backup cleanup.
 
-Commands: `vibezoo --help` shows every command, `vibezoo config default` prints the defaults, `vibezoo config validate` checks your file, and `vibezoo doctor` surfaces config problems as warnings. A commented starting point lives at `native/adapters/config.example.json`.
+Commands: `vibezoo --help` shows every command, `vibezoo config default` prints the defaults, `vibezoo config validate` checks your file (unknown keys are rejected by name; a missing file validates as defaults), and `vibezoo doctor` surfaces config problems as warnings. Edits to `config.json` are picked up by a running `serve-stdio` session without a restart; a file that fails to parse keeps the last valid settings. A commented starting point lives at `native/adapters/config.example.json`.
+
+Use `--lang <tag>` on any command (`vibezoo --help --lang ko`, `vibezoo doctor --lang ko`) to force a CLI locale, or set `VIBEZOO_LANG`. The CLI ships 20 locale catalogs with English fallback.
 
 ## Uninstall
 
@@ -144,7 +146,7 @@ Commands: `vibezoo --help` shows every command, `vibezoo config default` prints 
    ```powershell
    .\vibezoo.exe uninstall --tools zoo-code
    ```
-   This removes the `vibezoo` entry from Zoo Code's `mcp_settings.json`, the six VibeZoo custom modes from `custom_modes.yaml` (backups are kept next to each file), and `%USERPROFILE%\.vibezoo\bin` from your user `PATH`. The `vibezoo.exe` copy in `%USERPROFILE%\.vibezoo\bin` is left in place; delete that folder if you no longer need it.
+   `--tools` accepts `all`, `zoo-code`, `antigravity`, `claude-code`, `cursor`, and `cline`, mirroring `install`. This removes the `vibezoo` entry from Zoo Code's `mcp_settings.json`, the six VibeZoo custom modes from `custom_modes.yaml` (backups are kept next to each file), and `%USERPROFILE%\.vibezoo\bin` from your user `PATH`. The `vibezoo.exe` copy in `%USERPROFILE%\.vibezoo\bin` is left in place; delete that folder if you no longer need it.
 2. Uninstall the **VibeZoo** extension from the Extensions view in VS Code.
 3. Optional cleanup: delete `%USERPROFILE%\.zoo-code\yocto` (snapshots), `%USERPROFILE%\.vibezoo-errors` (error registry), and `%USERPROFILE%\.vibezoo`, and remove the `.yoloignore` and `.zoo` starter files from your projects.
 
@@ -159,7 +161,7 @@ Run `VibeZoo: Install Native Binary` from the Command Palette, or set `vibezoo.b
 vibezoo.exe doctor --json
 ```
 
-The report covers the binary, install location, MCP settings, custom modes, workspace `.zoo/config.json`, user `config.json`, optional tools, and network. `VibeZoo: Self Check` in VS Code shows the same picture from inside the editor.
+The report covers the binary, install location, MCP settings, custom modes, workspace `.zoo/config.json`, user `config.json`, active-workspace IPC files, and optional tools, plus the network probe. The `optional_tools` check reports availability of `git`, `tesseract`, `pdftotext`, and whether `EXA_API_KEY` is set (boolean only, never the value); missing optional tools are reported at info level and never degrade the health status. Use `--workspace <dir>` to inspect a specific workspace and `--zoo-settings <path>` to point at a specific Zoo Code `mcp_settings.json` (default: the first existing VS Code or VS Code Insiders globalStorage directory). `VibeZoo: Self Check` in VS Code shows the same picture from inside the editor.
 
 **`vz_web` fails behind a corporate proxy**
 Set the proxy before starting VS Code:

@@ -20,6 +20,8 @@ struct ModeBlock {
 
 struct ModesDoc {
     bool has_key = false;
+    bool parse_error = false;            // file cannot be merged safely (FIX-065)
+    std::string error;                   // human-readable parse error message
     int item_indent = 0;                 // indentation of the sequence items
     std::vector<std::string> header;     // lines before customModes:
     std::vector<std::string> pre_items;  // trivia between key and first item

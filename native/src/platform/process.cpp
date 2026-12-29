@@ -2,11 +2,15 @@
 #include "process.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cwctype>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "platform/platform.hpp"
 
@@ -61,9 +65,36 @@ bool is_absolute_path(const std::wstring& command) {
     return false;
 }
 
+// Owning wrapper for a Win32 HANDLE. Closes on scope exit so every error path
+// (CreatePipe/SetInformation/Assign/Resume/thread-creation failures) leaks
+// nothing. Never stores INVALID_HANDLE_VALUE.
+class UniqueHandle {
+public:
+    UniqueHandle() = default;
+    ~UniqueHandle() { reset(); }
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
+
+    HANDLE get() const { return handle_; }
+    bool valid() const { return handle_ != nullptr; }
+
+    void reset(HANDLE next = nullptr) {
+        if (handle_ != nullptr) ::CloseHandle(handle_);
+        handle_ = next;
+    }
+    HANDLE release() {
+        HANDLE released = handle_;
+        handle_ = nullptr;
+        return released;
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+};
+
 struct PipePair {
-    HANDLE read = nullptr;
-    HANDLE write = nullptr;
+    UniqueHandle read;
+    UniqueHandle write;
 };
 
 bool create_pipe(PipePair& pair) {
@@ -71,16 +102,57 @@ bool create_pipe(PipePair& pair) {
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;  // child inherits the write end
     sa.lpSecurityDescriptor = nullptr;
-    if (::CreatePipe(&pair.read, &pair.write, &sa, 0) == 0) return false;
+    HANDLE read_end = nullptr;
+    HANDLE write_end = nullptr;
+    if (::CreatePipe(&read_end, &write_end, &sa, 0) == 0) return false;
+    pair.read.reset(read_end);
+    pair.write.reset(write_end);
     // parent read end must NOT leak into grandchildren
-    if (::SetHandleInformation(pair.read, HANDLE_FLAG_INHERIT, 0) == 0) {
-        ::CloseHandle(pair.read);
-        ::CloseHandle(pair.write);
-        pair.read = pair.write = nullptr;
+    if (::SetHandleInformation(pair.read.get(), HANDLE_FLAG_INHERIT, 0) == 0) {
+        pair.read.reset();
+        pair.write.reset();
         return false;
     }
     return true;
 }
+
+// Aborts a thread stuck in synchronous pipe I/O (ReadFile/WriteFile) with the
+// documented cancellation API, then joins it. Bounded so a stubborn kernel
+// wait can never turn into an unbounded join.
+class ThreadGuard {
+public:
+    ThreadGuard() = default;
+    ~ThreadGuard() {
+        if (!thread_.joinable()) return;
+        cancel_synchronous();
+        thread_.join();
+    }
+    ThreadGuard(const ThreadGuard&) = delete;
+    ThreadGuard& operator=(const ThreadGuard&) = delete;
+
+    template <typename Fn, typename... Args>
+    void start(Fn&& fn, Args&&... args) {
+        thread_ = std::thread(std::forward<Fn>(fn), std::forward<Args>(args)...);
+    }
+    bool joinable() const { return thread_.joinable(); }
+    HANDLE native_handle() { return thread_.native_handle(); }
+    void join() {
+        if (thread_.joinable()) thread_.join();
+    }
+    // Bounded CancelSynchronousIo retry loop until the thread signal is set.
+    void cancel_synchronous() {
+        if (!thread_.joinable()) return;
+        const HANDLE th = thread_.native_handle();
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (::WaitForSingleObject(th, 0) == WAIT_OBJECT_0) break;
+            ::CancelSynchronousIo(th);
+            ::WaitForSingleObject(th, 50);
+        }
+    }
+
+private:
+    std::thread thread_;
+};
 
 void drain_thread(HANDLE read, std::size_t cap, std::string& sink) {
     char buf[8192];
@@ -94,6 +166,180 @@ void drain_thread(HANDLE read, std::size_t cap, std::string& sink) {
         // beyond the cap: keep reading (discarding) so the child never blocks
     }
 }
+
+// Environment allowlist for child processes (inherit_secrets == false).
+// Deliberately excludes every credential-bearing variable (EXA_API_KEY,
+// AWS_*, GITHUB_*, OPENAI_*, ANTHROPIC_*, *_TOKEN, *_SECRET, *_KEY).
+constexpr const wchar_t* const kAllowedEnvNames[] = {
+    L"PATH",         L"PATHEXT",   L"SystemRoot", L"ComSpec", L"TEMP",
+    L"TMP",          L"USERPROFILE", L"HOME",     L"APPDATA", L"LOCALAPPDATA",
+    L"ProgramFiles", L"ProgramFiles(x86)", L"NUMBER_OF_PROCESSORS", L"LANG",
+    L"LC_ALL",       L"TESSDATA_PREFIX", L"GOPATH", L"GOROOT", L"GOCACHE",
+    L"NODE_PATH",
+};
+
+bool env_name_equal(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (::towlower(a[i]) != ::towlower(b[i])) return false;
+    }
+    return true;
+}
+
+bool env_name_less(const std::wstring& a, const std::wstring& b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const wint_t la = ::towlower(a[i]);
+        const wint_t lb = ::towlower(b[i]);
+        if (la != lb) return la < lb;
+    }
+    return a.size() < b.size();
+}
+
+std::optional<std::wstring> read_env_value(const wchar_t* name) {
+    const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return std::nullopt;
+    std::wstring value(needed, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(name, value.data(), needed);
+    if (written == 0 || written >= needed) return std::nullopt;
+    value.resize(written);
+    return value;
+}
+
+void upsert_env(std::vector<std::pair<std::wstring, std::wstring>>& entries,
+                const std::wstring& name, const std::wstring& value) {
+    for (auto& entry : entries) {
+        if (env_name_equal(entry.first, name)) {
+            entry.second = value;
+            return;
+        }
+    }
+    entries.emplace_back(name, value);
+}
+
+std::vector<std::pair<std::wstring, std::wstring>> collect_parent_environment() {
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+    LPWCH block = ::GetEnvironmentStringsW();
+    if (block == nullptr) return entries;
+    for (const wchar_t* p = block; *p != L'\0';) {
+        const std::wstring_view entry(p);
+        p += entry.size() + 1;
+        // Keep per-drive pseudo variables ("=C:=C:\...") intact; normal names
+        // are split at the first '='.
+        const std::size_t eq = entry.front() == L'=' ? entry.find(L'=', 1) : entry.find(L'=');
+        if (eq == std::wstring_view::npos || eq == 0) continue;
+        entries.emplace_back(std::wstring(entry.substr(0, eq)),
+                             std::wstring(entry.substr(eq + 1)));
+    }
+    ::FreeEnvironmentStringsW(block);
+    return entries;
+}
+
+// Builds a UTF-16 environment block for CREATE_UNICODE_ENVIRONMENT.
+// inherit_secrets=false starts from the allowlist only; true starts from the
+// full parent block (only used when extra_env is also set). extra_env is
+// merged on top in both modes and wins on name collisions.
+std::vector<wchar_t> build_environment_block(const ProcessSpec& spec) {
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+    if (spec.inherit_secrets) {
+        entries = collect_parent_environment();
+    } else {
+        for (const wchar_t* name : kAllowedEnvNames) {
+            if (const auto value = read_env_value(name)) {
+                entries.emplace_back(name, *value);
+            }
+        }
+    }
+    for (const auto& [name, value] : spec.extra_env) {
+        if (name.empty() || name.front() == L'=' || name.find(L'=') != std::wstring::npos ||
+            name.find(L'\0') != std::wstring::npos || value.find(L'\0') != std::wstring::npos) {
+            throw std::invalid_argument("invalid extra_env entry for child process");
+        }
+        upsert_env(entries, name, value);
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return env_name_less(a.first, b.first); });
+
+    std::vector<wchar_t> block;
+    for (const auto& [name, value] : entries) {
+        block.insert(block.end(), name.begin(), name.end());
+        block.push_back(L'=');
+        block.insert(block.end(), value.begin(), value.end());
+        block.push_back(L'\0');
+    }
+    if (block.empty()) block.push_back(L'\0');
+    block.push_back(L'\0');
+    return block;
+}
+
+// Owns a PROC_THREAD_ATTRIBUTE_LIST built for the STARTUPINFOEX path.
+class ProcAttrList {
+public:
+    ProcAttrList() = default;
+    ~ProcAttrList() { reset(); }
+    ProcAttrList(const ProcAttrList&) = delete;
+    ProcAttrList& operator=(const ProcAttrList&) = delete;
+
+    // Builds a 1-attribute list; returns nullptr when the OS refuses.
+    LPPROC_THREAD_ATTRIBUTE_LIST create() {
+        SIZE_T attr_size = 0;
+        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        if (attr_size == 0) return nullptr;
+        storage_.resize(attr_size);
+        list_ = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage_.data());
+        if (::InitializeProcThreadAttributeList(list_, 1, 0, &attr_size) == 0) {
+            list_ = nullptr;
+            return nullptr;
+        }
+        initialized_ = true;
+        return list_;
+    }
+    void reset() {
+        if (initialized_) ::DeleteProcThreadAttributeList(list_);
+        initialized_ = false;
+        list_ = nullptr;
+    }
+
+private:
+    std::vector<unsigned char> storage_;
+    LPPROC_THREAD_ATTRIBUTE_LIST list_ = nullptr;
+    bool initialized_ = false;
+};
+
+// Hides the parent's inheritable std handles for the duration of
+// CreateProcessW when PROC_THREAD_ATTRIBUTE_HANDLE_LIST is unavailable.
+class StdHandleHider {
+public:
+    StdHandleHider() = default;
+    ~StdHandleHider() { restore(); }
+    StdHandleHider(const StdHandleHider&) = delete;
+    StdHandleHider& operator=(const StdHandleHider&) = delete;
+
+    void hide() {
+        const DWORD ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+        for (int k = 0; k < 3; ++k) {
+            HANDLE h = ::GetStdHandle(ids[k]);
+            DWORD flags = 0;
+            if (h != nullptr && h != INVALID_HANDLE_VALUE &&
+                ::GetHandleInformation(h, &flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0) {
+                if (::SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0) {
+                    hidden_[k] = h;
+                    hidden_flags_[k] = true;
+                }
+            }
+        }
+    }
+    void restore() {
+        for (int k = 0; k < 3; ++k) {
+            if (hidden_flags_[k]) ::SetHandleInformation(hidden_[k], HANDLE_FLAG_INHERIT, TRUE);
+            hidden_flags_[k] = false;
+        }
+    }
+
+private:
+    HANDLE hidden_[3] = {nullptr, nullptr, nullptr};
+    bool hidden_flags_[3] = {false, false, false};
+};
 
 }  // namespace
 
@@ -259,91 +505,79 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
         cmdline += quote_argument(a);
     }
 
+    // Child environment: allowlist by default; the full parent block only
+    // when explicitly requested and no extras need merging (nullptr inherits).
+    std::vector<wchar_t> env_block;
+    LPVOID env_ptr = nullptr;
+    if (!(spec.inherit_secrets && spec.extra_env.empty())) {
+        env_block = build_environment_block(spec);
+        env_ptr = env_block.data();
+    }
+
     PipePair out_pipe;
     PipePair err_pipe;
     if (!create_pipe(out_pipe) || !create_pipe(err_pipe)) {
-        if (out_pipe.read) ::CloseHandle(out_pipe.read);
-        if (out_pipe.write) ::CloseHandle(out_pipe.write);
-        if (err_pipe.read) ::CloseHandle(err_pipe.read);
-        if (err_pipe.write) ::CloseHandle(err_pipe.write);
         throw std::runtime_error("CreatePipe failed for child process");
     }
 
     // Child stdin: NUL device by default (never the parent's MCP stdin pipe,
     // which grandchild git hooks could otherwise read), or a pipe carrying
-    // explicit stdin_data.
-    HANDLE stdin_child = INVALID_HANDLE_VALUE;
-    HANDLE stdin_parent_write = nullptr;
-    std::thread stdin_writer;
+    // explicit stdin_data. A failed pipe creation is fatal (no silent NUL
+    // fallback that would drop the payload).
+    UniqueHandle stdin_child;
+    UniqueHandle stdin_write;
     if (spec.stdin_data.has_value()) {
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
-        if (::CreatePipe(&stdin_child, &stdin_parent_write, &sa, 0) != 0) {
-            ::SetHandleInformation(stdin_parent_write, HANDLE_FLAG_INHERIT, 0);
-        } else {
-            stdin_child = INVALID_HANDLE_VALUE;
-            stdin_parent_write = nullptr;
+        HANDLE read_end = nullptr;
+        HANDLE write_end = nullptr;
+        if (::CreatePipe(&read_end, &write_end, &sa, 0) == 0) {
+            throw std::runtime_error("CreatePipe failed for child process stdin");
         }
-    }
-    HANDLE nul_stdin = INVALID_HANDLE_VALUE;
-    if (stdin_child == INVALID_HANDLE_VALUE) {
-        nul_stdin = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (nul_stdin == INVALID_HANDLE_VALUE) {
-            ::CloseHandle(out_pipe.read);
-            ::CloseHandle(out_pipe.write);
-            ::CloseHandle(err_pipe.read);
-            ::CloseHandle(err_pipe.write);
+        stdin_child.reset(read_end);
+        stdin_write.reset(write_end);
+        if (::SetHandleInformation(write_end, HANDLE_FLAG_INHERIT, 0) == 0) {
+            throw std::runtime_error("SetHandleInformation failed for child stdin pipe");
+        }
+    } else {
+        HANDLE nul = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (nul == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("cannot open NUL device for child stdin");
         }
-        ::SetHandleInformation(nul_stdin, HANDLE_FLAG_INHERIT, TRUE);
-        stdin_child = nul_stdin;
+        if (::SetHandleInformation(nul, HANDLE_FLAG_INHERIT, TRUE) == 0) {
+            ::CloseHandle(nul);
+            throw std::runtime_error("cannot make NUL device inheritable for child stdin");
+        }
+        stdin_child.reset(nul);
     }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = stdin_child;
-    si.hStdOutput = out_pipe.write;
-    si.hStdError = err_pipe.write;
+    si.hStdInput = stdin_child.get();
+    si.hStdOutput = out_pipe.write.get();
+    si.hStdError = err_pipe.write.get();
 
     // Inherit ONLY the three child-side pipe handles (no MCP stdin leak).
-    HANDLE inherit_list[3] = {stdin_child, out_pipe.write, err_pipe.write};
-    SIZE_T attr_size = 0;
-    ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
-    std::vector<unsigned char> attr_storage(attr_size);
-    LPPROC_THREAD_ATTRIBUTE_LIST attrs = attr_size > 0
-        ? reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data())
-        : nullptr;
-    bool attrs_ok = attrs != nullptr && ::InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) != 0;
-    if (attrs_ok) {
+    HANDLE inherit_list[3] = {stdin_child.get(), out_pipe.write.get(), err_pipe.write.get()};
+    ProcAttrList attr_list;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = attr_list.create();
+    bool attrs_ok = false;
+    if (attrs != nullptr) {
         attrs_ok = ::UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                                inherit_list, sizeof(inherit_list), nullptr,
                                                nullptr) != 0;
         if (!attrs_ok) {
-            ::DeleteProcThreadAttributeList(attrs);
+            attr_list.reset();
+            attrs = nullptr;
         }
     }
     // Fallback when the attribute list cannot be built: temporarily hide the
     // parent's own std handles from inheritance for the duration of the call.
-    HANDLE hidden[3] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
-    bool hidden_flags[3] = {false, false, false};
-    if (!attrs_ok) {
-        attrs = nullptr;
-        const DWORD ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-        for (int k = 0; k < 3; ++k) {
-            HANDLE h = ::GetStdHandle(ids[k]);
-            DWORD flags = 0;
-            if (h != nullptr && h != INVALID_HANDLE_VALUE &&
-                ::GetHandleInformation(h, &flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0) {
-                if (::SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0) {
-                    hidden[k] = h;
-                    hidden_flags[k] = true;
-                }
-            }
-        }
-    }
+    StdHandleHider hider;
+    if (!attrs_ok) hider.hide();
 
     PROCESS_INFORMATION pi{};
     const DWORD base_creation = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
@@ -354,87 +588,114 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
     six.StartupInfo.cb = static_cast<DWORD>(sizeof(STARTUPINFOEXW));  // required with EXTENDED_STARTUPINFO_PRESENT
     six.lpAttributeList = attrs;
     const BOOL ok = ::CreateProcessW(
-        nullptr, cmdline.data(), nullptr, nullptr, TRUE, creation, nullptr,
+        nullptr, cmdline.data(), nullptr, nullptr, TRUE, creation, env_ptr,
         spec.cwd.has_value() ? spec.cwd->c_str() : nullptr,
         attrs != nullptr ? reinterpret_cast<LPSTARTUPINFOW>(&six) : &si, &pi);
 
-    // parent copies of the child-side pipe ends are closed immediately
-    ::CloseHandle(out_pipe.write);
-    ::CloseHandle(err_pipe.write);
-    if (nul_stdin != INVALID_HANDLE_VALUE) ::CloseHandle(nul_stdin);
-    if (attrs != nullptr) ::DeleteProcThreadAttributeList(attrs);
-    for (int k = 0; k < 3; ++k) {
-        if (hidden_flags[k]) ::SetHandleInformation(hidden[k], HANDLE_FLAG_INHERIT, TRUE);
-    }
+    // Parent copies of the child-side ends are closed immediately; the hider
+    // and attribute list are released on every path (their destructors also
+    // cover a throwing allocation earlier in this block).
+    out_pipe.write.reset();
+    err_pipe.write.reset();
+    stdin_child.reset();
+    hider.restore();
+    attr_list.reset();
 
     if (!ok) {
-        if (stdin_child != INVALID_HANDLE_VALUE && stdin_child != nul_stdin) {
-            ::CloseHandle(stdin_child);
-        }
-        if (stdin_parent_write != nullptr) ::CloseHandle(stdin_parent_write);
-        ::CloseHandle(out_pipe.read);
-        ::CloseHandle(err_pipe.read);
         throw std::runtime_error("CreateProcessW failed for: " +
                                  utf16_to_utf8(spec.command));
     }
 
-    ::ResumeThread(pi.hThread);
-    ::CloseHandle(pi.hThread);
-    if (stdin_child != INVALID_HANDLE_VALUE && stdin_child != nul_stdin) {
-        ::CloseHandle(stdin_child);  // parent copy of the child-side read end
-    }
-    if (stdin_parent_write != nullptr && spec.stdin_data.has_value()) {
-        const std::string data = *spec.stdin_data;
-        stdin_writer = std::thread([h = stdin_parent_write, data] {
-            std::size_t written = 0;
-            while (written < data.size()) {
-                DWORD chunk = 0;
-                if (::WriteFile(h, data.data() + written,
-                                static_cast<DWORD>(data.size() - written), &chunk, nullptr) == 0 ||
-                    chunk == 0) {
-                    break;
-                }
-                written += chunk;
-            }
-            ::CloseHandle(h);
-        });
-        stdin_parent_write = nullptr;  // owned by writer thread
-    }
+    UniqueHandle process_handle;
+    process_handle.reset(pi.hProcess);
+    UniqueHandle thread_handle;
+    thread_handle.reset(pi.hThread);
 
-    // Per-run job with KILL_ON_JOB_CLOSE: one run() timeout kills only this
-    // run's tree (concurrent children of another run() are untouched), and
-    // Windows closes every handle at process exit, which still tears down all
-    // descendants when vibezoo dies.
-    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
-    if (job != nullptr) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
-    }
-    bool assigned = false;
-    if (job != nullptr) {
-        assigned = ::AssignProcessToJobObject(job, pi.hProcess) != 0;
+    // Assign the suspended child to its own KILL_ON_JOB_CLOSE job BEFORE the
+    // first instruction runs: a fast child can otherwise spawn grandchildren
+    // that escape the job and survive a timeout as zombies. Assignment
+    // failure is fatal (fail-closed): never run a child outside the job.
+    UniqueHandle job;
+    {
+        HANDLE raw_job = ::CreateJobObjectW(nullptr, nullptr);
+        if (raw_job != nullptr) job.reset(raw_job);
+        bool assigned = false;
+        if (job.valid()) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (::SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &info,
+                                          sizeof(info)) != 0 &&
+                ::AssignProcessToJobObject(job.get(), pi.hProcess) != 0) {
+                assigned = true;
+            }
+        }
         if (!assigned) {
-            ::CloseHandle(job);
-            job = nullptr;
+            ::TerminateProcess(pi.hProcess, 1);
+            throw std::runtime_error("AssignProcessToJobObject failed for: " +
+                                     utf16_to_utf8(spec.command));
         }
     }
+    if (::ResumeThread(thread_handle.get()) == static_cast<DWORD>(-1)) {
+        ::TerminateJobObject(job.get(), 1);
+        throw std::runtime_error("ResumeThread failed for: " + utf16_to_utf8(spec.command));
+    }
+    thread_handle.reset();
 
     ProcessResult result;
-    std::thread out_reader(drain_thread, out_pipe.read, spec.max_output_bytes,
-                           std::ref(result.stdout_text));
-    std::thread err_reader(drain_thread, err_pipe.read, spec.max_output_bytes,
-                           std::ref(result.stderr_text));
+    // The stdin write end is owned by the writer thread once it starts: the
+    // thread closes it as soon as the payload is flushed (so a child reading
+    // stdin to EOF sees EOF immediately). The atomic slot lets the main thread
+    // force-close it exactly once if that thread is stuck in WriteFile.
+    auto stdin_write_slot = std::make_shared<std::atomic<HANDLE>>(nullptr);
+    ThreadGuard out_reader;
+    ThreadGuard err_reader;
+    ThreadGuard stdin_writer;
+    try {
+        out_reader.start(drain_thread, out_pipe.read.get(), spec.max_output_bytes,
+                         std::ref(result.stdout_text));
+        err_reader.start(drain_thread, err_pipe.read.get(), spec.max_output_bytes,
+                         std::ref(result.stderr_text));
+        if (spec.stdin_data.has_value()) {
+            const std::string data = *spec.stdin_data;
+            const HANDLE write_end = stdin_write.release();
+            stdin_write_slot->store(write_end);
+            stdin_writer.start([write_end, slot = stdin_write_slot, data] {
+                std::size_t written = 0;
+                while (written < data.size()) {
+                    const std::size_t remaining = data.size() - written;
+                    const DWORD want =
+                        static_cast<DWORD>(std::min<std::size_t>(remaining, 64 * 1024));
+                    DWORD chunk = 0;
+                    if (::WriteFile(write_end, data.data() + written, want, &chunk, nullptr) == 0 ||
+                        chunk == 0) {
+                        break;
+                    }
+                    written += chunk;
+                }
+                HANDLE expected = write_end;
+                if (slot->compare_exchange_strong(expected, static_cast<HANDLE>(nullptr))) {
+                    ::CloseHandle(write_end);
+                }
+            });
+        }
+    } catch (...) {
+        out_reader.cancel_synchronous();
+        err_reader.cancel_synchronous();
+        stdin_writer.cancel_synchronous();
+        out_pipe.read.reset();
+        err_pipe.read.reset();
+        if (HANDLE h = stdin_write_slot->exchange(nullptr)) ::CloseHandle(h);
+        out_reader.join();
+        err_reader.join();
+        stdin_writer.join();
+        throw;
+    }
 
-    const DWORD wait = ::WaitForSingleObject(pi.hProcess, spec.timeout_ms);
+    const DWORD wait = ::WaitForSingleObject(process_handle.get(), spec.timeout_ms);
     if (wait == WAIT_TIMEOUT) {
         result.timed_out = true;
-        if (assigned) {
-            ::TerminateJobObject(job, 1);  // kill this run's whole child tree
-        } else {
-            ::TerminateProcess(pi.hProcess, 1);  // fallback: AssignProcessToJobObject failed
-        }
-        ::WaitForSingleObject(pi.hProcess, 5000);
+        ::TerminateJobObject(job.get(), 1);  // kill this run's whole child tree
+        ::WaitForSingleObject(process_handle.get(), 5000);
     }
 
     // A grandchild that survived (e.g. detached from the job, or a hook that
@@ -443,33 +704,43 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
     // them a short grace period for the natural EOF, then CancelSynchronousIo
     // (the documented way to abort a stuck synchronous ReadFile) in a bounded
     // retry loop, and only close the pipe handles after the threads exit.
-    const HANDLE out_thread = out_reader.native_handle();
-    const HANDLE err_thread = err_reader.native_handle();
     if (!result.timed_out) {
-        ::WaitForSingleObject(out_thread, 250);
-        ::WaitForSingleObject(err_thread, 250);
+        ::WaitForSingleObject(out_reader.native_handle(), 250);
+        ::WaitForSingleObject(err_reader.native_handle(), 250);
     }
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        const bool out_done = ::WaitForSingleObject(out_thread, 0) == WAIT_OBJECT_0;
-        const bool err_done = ::WaitForSingleObject(err_thread, 0) == WAIT_OBJECT_0;
-        if (out_done && err_done) break;
-        if (!out_done) ::CancelSynchronousIo(out_thread);
-        if (!err_done) ::CancelSynchronousIo(err_thread);
-        ::WaitForSingleObject(out_thread, 50);
-        ::WaitForSingleObject(err_thread, 50);
+    out_reader.cancel_synchronous();
+    err_reader.cancel_synchronous();
+    out_reader.join();
+    err_reader.join();
+    out_pipe.read.reset();
+    err_pipe.read.reset();
+
+    // stdin_writer can be blocked in WriteFile on a full pipe whose read end a
+    // lingering grandchild still owns. CancelSynchronousIo aborts that write;
+    // if it somehow survives, closing the parent write end forces the loop
+    // out. Either way join() is bounded.
+    if (stdin_writer.joinable()) {
+        if (::WaitForSingleObject(stdin_writer.native_handle(), 250) != WAIT_OBJECT_0) {
+            const HANDLE th = stdin_writer.native_handle();
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                if (::WaitForSingleObject(th, 0) == WAIT_OBJECT_0) break;
+                ::CancelSynchronousIo(th);
+                if (attempt == 4) {  // last resort: close the parent write end
+                    if (HANDLE h = stdin_write_slot->exchange(nullptr)) ::CloseHandle(h);
+                }
+                ::WaitForSingleObject(th, 50);
+            }
+        }
+        stdin_writer.join();
     }
-    if (out_reader.joinable()) out_reader.join();
-    if (err_reader.joinable()) err_reader.join();
-    if (out_pipe.read != nullptr) ::CloseHandle(out_pipe.read);
-    if (err_pipe.read != nullptr) ::CloseHandle(err_pipe.read);
-    if (stdin_writer.joinable()) stdin_writer.join();
-    if (stdin_parent_write != nullptr) ::CloseHandle(stdin_parent_write);
-    if (job != nullptr) ::CloseHandle(job);  // KILL_ON_JOB_CLOSE reaps stragglers
+    if (HANDLE h = stdin_write_slot->exchange(nullptr)) ::CloseHandle(h);
+    stdin_write.reset();  // no-op when the writer took ownership
 
     DWORD code = 0;
-    ::GetExitCodeProcess(pi.hProcess, &code);
+    ::GetExitCodeProcess(process_handle.get(), &code);
     result.exit_code = static_cast<std::uint32_t>(code);
-    ::CloseHandle(pi.hProcess);
+    process_handle.reset();
+    job.reset();  // KILL_ON_JOB_CLOSE reaps stragglers
     return result;
 }
 

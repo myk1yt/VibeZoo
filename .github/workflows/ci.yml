@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test, and package (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer command prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configure (Release, vendored SHA-256 + embedded parity checks)
+        run: >
+          cmake -S native -B native/build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DVIBEZOO_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build native/build --parallel
+
+      - name: CTest
+        run: ctest --test-dir native/build --output-on-failure
+
+      - name: Gate3 stdio compatibility
+        run: node native/native_tests/scripts/gate3_stdio.js
+
+      - name: Whiteboard file smoke
+        run: node native/native_tests/scripts/smoke_whiteboard_file.js
+
+      - name: Zoo Code E2E
+        run: node native/native_tests/scripts/verify_zoocode_e2e.mjs
+
+      - name: Extension install and compile
+        working-directory: extension
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run compile
+
+      - name: Extension tests
+        working-directory: extension
+        run: node test/run-tests.js
+
+      - name: Package VSIX (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: extension
+        run: npm run package:win32-x64
+
+      - name: SHA-256 checksum (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem extension -Filter *.vsix | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Encoding ascii checksums.sha256
+          Get-Content checksums.sha256
+
+      - name: Upload VSIX + checksum artifact (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibezoo-vsix
+          path: |
+            extension/*.vsix
+            checksums.sha256
+          if-no-files-found: error

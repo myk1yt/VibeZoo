@@ -2,6 +2,7 @@
 // (binary self-copy, self-probe, PATH entry algorithms; no registry IO).
 #include "install/path_ops.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -280,6 +281,31 @@ std::string make_backup(const std::filesystem::path& p) {
                                     ec)) {
         return {};
     }
+    // Backup retention cap (FIX-085): keep the newest 5 `<name>.bak.*` copies;
+    // older ones are sent to the Recycle Bin.
+    constexpr std::size_t kMaxBackups = 5;
+    const std::string prefix = path_to_utf8(p.filename()) + ".bak.";
+    std::vector<std::filesystem::path> backups;
+    std::error_code dir_ec;
+    const std::filesystem::path dir = p.parent_path().empty() ? std::filesystem::path(L".")
+                                                              : p.parent_path();
+    for (std::filesystem::directory_iterator it(dir, dir_ec), end;
+         !dir_ec && it != end; it.increment(dir_ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        if (path_to_utf8(it->path().filename()).rfind(prefix, 0) == 0) {
+            backups.push_back(it->path());
+        }
+    }
+    if (backups.size() > kMaxBackups) {
+        std::sort(backups.begin(), backups.end(),
+                  [](const std::filesystem::path& a, const std::filesystem::path& b) {
+                      return path_to_utf8(a.filename()) > path_to_utf8(b.filename());
+                  });
+        for (std::size_t i = kMaxBackups; i < backups.size(); ++i) {
+            platform::move_to_recycle_bin(backups[i]);
+        }
+    }
     return path_to_utf8(candidate);
 }
 
@@ -489,37 +515,70 @@ std::optional<std::string> path_remove_entry(std::string_view current, std::stri
     return join_path_entries(kept);
 }
 
-std::filesystem::path resolve_install_target(const std::filesystem::path& requested_bin_dir,
-                                             bool create_dirs) {
-    std::filesystem::path bin_dir = requested_bin_dir.empty() ? default_bin_dir() : requested_bin_dir;
-    std::error_code ec;
-    if (create_dirs) std::filesystem::create_directories(bin_dir, ec);
-    std::filesystem::path target = bin_dir / kExeName;
 #ifdef _WIN32
-    if (platform::is_cmd_safe_path(target)) return target;
+namespace {
+
+// Real writability probe: CREATE_NEW a throwaway file inside `dir`, close and
+// remove it. _waccess(..., 2) returns 0 for read-only directories on Windows.
+bool dir_is_writable_probe(const std::filesystem::path& dir) {
+    const std::filesystem::path probe =
+        dir / (L"vibezoo.writecheck." + std::to_wstring(::GetCurrentProcessId()) + L".tmp");
+    HANDLE h = ::CreateFileW(platform::path_for_io(probe).c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    ::CloseHandle(h);
+    std::error_code ec;
+    std::filesystem::remove(probe, ec);
+    return true;
+}
+
+}  // namespace
+#endif
+
+std::filesystem::path resolve_install_target(const std::filesystem::path& requested_bin_dir,
+                                             bool create_dirs, std::string* error_out) {
+    const std::string kGuidance = "Set VIBEZOO_HOME to a user-owned space-free directory";
+    auto fail = [&](std::string message) -> std::filesystem::path {
+        if (error_out != nullptr) *error_out = std::move(message);
+        return {};
+    };
+    const std::filesystem::path bin_dir =
+        requested_bin_dir.empty() ? default_bin_dir() : requested_bin_dir;
+    std::error_code ec;
+    if (create_dirs) {
+        std::filesystem::create_directories(bin_dir, ec);
+        if (ec) {
+            return fail("cannot create install directory '" + path_to_utf8(bin_dir) +
+                        "': " + ec.message() + "; " + kGuidance);
+        }
+    }
+    const std::filesystem::path target = bin_dir / kExeName;
+#ifdef _WIN32
+    if (platform::is_cmd_safe_path(target)) {
+        if (!create_dirs || dir_is_writable_probe(bin_dir)) return target;
+        return fail("install directory '" + path_to_utf8(bin_dir) +
+                    "' is not writable; " + kGuidance);
+    }
+    // cmd.exe-unsafe path: only the CURRENT USER's own 8.3 short-path alias is
+    // accepted. Shared machine directories (ProgramData, C:\vibezoo) are never
+    // used: another local user could plant a binary there (FIX-064).
     if (const auto short_dir = platform::short_path_name(bin_dir);
         short_dir && !short_dir->empty()) {
-        const std::filesystem::path short_target = std::filesystem::path(*short_dir) / kExeName;
-        if (platform::is_cmd_safe_path(short_target)) return short_target;
+        const std::filesystem::path short_path(*short_dir);
+        const std::filesystem::path short_target = short_path / kExeName;
+        if (platform::is_cmd_safe_path(short_target)) {
+            if (!create_dirs || dir_is_writable_probe(short_path)) return short_target;
+            return fail("install directory '" + path_to_utf8(short_path) +
+                        "' is not writable; " + kGuidance);
+        }
     }
-    if (const auto program_data = platform::getenv_utf8("ProgramData");
-        program_data && !program_data->empty()) {
-        const std::filesystem::path fallback_dir =
-            path_from_utf8(*program_data) / L"VibeZoo" / L"bin";
-        if (create_dirs) std::filesystem::create_directories(fallback_dir, ec);
-        const std::filesystem::path fallback = fallback_dir / kExeName;
-        if (platform::is_cmd_safe_path(fallback)) return fallback;
-    }
-    if (const auto system_drive = platform::getenv_utf8("SystemDrive");
-        system_drive && !system_drive->empty()) {
-        const std::filesystem::path fallback_dir =
-            path_from_utf8(*system_drive) / L"vibezoo" / L"bin";
-        if (create_dirs) std::filesystem::create_directories(fallback_dir, ec);
-        const std::filesystem::path fallback = fallback_dir / kExeName;
-        if (platform::is_cmd_safe_path(fallback)) return fallback;
-    }
+    return fail("install target '" + path_to_utf8(target) +
+                "' contains characters cmd.exe cannot safely execute and no user-owned 8.3 "
+                "short path is available; " + kGuidance);
+#else
+    (void)target;
+    return bin_dir / kExeName;
 #endif
-    return target;
 }
 
 bool same_path(const std::filesystem::path& a, const std::filesystem::path& b) {
