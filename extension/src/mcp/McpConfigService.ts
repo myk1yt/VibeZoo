@@ -7,6 +7,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { isSafeConfiguredBinaryPath } from '../native/NativeBinaryManager';
 import { readJsonSafeSync, writeJsonAtomicSync } from '../platform/AtomicFs';
 import { getGlobalMcpSettingsPath, vibezooHome } from '../platform/VscodePaths';
 import type { McpSettings, StdioMcpServerDefinition } from '../types';
@@ -386,13 +387,7 @@ export class McpConfigService {
       const resolved = binaryPathResolver?.();
       if (typeof resolved === 'string') {
         const trimmed = resolved.trim();
-        if (
-          trimmed.length > 0 &&
-          !trimmed.includes('\0') &&
-          path.isAbsolute(trimmed) &&
-          !trimmed.startsWith('\\\\') &&
-          !trimmed.startsWith('//')
-        ) {
+        if (isSafeConfiguredBinaryPath(trimmed)) {
           command = trimmed;
         } else if (trimmed.length > 0) {
           console.warn(`[McpConfigService] Ignoring unsafe resolved binary path: ${trimmed}`);

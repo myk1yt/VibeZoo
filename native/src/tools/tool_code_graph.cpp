@@ -122,28 +122,6 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 
-bool is_forbidden_code_graph_root(const fs::path& root) {
-    const fs::path canon = platform::canonical_or_lexical(root);
-    for (const char* name : {"ProgramFiles", "ProgramFiles(x86)", "SystemRoot"}) {
-        if (const auto v = platform::getenv_utf8(name); v && !v->empty()) {
-            const fs::path f = platform::canonical_or_lexical(platform::path_from_utf8(*v));
-            if (path_is_within(f, canon)) return true;
-        }
-    }
-#ifdef _WIN32
-    if (canon.has_root_path() && canon.root_path() == canon) return true;
-#else
-    for (const char* p : {"/usr", "/System", "/Applications"}) {
-        if (path_is_within(fs::path(p), canon)) return true;
-    }
-#endif
-    const fs::path home = platform::home_dir();
-    if (path_is_within(platform::vibezoo_home(), canon)) return true;
-    if (path_is_within(home / "mcp-servers", canon)) return true;
-    if (path_is_within(platform::executable_dir(), canon)) return true;
-    return false;
-}
-
 std::string read_go_module_path(const fs::path& root) {
     const fs::path go_mod = root / "go.mod";
     std::error_code ec;
@@ -1166,7 +1144,7 @@ mcp::ToolResult run(const mcp::json& args, mcp::ServerContext& ctx) {
     } else if (!ctx.workspace_root.empty()) {
         root = platform::canonical_or_lexical(platform::path_from_utf8(ctx.workspace_root));
         if (root.empty()) throw ToolError("workspace root is empty");
-        if (is_forbidden_code_graph_root(root)) {
+        if (is_forbidden_workspace_root(root)) {
             throw ToolError("forbidden workspace root: " + platform::path_to_utf8(root));
         }
     } else {

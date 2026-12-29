@@ -478,13 +478,15 @@ std::string scope_name(TSNode node, std::string_view source) {
     return std::string(source.substr(start, end - start));
 }
 
-TSNode unwrap_declaration_scope(TSNode decl) {
+TSNode unwrap_declaration_scope(TSNode decl, std::size_t probe_offset) {
     TSNode found{};
     std::size_t count_found = 0;
+    std::size_t declarator_count = 0;
     const std::uint32_t count = ts_node_named_child_count(decl);
     for (std::uint32_t i = 0; i < count; ++i) {
         const TSNode child = ts_node_named_child(decl, i);
         if (std::string_view(ts_node_type(child)) != "variable_declarator") continue;
+        ++declarator_count;
         const TSNode value = ts_node_child_by_field_name(child, "value", 5);
         if (ts_node_is_null(value)) continue;
         const std::string_view vt = ts_node_type(value);
@@ -494,17 +496,21 @@ TSNode unwrap_declaration_scope(TSNode decl) {
             ++count_found;
         }
     }
-    return count_found == 1 ? found : TSNode{};
+    if (count_found != 1) return {};
+    const auto start = ts_node_start_byte(found);
+    const auto end = ts_node_end_byte(found);
+    return declarator_count == 1 || (probe_offset >= start && probe_offset <= end) ? found
+                                                                                  : TSNode{};
 }
 
-TSNode wrapped_scope_declaration(TSNode wrapper) {
+TSNode wrapped_scope_declaration(TSNode wrapper, std::size_t probe_offset) {
     const std::uint32_t count = ts_node_named_child_count(wrapper);
     for (std::uint32_t i = 0; i < count; ++i) {
         TSNode child = ts_node_named_child(wrapper, i);
         if (is_scope_node(child)) return child;
         const std::string_view ct = ts_node_type(child);
         if (ct == "lexical_declaration" || ct == "variable_declaration") {
-            TSNode unwrapped = unwrap_declaration_scope(child);
+            TSNode unwrapped = unwrap_declaration_scope(child, probe_offset);
             if (!ts_node_is_null(unwrapped)) return unwrapped;
         }
     }
@@ -526,6 +532,7 @@ ScopeIdentity enclosing_scope_identity(const fs::path& path, const std::string& 
            (index.lines[line_index][column] == ' ' || index.lines[line_index][column] == '\t')) {
         ++column;
     }
+    const std::size_t probe_offset = index.offsets[line_index] + column;
     TSPoint point{static_cast<std::uint32_t>(line_index), static_cast<std::uint32_t>(column)};
     TSPoint point_end = point;
     if (column < index.lines[line_index].size()) ++point_end.column;
@@ -533,14 +540,14 @@ ScopeIdentity enclosing_scope_identity(const fs::path& path, const std::string& 
     while (!ts_node_is_null(node)) {
         const std::string_view type = ts_node_type(node);
         if (type == "export_statement" || type == "decorated_definition") {
-            TSNode declaration = wrapped_scope_declaration(node);
+            TSNode declaration = wrapped_scope_declaration(node, probe_offset);
             if (!ts_node_is_null(declaration)) {
                 return {ts_node_start_byte(declaration), ts_node_end_byte(declaration),
                         scope_name(declaration, *snap.text), true};
             }
         }
         if (type == "lexical_declaration" || type == "variable_declaration") {
-            TSNode unwrapped = unwrap_declaration_scope(node);
+            TSNode unwrapped = unwrap_declaration_scope(node, probe_offset);
             if (!ts_node_is_null(unwrapped)) {
                 return {ts_node_start_byte(unwrapped), ts_node_end_byte(unwrapped),
                         scope_name(unwrapped, *snap.text), true};

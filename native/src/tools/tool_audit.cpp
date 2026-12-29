@@ -634,6 +634,12 @@ bool is_minified_source(const fs::path& path) {
            name.ends_with(".bundle.js");
 }
 
+std::string minified_skip_note(std::size_t count) {
+    if (count == 0) return {};
+    return "Skipped " + std::to_string(count) +
+           " minified file(s): AST quality signals only; secret scanning still applied.\n";
+}
+
 std::vector<Finding> audit_text(const fs::path& path, const std::string& text,
                                 const std::set<std::size_t>& changed_lines = {},
                                 bool diff_scoped = false) {
@@ -1406,11 +1412,13 @@ mcp::ToolResult file_action(const mcp::json& args, const fs::path& ws_root) {
         const auto files = ast::walk_workspace(ws_root, "", false, path, &walk_options);
         std::string body;
         std::size_t audited = 0;
+        std::size_t minified_skipped = 0;
         std::map<std::string, std::string> linter_cache;
         for (const auto& file : files) {
             if (is_lockfile(file)) continue;
             const auto text = platform::read_file_text(file, kReadLimit);
             if (!text || is_likely_binary(*text)) continue;
+            if (is_minified_source(file)) ++minified_skipped;
             ++audited;
             body += "\n" + format_findings(ws_root, file, audit_text(file, *text), severity);
             if (run_linter_flag) {
@@ -1428,6 +1436,7 @@ mcp::ToolResult file_action(const mcp::json& args, const fs::path& ws_root) {
         if (skipped_oversized > 0) {
             output += "Skipped oversized files: " + std::to_string(skipped_oversized) + "\n";
         }
+        output += minified_skip_note(minified_skipped);
         return {std::move(output), std::nullopt, "image/jpeg", false};
     }
     const auto text = platform::read_file_text(path, kReadLimit);
@@ -1438,6 +1447,7 @@ mcp::ToolResult file_action(const mcp::json& args, const fs::path& ws_root) {
     }
     std::string output = "## Audit: " + ast::relative_display(ws_root, path) + "\n";
     output += format_findings(ws_root, path, audit_text(path, *text), severity);
+    if (is_minified_source(path)) output += minified_skip_note(1);
     if (run_linter_flag) {
         output += "\n### Linter\n" + run_linter(ws_root, path) + "\n";
     }
@@ -1502,6 +1512,7 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
     std::size_t total = 0;
     std::size_t audited = 0;
     std::size_t source_files = 0;
+    std::size_t minified_skipped = 0;
     constexpr std::size_t kReadLimit = 8 * 1024 * 1024;
     const auto& audit_settings = settings::instance().audit;
     std::map<std::string, std::size_t> dangling_cache;
@@ -1539,6 +1550,7 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
         const bool supported_source =
             ast::is_supported_source(file.path) && !is_minified_source(file.path);
         if (supported_source) ++source_files;
+        if (is_minified_source(file.path)) ++minified_skipped;
         const auto current_normalized = normalize_for_audit(current_text);
         const auto added_lines =
             file.untracked ? all_lines(current_normalized) : file.added_lines;
@@ -1604,6 +1616,7 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
               std::to_string(total) + "\n";
     // Backwards-compatible tally of changed files that have an AST grammar.
     output += "Changed source files: " + std::to_string(source_files) + "\n";
+    output += minified_skip_note(minified_skipped);
     return {std::move(output), std::nullopt, "image/jpeg", false};
 }
 

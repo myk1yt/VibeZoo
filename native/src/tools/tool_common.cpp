@@ -90,6 +90,10 @@ bool path_within(const std::filesystem::path& root, const std::filesystem::path&
 
 }  // namespace
 
+bool is_forbidden_workspace_root(const std::filesystem::path& root) {
+    return is_forbidden_root(root);
+}
+
 std::filesystem::path resolve_workspace_root(const std::optional<std::string>& target_path) {
     namespace fs = std::filesystem;
     // The boundary is VIBEZOO_WORKSPACE_ROOT when set, else the process cwd.

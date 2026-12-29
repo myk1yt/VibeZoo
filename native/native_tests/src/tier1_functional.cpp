@@ -5,6 +5,7 @@
 #include "harness.hpp"
 #include "platform/crypto_hash.hpp"
 #include "platform/platform.hpp"
+#include "platform/process.hpp"
 #include "storage/ipc_state.hpp"
 #include "vision/ssa_engine.hpp"
 
@@ -529,6 +530,49 @@ int main() {
         VZ_CHECK_MSG(vztest::result_text(r).find("SSRF") != std::string::npos,
                      "SSRF defense named in error: " + vztest::result_text(r));
         logf("[tier1] web fetch SSRF: %lld ms\n", sw.elapsed_ms());
+    }
+
+    // ---- FUP-006: 4 MiB stdin to a child that never reads it ---------------
+    // ProcessRunner flushes stdin on a worker thread; a blocked WriteFile must
+    // be cancelled/joined before any HANDLE is closed. The child blocks for
+    // ~30s without reading stdin, so the run must end on its own timeout with
+    // no hang and no invalid-handle failure.
+    {
+        std::wstring ping = vibezoo::platform::resolve_executable(L"ping");
+        if (ping.empty()) ping = L"C:\\Windows\\System32\\ping.exe";
+        std::error_code ping_ec;
+        const bool have_ping = std::filesystem::exists(std::filesystem::path(ping), ping_ec);
+        VZ_CHECK_MSG(have_ping, "FUP-006 ping.exe available for the blocking-child fixture: " +
+                                    vibezoo::platform::utf16_to_utf8(ping));
+        if (have_ping) {
+            vibezoo::platform::ProcessSpec spec;
+            spec.command = ping;
+            spec.args = {L"-n", L"30", L"127.0.0.1"};
+            spec.stdin_data = std::string(4 * 1024 * 1024, 'x');
+            spec.timeout_ms = 1500;
+            spec.max_output_bytes = 64 * 1024;
+            bool threw = false;
+            bool timed_out = false;
+            long long ms = 0;
+            try {
+                vztest::Stopwatch fsw;
+                const vibezoo::platform::ProcessResult res =
+                    vibezoo::platform::ProcessRunner::run(spec);
+                ms = fsw.elapsed_ms();
+                timed_out = res.timed_out;
+            } catch (const std::exception& e) {
+                threw = true;
+                VZ_CHECK_MSG(false, std::string("FUP-006 large-stdin run threw: ") + e.what());
+            }
+            if (!threw) {
+                VZ_CHECK_MSG(timed_out,
+                             "FUP-006 child ignoring 4 MiB stdin ends on its timeout");
+                VZ_CHECK_MSG(ms < 10000,
+                             "FUP-006 4 MiB stdin to a blocked child completes within 10s (" +
+                                 std::to_string(ms) + " ms)");
+            }
+            logf("[tier1] FUP-006 large stdin: %lld ms\n", ms);
+        }
     }
 
     // ---- teardown ---------------------------------------------------------

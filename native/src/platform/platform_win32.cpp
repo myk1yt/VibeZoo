@@ -248,8 +248,14 @@ std::filesystem::path home_dir() {
 }
 
 std::filesystem::path vibezoo_home() {
-    if (const auto v = getenv_utf8("VIBEZOO_HOME"); v && !v->empty()) {
-        return path_from_utf8(*v);
+    if (const auto v = getenv_utf8("VIBEZOO_HOME")) {
+        constexpr std::string_view kWhitespace = " \t\n\r\f\v";
+        const std::string_view value = *v;
+        const std::size_t first = value.find_first_not_of(kWhitespace);
+        if (first != std::string_view::npos) {
+            const std::size_t last = value.find_last_not_of(kWhitespace);
+            return path_from_utf8(value.substr(first, last - first + 1));
+        }
     }
     return home_dir() / L".vibezoo";
 }

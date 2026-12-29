@@ -2013,6 +2013,28 @@ async function main() {
     }
   });
 
+  await test('FUP-003b: isSafeConfiguredBinaryPath rejects Win32 device paths; buildDefaultDefinition drops UNC resolver output', () => {
+    const { isSafeConfiguredBinaryPath } = require('../out/native/NativeBinaryManager');
+    assert.strictEqual(isSafeConfiguredBinaryPath('\\\\?\\C:\\evil.exe'), false, 'device path \\\\?\\ rejected');
+    assert.strictEqual(isSafeConfiguredBinaryPath('//?/UNC/attacker/share/evil.exe'), false, 'device path //?/UNC rejected');
+    assert.strictEqual(isSafeConfiguredBinaryPath('C:\\Users\\test\\.vibezoo\\bin\\vibezoo.exe'), true, 'normal absolute path accepted');
+
+    const { McpConfigService, setMcpBinaryPathResolver } = require('../out/mcp/McpConfigService');
+    const svc = new McpConfigService();
+    try {
+      setMcpBinaryPathResolver(() => '\\\\?\\C:\\evil.exe');
+      const def = svc.buildDefaultDefinition();
+      assert.ok(!def.command.includes('evil'), `device path must not persist: ${def.command}`);
+      assert.ok(path.isAbsolute(def.command), `command must stay absolute: ${def.command}`);
+      setMcpBinaryPathResolver(() => '//?/UNC/attacker/share/evil.exe');
+      const def2 = svc.buildDefaultDefinition();
+      assert.ok(!def2.command.startsWith('\\\\') && !def2.command.startsWith('//'), `UNC command must not persist: ${def2.command}`);
+      assert.ok(!def2.command.includes('evil'), `UNC path must not persist: ${def2.command}`);
+    } finally {
+      setMcpBinaryPathResolver(undefined);
+    }
+  });
+
   await test('FUP-007: GitStashManager hardened git flags and minimal allowlisted env', () => {
     const { buildHardenedGitArgs, buildSafeGitEnv } = require('../out/safety/GitStashManager');
     const winArgs = buildHardenedGitArgs(['stash', 'push'], 'win32');

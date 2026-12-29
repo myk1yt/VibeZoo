@@ -13,6 +13,9 @@
 #include "ast/ast_engine.hpp"
 #include "ast/import_resolver.hpp"
 #include "harness.hpp"
+#include "platform/process.hpp"
+
+#include <windows.h>
 
 namespace vibezoo::test {
 namespace {
@@ -149,7 +152,7 @@ void test_import_specifiers(const fs::path& root) {
     check("imports.py", "import os\nimport pkg.mod\nimport pkg.mod as alias\nfrom .utils import x\nfrom ..pkg.mod import y\n",
           {"os", "pkg.mod", "pkg.mod", ".utils", "..pkg.mod"});
     check("imports.cpp", "#include \"a/b.hpp\"\n#include <vector>\n",
-          {"a/b.hpp", "vector"});
+          {"a/b.hpp", "<vector>"});
     check("imports.rs", "mod foo;\nuse crate::a::b;\nuse std::io::{self, Read};\n",
           {"mod:foo", "crate::a::b", "std::io::{self, Read}"});
     check("imports.ts", "import a from './a';\nexport { b } from './b';\nexport * from './c';\nconst d = import('./d');\n",
@@ -241,6 +244,31 @@ void test_signature_and_static_export(const fs::path& root) {
     VZ_CHECK(visible != cpp_entries.end() && visible->exported);
 }
 
+void test_resolve_executable_relative_path(const fs::path& root) {
+    const fs::path bin = root / "resolve_executable_bin";
+    vztest::write_text(bin / "sub" / "git.exe", "fixture");
+
+    const DWORD needed = ::GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    std::wstring saved_path;
+    bool had_path = false;
+    if (needed > 0) {
+        saved_path.resize(needed);
+        const DWORD written = ::GetEnvironmentVariableW(L"PATH", saved_path.data(), needed);
+        if (written > 0 && written < needed) {
+            saved_path.resize(written);
+            had_path = true;
+        }
+    }
+    VZ_CHECK(::SetEnvironmentVariableW(L"PATH", bin.wstring().c_str()));
+    VZ_CHECK_MSG(vibezoo::platform::resolve_executable(L"sub\\git.exe").empty(),
+                 "FUP-030 resolve_executable rejects a relative path even when PATH contains it");
+    if (had_path) {
+        VZ_CHECK(::SetEnvironmentVariableW(L"PATH", saved_path.c_str()));
+    } else {
+        VZ_CHECK(::SetEnvironmentVariableW(L"PATH", nullptr));
+    }
+}
+
 }  // namespace
 
 void suite_wave3_engine(const fs::path& root) {
@@ -250,6 +278,7 @@ void suite_wave3_engine(const fs::path& root) {
     test_import_specifiers(root);
     test_import_resolution(root);
     test_signature_and_static_export(root);
+    test_resolve_executable_relative_path(root);
 }
 
 }  // namespace vibezoo::test

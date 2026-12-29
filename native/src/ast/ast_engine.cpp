@@ -1688,7 +1688,9 @@ std::vector<std::string> AstEngine::import_specifiers(const std::filesystem::pat
             for (std::uint32_t i = 0; i < count; ++i) {
                 const TSNode target = ts_node_named_child(n, i);
                 if (type_in(target, {"string_literal", "system_lib_string"})) {
-                    out.push_back(strip_quotes(node_text(target, *text)));
+                    const std::string spec = node_text(target, *text);
+                    out.push_back(node_type(target) == "system_lib_string" ? spec
+                                                                          : strip_quotes(spec));
                 }
             }
         } else if (t == "mod_item") {

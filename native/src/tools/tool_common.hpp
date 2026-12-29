@@ -21,6 +21,9 @@ namespace vibezoo::tools {
 // returned root. Throws mcp::ToolError on escape or a forbidden root.
 std::filesystem::path resolve_workspace_root(const std::optional<std::string>& target_path);
 
+// Returns true when root is the canonical forbidden root or lies inside one.
+bool is_forbidden_workspace_root(const std::filesystem::path& root);
+
 // Confines candidate inside root (both canonicalized first). A relative
 // candidate resolves against root (root / candidate), never the process cwd:
 // - non-existent candidate: canonicalize parent_path() + filename, rejecting

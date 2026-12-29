@@ -4,12 +4,17 @@
 // Suites: platform error_registry ast code_graph refactor audit whiteboard
 //         ssa html_markdown http_ssrf installer doctor doc_extractor
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
 
@@ -22,6 +27,7 @@
 #include "mcp/tool_schemas.hpp"
 #include "platform/crypto_hash.hpp"
 #include "platform/debug_log.hpp"
+#include "platform/i18n.hpp"
 #include "platform/platform.hpp"
 #include "platform/process.hpp"
 #include "settings.hpp"
@@ -1418,33 +1424,107 @@ void suite_ast(const std::filesystem::path& root) {
         VZ_CHECK_MSG(has_outer && has_inner, "FUP-004 Python nested def keeps outer and inner");
     }
 
-    // FUP-005: LRU eviction across many distinct files keeps cache consistent without UB.
+    // FUP-005: LRU eviction past the 256-entry cap must erase lru_positions_
+    // alongside lru_order_ and cache_. AstEngine exposes no cache accessor, so
+    // the invariant is measured through the process heap: every evicted path
+    // leaks one map node + key buffer when erase_lru forgets
+    // lru_positions_.erase(pos), while the fixed code keeps the in-use heap
+    // flat once the cache is saturated. A throwaway map of the same shape is
+    // the positive control proving the probe sees these allocations.
     {
+        auto heap_in_use = []() -> long long {
+            HANDLE heap = ::GetProcessHeap();
+            if (heap == nullptr || ::HeapLock(heap) == FALSE) return -1;
+            long long total = 0;
+            PROCESS_HEAP_ENTRY entry{};
+            while (::HeapWalk(heap, &entry) != FALSE) {
+                if ((entry.wFlags & PROCESS_HEAP_ENTRY_BUSY) != 0) {
+                    total += static_cast<long long>(entry.cbData);
+                }
+            }
+            ::HeapUnlock(heap);
+            return total;
+        };
+        const long long baseline = heap_in_use();
+        long long control_growth = -1;
+        {
+            std::unordered_map<std::string, int> control;
+            for (int i = 0; i < 1000; ++i) {
+                control.emplace("lru_control_" + std::to_string(i) + "_" + std::string(120, 'c'),
+                                i);
+            }
+            control_growth = heap_in_use() - baseline;
+        }
+        VZ_CHECK_MSG(baseline > 0 && control_growth > 100 * 1024,
+                     "FUP-005 heap probe sees the LRU map node shape (control growth=" +
+                         std::to_string(control_growth) + " bytes)");
+
         const auto lru_dir = dir / "fup005_lru";
         std::filesystem::create_directories(lru_dir, ec);
-        for (int i = 0; i < 80; ++i) {
-            const auto p = lru_dir / ("mod_" + std::to_string(i) + ".ts");
+        auto pass_through = [&](int i) {
+            const auto p =
+                lru_dir / ("evict_" + std::to_string(i) + "_" + std::string(120, 'n') + ".ts");
             vztest::write_text(p, "export function fn_" + std::to_string(i) + "() { return " +
                                       std::to_string(i) + "; }\n");
-            VZ_CHECK(!engine.outline(p).empty());
-        }
-        for (int i = 0; i < 20; ++i) {
-            const auto p = lru_dir / ("mod_" + std::to_string(i) + ".ts");
-            VZ_CHECK(!engine.outline(p).empty());
-        }
+            return engine.snapshot(p) ? 1 : 0;
+        };
+        int parsed = 0;
+        // 300 files saturate the 256-entry cache; the next 700 evict LRU entries.
+        for (int i = 0; i < 300; ++i) parsed += pass_through(i);
+        const long long steady = heap_in_use();
+        for (int i = 300; i < 1000; ++i) parsed += pass_through(i);
+        const long long after = heap_in_use();
+        VZ_CHECK_MSG(parsed == 1000, "FUP-005 1000 distinct files parsed (" +
+                                         std::to_string(parsed) + ")");
+        VZ_CHECK_MSG(steady > 0 && after > 0 && after - steady < 64 * 1024,
+                     "FUP-005 700 LRU evictions leak no lru_positions_ nodes (heap grew " +
+                         std::to_string(after - steady) + " bytes)");
+        // The first file was evicted long ago: re-reading it must parse it anew.
+        const auto first_again = lru_dir / ("evict_0_" + std::string(120, 'n') + ".ts");
+        const auto reread = engine.snapshot(first_again);
+        VZ_CHECK_MSG(reread && reread.text && reread.text->find("fn_0") != std::string::npos,
+                     "FUP-005 evicted first file is re-read with its original text");
     }
 
-    // FUP-028: deeply nested C declarator does not stack-overflow.
+    // FUP-028: find_declarator_name/find_declared_name cap recursion at 64
+    // levels, so a 2,000-deep parenthesised declarator must outline without
+    // overflowing the stack. Ordinary nesting still resolves its symbol, and
+    // the deep fixture is refused by the cap instead of walking it.
     {
+        auto nested_fn = [](int depth, const char* id) {
+            std::string code = "int ";
+            code.append(static_cast<std::size_t>(depth), '(');
+            code += id;
+            code.append(static_cast<std::size_t>(depth), ')');
+            code += "(void) { return 0; }\n";
+            return code;
+        };
+        const auto shallow_c = dir / "fup028_shallow.c";
+        vztest::write_text(shallow_c, nested_fn(20, "fup028_shallow"));
+        const auto shallow_syms = engine.outline(shallow_c);
+        VZ_CHECK_MSG(shallow_syms.size() == 1 && shallow_syms[0].name == "fup028_shallow",
+                     "FUP-028 20-deep nested C declarator yields its symbol (got " +
+                         (shallow_syms.empty() ? std::string("<none>") : shallow_syms[0].name) +
+                         ")");
+
+        const auto deep_fn = dir / "fup028_deep_fn.c";
+        vztest::write_text(deep_fn, nested_fn(2000, "fup028_deep_fn"));
+        const auto deep_syms = engine.outline(deep_fn);
+        VZ_CHECK_MSG(deep_syms.empty(),
+                     "FUP-028 2,000-deep C declarator completes and is depth-capped (entries=" +
+                         std::to_string(deep_syms.size()) + ")");
+
+        std::string deep_decl = "int ";
+        deep_decl.append(2000, '(');
+        deep_decl += "x";
+        deep_decl.append(2000, ')');
+        deep_decl += ";\n";
         const auto deep_c = dir / "fup028_deep.c";
-        std::string code = "int ";
-        for (int i = 0; i < 500; ++i) code += "(";
-        code += "x";
-        for (int i = 0; i < 500; ++i) code += ")";
-        code += ";\n";
-        vztest::write_text(deep_c, code);
-        (void)engine.outline(deep_c);
-        VZ_CHECK_MSG(true, "FUP-028 deeply nested C declarator completed safely");
+        vztest::write_text(deep_c, deep_decl);
+        const auto decl_syms = engine.outline(deep_c);
+        VZ_CHECK_MSG(decl_syms.empty(),
+                     "FUP-028 2,000-deep C declaration completes safely (entries=" +
+                         std::to_string(decl_syms.size()) + ")");
     }
 }
 
@@ -2878,6 +2958,34 @@ void suite_refactor(const std::filesystem::path& root) {
         }
         VZ_CHECK_MSG(upper_rejected,
                      "FUP-011 uppercase .TS still rejects JS/TS keyword `class`");
+
+        // (6) Python local assignment is a shadowing binding, not the renamed
+        // top-level symbol declared in another file.
+        const auto py_dir = dir / "fup011_python";
+        vztest::write_text(py_dir / "a.py", "def foo():\n    return 1\n");
+        vztest::write_text(py_dir / "b.py", "def f():\n    foo = 1\n    return foo\n");
+        const auto py_res = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", py_dir.string()},
+             {"symbol", "foo"}, {"new_name", "bar"}, {"dry_run", false}}, ctx);
+        const std::string py_a = vztest::read_text(py_dir / "a.py");
+        const std::string py_b = vztest::read_text(py_dir / "b.py");
+        VZ_CHECK_MSG(!py_res.is_error && py_a.find("def bar(") != std::string::npos &&
+                         py_a.find("def foo(") == std::string::npos,
+                     "FUP-011 Python top-level def renamed: " + py_a);
+        VZ_CHECK_MSG(py_b == "def f():\n    foo = 1\n    return foo\n",
+                     "FUP-011 Python local assignment `foo = 1` not renamed: " + py_b);
+
+        // (7) A Python symbol may be renamed to a JS/TS keyword such as `let`.
+        const auto let_dir = dir / "fup011_let";
+        vztest::write_text(let_dir / "mod.py",
+                           "def old_name():\n    return 1\n\nresult = old_name()\n");
+        const auto let_res = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", let_dir.string()},
+             {"symbol", "old_name"}, {"new_name", "let"}, {"dry_run", false}}, ctx);
+        const std::string let_after = vztest::read_text(let_dir / "mod.py");
+        VZ_CHECK_MSG(!let_res.is_error && let_after.find("def let(") != std::string::npos &&
+                         let_after.find("result = let()") != std::string::npos,
+                     "FUP-011 Python symbol renamed to JS keyword `let`: " + let_after);
     }
 
     // FUP-012: fuzzy prefix guard rejects indented and multiline prefix extensions.
@@ -2937,9 +3045,22 @@ void suite_refactor(const std::filesystem::path& root) {
             {{"action", "rename_symbol"}, {"target_path", rs_dir.string()},
              {"symbol", "foo"}, {"new_name", "baz"}, {"dry_run", false}}, ctx);
         VZ_CHECK_MSG(!rs_res.is_error, "FUP-029 Rust use at EOF without newline handled");
-        VZ_CHECK_MSG(vztest::read_text(rs_dir / "main.rs").find("use foo as baz::bar;") ==
-                         std::string::npos,
-                     "FUP-029 Rust use at EOF not corrupted: " + vztest::read_text(rs_dir / "main.rs"));
+        const std::string rs_after = vztest::read_text(rs_dir / "main.rs");
+        // Positive form: `foo` is an external module segment (followed by `::`),
+        // so the line must stay verbatim, never becoming `use foo as baz::bar;`.
+        VZ_CHECK_MSG(rs_after == "use foo::bar;",
+                     "FUP-029 Rust use at EOF keeps the external path verbatim: " + rs_after);
+        // Positive form for the binding itself: the final segment is the
+        // imported name, so renaming it aliases instead of rewriting the path.
+        const auto rs_alias_dir = dir / "fup029_rust_alias";
+        vztest::write_text(rs_alias_dir / "lib.rs", "use foo::bar;");
+        const auto rs_alias = vibezoo::tools::handle_refactor(
+            {{"action", "rename_symbol"}, {"target_path", rs_alias_dir.string()},
+             {"symbol", "bar"}, {"new_name", "baz"}, {"dry_run", false}}, ctx);
+        const std::string alias_after = vztest::read_text(rs_alias_dir / "lib.rs");
+        VZ_CHECK_MSG(!rs_alias.is_error && alias_after == "use foo::bar as baz;",
+                     "FUP-029 Rust use binding at EOF aliases to `use foo::bar as baz;`: " +
+                         alias_after);
     }
 }
 
@@ -3614,6 +3735,59 @@ void suite_audit(const std::filesystem::path& root) {
                          r_env.text.find("L2:") != std::string::npos,
                      "FUP-031 client_secret keyword detected on line 2: " +
                          r_env.text.substr(0, 300));
+
+        // FUP-014 negative cases: placeholder values are never flagged even
+        // though the quoted key now reaches the credential scanner.
+        vztest::write_text(sec_dir / "placeholder.json",
+                           "{\n  \"api_key\": \"YOUR_API_KEY\",\n  \"password\": \"changeme\"\n}\n");
+        vztest::write_text(sec_dir / "placeholder.py",
+                           "config = {'token': 'YOUR_TOKEN', 'secret': 'changeme'}\n");
+        const auto r_ph_json = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", sec_dir.string()},
+             {"file_path", "placeholder.json"}},
+            sctx);
+        const auto r_ph_py = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", sec_dir.string()},
+             {"file_path", "placeholder.py"}},
+            sctx);
+        VZ_CHECK_MSG(!r_ph_json.is_error && r_ph_json.text.find("Secret") == std::string::npos,
+                     "FUP-014 placeholder JSON api_key/password not flagged: " +
+                         r_ph_json.text.substr(0, 300));
+        VZ_CHECK_MSG(!r_ph_py.is_error && r_ph_py.text.find("Secret") == std::string::npos,
+                     "FUP-014 placeholder Python dict not flagged: " + r_ph_py.text.substr(0, 300));
+    }
+
+    // FUP-015: non-ACP unicode filenames must not throw std::system_error from
+    // narrow path conversions inside is_lockfile / file audit / directory audit.
+    {
+        const auto uni_dir = dir / "fup015_unicode";
+        const std::string uni_name = u8("테스트_日本語_🚀.ts");
+        vztest::write_text(uni_dir / uni_name, "export const uni = 1;\n");
+        ServerContext sctx;
+        bool file_threw = false;
+        ToolResult file_res;
+        try {
+            file_res = vibezoo::tools::handle_audit(
+                {{"action", "file"}, {"target_path", uni_dir.string()}, {"file_path", uni_name}},
+                sctx);
+        } catch (const std::exception&) {
+            file_threw = true;
+        }
+        VZ_CHECK_MSG(!file_threw && !file_res.is_error,
+                     "FUP-015 unicode filename file audit does not throw: " +
+                         file_res.text.substr(0, 200));
+        bool dir_threw = false;
+        ToolResult dir_res;
+        try {
+            dir_res = vibezoo::tools::handle_audit(
+                {{"action", "file"}, {"target_path", uni_dir.string()}}, sctx);
+        } catch (const std::exception&) {
+            dir_threw = true;
+        }
+        VZ_CHECK_MSG(!dir_threw && !dir_res.is_error &&
+                         dir_res.text.find("Files audited: 1") != std::string::npos,
+                     "FUP-015 unicode filename directory audit (is_lockfile path) succeeds: " +
+                         dir_res.text.substr(0, 300));
     }
 }
 
@@ -3622,6 +3796,32 @@ void suite_audit(const std::filesystem::path& root) {
 // ---------------------------------------------------------------------------
 void suite_whiteboard(const std::filesystem::path& root) {
     (void)root;
+    // FUP-019: capture_screen_png encodes 3-channel RGB (PNG color type 2, no
+    // alpha) and refuses any capture above the 16 MiB cap. png_write_cb and
+    // its PngWriteCtx are file-local in platform_win32.cpp, so the cap is
+    // asserted on the public capture output; the RGB header fails on the old
+    // RGBA (color type 6) encoder.
+    {
+        std::vector<std::uint8_t> cap;
+        if (!vibezoo::platform::capture_screen_png(cap)) {
+            logf("[unit] whiteboard: capture_screen_png unavailable (no interactive desktop); "
+                 "FUP-019 header check skipped\n");
+        } else {
+            const std::uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            const bool sig_ok = cap.size() > 33 && std::memcmp(cap.data(), png_sig, 8) == 0 &&
+                                std::memcmp(cap.data() + 12, "IHDR", 4) == 0;
+            VZ_CHECK_MSG(sig_ok, "FUP-019 capture_screen_png returns a PNG with IHDR");
+            if (sig_ok) {
+                VZ_CHECK_MSG(cap[24] == 8 && cap[25] == 2,
+                             "FUP-019 capture PNG is 8-bit RGB (color type 2), got bitdepth=" +
+                                 std::to_string(cap[24]) +
+                                 " colortype=" + std::to_string(cap[25]));
+            }
+            VZ_CHECK_MSG(cap.size() <= 16u * 1024u * 1024u,
+                         "FUP-019 capture PNG stays within the 16 MiB cap (" +
+                             std::to_string(cap.size()) + " bytes)");
+        }
+    }
     ServerContext ctx;
     const json commands = json::array({
         {{"type", "polygon"}, {"props", {{"points", json::array({{0, 0}, {10, 0}, {5, 8}})}}}},
@@ -4151,19 +4351,36 @@ void suite_ssa(const std::filesystem::path& root) {
         VZ_CHECK_MSG(webp_no_img.is_error,
                      "FUP-033 WebP with include_image=false still returns is_error=true");
 
-        // FUP-018: Median-Cut color percentage on >10,000px solid image sums to ~100%.
+        // FUP-018: Median-Cut percentages must be divided by the sampled pixel
+        // count (<= 10,000), not the full image pixel count: a 640x480 solid
+        // image reported ~3% instead of 100%. The assertion is scoped to the
+        // Dominant Colors section so Color Composition/LBP percentages cannot
+        // satisfy it.
         {
-            const std::vector<std::uint8_t> big_blue = vztest::solid_png(640, 480, 0, 80, 220);
-            const auto big_path = ws / "big_blue.png";
-            VZ_CHECK(vibezoo::platform::atomic_write_text(
-                big_path, std::string_view(reinterpret_cast<const char*>(big_blue.data()),
-                                           big_blue.size())));
-            const auto big_res = vibezoo::tools::handle_inspect_file(
-                {{"action", "analyze"}, {"file_path", "big_blue.png"}, {"detail", "high"},
-                 {"ocr", false}, {"include_image", false}}, sctx);
-            VZ_CHECK_MSG(!big_res.is_error && big_res.text.find("100%") != std::string::npos,
-                         "FUP-018 640x480 solid PNG reports ~100% dominant color: " +
-                             big_res.text.substr(0, 600));
+            const std::vector<std::uint8_t> big_red = vztest::solid_png(640, 480, 210, 30, 30);
+            vibezoo::vision::SsaOptions big_opts;
+            big_opts.detail = "high";
+            const vibezoo::vision::SsaResult big =
+                vibezoo::vision::analyze_ssa_v3(big_red.data(), big_red.size(), big_opts);
+            VZ_CHECK_MSG(big.ok, "FUP-018 640x480 solid SSA fixture ok: " + big.error);
+            const std::string heading = "### Dominant Colors (Median Cut)";
+            const std::size_t h = big.markdown.find(heading);
+            VZ_CHECK_MSG(h != std::string::npos, "FUP-018 SSA report has the Median Cut section");
+            if (h != std::string::npos) {
+                const std::size_t entry_begin = big.markdown.find("\n- ", h);
+                const std::size_t entry_end =
+                    entry_begin == std::string::npos ? std::string::npos
+                                                     : big.markdown.find('\n', entry_begin + 1);
+                const std::string top_entry =
+                    entry_begin == std::string::npos
+                        ? std::string()
+                        : big.markdown.substr(entry_begin + 1, entry_end == std::string::npos
+                                                                   ? std::string::npos
+                                                                   : entry_end - entry_begin - 1);
+                VZ_CHECK_MSG(top_entry.size() > 4 &&
+                                 top_entry.compare(top_entry.size() - 4, 4, "100%") == 0,
+                             "FUP-018 640x480 solid reports 100% in Dominant Colors: " + top_entry);
+            }
         }
 
         // FIX-060 (a): circular hue mean for red straddling 0/360 deg.
@@ -4739,6 +4956,40 @@ void suite_html_markdown(const std::filesystem::path& root) {
                      "FUP-016 closed quote strip_html_tags leak: " + stripped.substr(0, 200));
     }
 
+    // FUP-016 extras: <style> bodies and HTML comments are stripped, and a
+    // 100,000-'<' run completes in bounded linear time.
+    {
+        const std::string style_page =
+            "<p>alpha</p><style>body{display:none}</style><!--secret--><p>Safe</p>";
+        const std::string md_style = vibezoo::web::html_to_markdown(style_page, 4096);
+        VZ_CHECK_MSG(md_style.find("display:none") == std::string::npos &&
+                         md_style.find("secret") == std::string::npos &&
+                         md_style.find("Safe") != std::string::npos,
+                     "FUP-016 style body and comment stripped by html_to_markdown: " + md_style);
+        const std::string stripped_style = vibezoo::web::strip_html_tags(style_page);
+        VZ_CHECK_MSG(stripped_style.find("display:none") == std::string::npos &&
+                         stripped_style.find("secret") == std::string::npos &&
+                         stripped_style.find("Safe") != std::string::npos,
+                     "FUP-016 style body and comment stripped by strip_html_tags: " +
+                         stripped_style);
+
+        const std::string brackets(100000, '<');
+        vztest::Stopwatch sw;
+        const std::string md_brackets = vibezoo::web::html_to_markdown(brackets, 65536);
+        const std::string stripped_brackets = vibezoo::web::strip_html_tags(brackets);
+        const long long ms = sw.elapsed_ms();
+        VZ_CHECK_MSG(ms < 5000,
+                     "FUP-016 100,000 '<' characters complete in bounded time (" +
+                         std::to_string(ms) + " ms)");
+        VZ_CHECK_MSG(vibezoo::vision::is_valid_utf8(
+                         reinterpret_cast<const std::uint8_t*>(md_brackets.data()),
+                         md_brackets.size()) &&
+                         vibezoo::vision::is_valid_utf8(
+                             reinterpret_cast<const std::uint8_t*>(stripped_brackets.data()),
+                             stripped_brackets.size()),
+                     "FUP-016 100,000 '<' output stays valid UTF-8");
+    }
+
     // FUP-034: unclosed table flushed and blank <title> does not emit "# \n\n".
     {
         const std::string md_tbl = vibezoo::web::html_to_markdown("<table><tr><td>A<td>B", 4096);
@@ -4842,6 +5093,145 @@ void suite_http_ssrf(const std::filesystem::path& root) {
                 return std::vector<vibezoo::tools::SearchHit>{};
             });
         VZ_CHECK_MSG(unknown.unknown_engine, "unknown configured engine name is rejected");
+    }
+
+    // FUP-017: VIBEZOO_WEB_PROXY "0"/"false"/"" must not count as proxy opt-in.
+    // web_proxy_opted_in() is proxy_transport_active() with use_proxy=false.
+    {
+        auto read_env = [](const wchar_t* name) -> std::optional<std::wstring> {
+            const DWORD n = ::GetEnvironmentVariableW(name, nullptr, 0);
+            if (n == 0) return std::nullopt;
+            std::wstring v(n, L'\0');
+            const DWORD w = ::GetEnvironmentVariableW(name, v.data(), n);
+            if (w == 0 || w >= n) return std::nullopt;
+            v.resize(w);
+            return v;
+        };
+        const auto saved_proxy = read_env(L"VIBEZOO_WEB_PROXY");
+        vibezoo::web::HttpClientOptions opts;  // use_proxy = false, like the tool helper
+        auto opted_in = [&](const wchar_t* value) {
+            ::SetEnvironmentVariableW(L"VIBEZOO_WEB_PROXY", value);
+            return vibezoo::web::proxy_transport_active(opts);
+        };
+        VZ_CHECK_MSG(!opted_in(L"0"), "FUP-017 VIBEZOO_WEB_PROXY=0 is not proxy opt-in");
+        VZ_CHECK_MSG(!opted_in(L"false"), "FUP-017 VIBEZOO_WEB_PROXY=false is not proxy opt-in");
+        VZ_CHECK_MSG(!opted_in(L""), "FUP-017 empty VIBEZOO_WEB_PROXY is not proxy opt-in");
+        VZ_CHECK_MSG(opted_in(L"http://127.0.0.1:8080"),
+                     "FUP-017 a valid http:// proxy opts into the proxy transport");
+        ::SetEnvironmentVariableW(L"VIBEZOO_WEB_PROXY",
+                                  saved_proxy ? saved_proxy->c_str() : nullptr);
+    }
+
+    // FUP-027: hostile nested HTML (50k <div> + unmatched </span>) must finish
+    // in bounded time, and settings.web.accept_language must hot-reload on the
+    // next settings::instance() read instead of being pinned on first use.
+    {
+        std::string hostile;
+        hostile.reserve(50000u * 5u + 50000u * 7u + 32u);
+        for (int i = 0; i < 50000; ++i) hostile += "<div>";
+        for (int i = 0; i < 50000; ++i) hostile += "</span>";
+        hostile += "<p>tail</p>";
+        vztest::Stopwatch sw;
+        const auto hits = vibezoo::tools::parse_ddg_html(hostile, 10);
+        const long long ms = sw.elapsed_ms();
+        VZ_CHECK_MSG(ms < 2000,
+                     "FUP-027 50k nested <div> + unmatched </span> parse in bounded time (" +
+                         std::to_string(ms) + " ms, hits=" + std::to_string(hits.size()) + ")");
+
+        const auto config_path = vibezoo::platform::vibezoo_home() / L"config.json";
+        std::error_code cfg_ec;
+        const bool had_config = std::filesystem::exists(config_path, cfg_ec);
+        const std::string saved_config =
+            had_config ? vztest::read_text(config_path) : std::string();
+        auto write_language = [&](const char* lang) {
+            vztest::write_text(config_path,
+                               std::string("{\"web\":{\"accept_language\":\"") + lang + "\"}}");
+        };
+        write_language("ko-KR,ko;q=0.9");
+        // settings::instance() re-checks config.json at most once per second.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        const std::string first_lang = vibezoo::settings::instance().web.accept_language;
+        write_language("ja-JP,ja;q=0.8");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        const std::string second_lang = vibezoo::settings::instance().web.accept_language;
+        VZ_CHECK_MSG(first_lang == "ko-KR,ko;q=0.9",
+                     "FUP-027 accept_language loads from config.json: " + first_lang);
+        VZ_CHECK_MSG(second_lang == "ja-JP,ja;q=0.8",
+                     "FUP-027 accept_language reload is reflected on the next call: " + second_lang);
+        if (had_config) {
+            vztest::write_text(config_path, saved_config);
+        } else {
+            std::filesystem::remove(config_path, cfg_ec);
+        }
+    }
+
+    // FUP-025: a slow-drip response body must hit the caller's timeout budget
+    // (options.timeout_ms * 2 wall clock), not a 30-second floor.
+    {
+        WSADATA wsa{};
+        const int wsa_ok = ::WSAStartup(MAKEWORD(2, 2), &wsa);
+        VZ_CHECK_MSG(wsa_ok == 0, "FUP-025 WSAStartup ok");
+        SOCKET listener = INVALID_SOCKET;
+        int port = 0;
+        if (wsa_ok == 0) {
+            listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            address.sin_port = 0;
+            if (listener != INVALID_SOCKET &&
+                ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+                ::listen(listener, 1) == 0) {
+                int size = sizeof(address);
+                ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size);
+                port = ntohs(address.sin_port);
+            }
+        }
+        VZ_CHECK_MSG(port > 0, "FUP-025 slow-drip loopback listener is ready");
+        if (port > 0) {
+            std::atomic<bool> stop{false};
+            std::thread server([&] {
+                fd_set set;
+                FD_ZERO(&set);
+                FD_SET(listener, &set);
+                timeval tv{3, 0};
+                if (::select(0, &set, nullptr, nullptr, &tv) <= 0) return;
+                const SOCKET client = ::accept(listener, nullptr, nullptr);
+                if (client == INVALID_SOCKET) return;
+                char request[2048];
+                (void)::recv(client, request, sizeof(request), 0);
+                const std::string head =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n";
+                (void)::send(client, head.data(), static_cast<int>(head.size()), 0);
+                const char drip = '.';
+                for (int i = 0; i < 100 && !stop.load(); ++i) {
+                    if (::send(client, &drip, 1, 0) <= 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                ::closesocket(client);
+            });
+            vibezoo::web::HttpClientOptions options;
+            options.allow_local_network = true;
+            options.use_proxy = false;
+            options.timeout_ms = 600;
+            const auto start = std::chrono::steady_clock::now();
+            const vibezoo::web::HttpResponse response =
+                vibezoo::web::http_get("http://127.0.0.1:" + std::to_string(port) + "/drip",
+                                       options);
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+            stop.store(true);
+            server.join();
+            VZ_CHECK_MSG(!response.ok && response.error_code == "timeout",
+                         "FUP-025 slow-drip body ends in a timeout (code=" + response.error_code +
+                             " error=" + response.error + ")");
+            VZ_CHECK_MSG(ms < 2500,
+                         "FUP-025 slow-drip honors options.timeout_ms (finished in " +
+                             std::to_string(ms) + " ms)");
+        }
+        if (listener != INVALID_SOCKET) ::closesocket(listener);
+        if (wsa_ok == 0) ::WSACleanup();
     }
 }
 
@@ -5128,6 +5518,53 @@ void suite_installer(const std::filesystem::path& root) {
                          "N12 retired alwaysAllow names purged: " + dumped);
             VZ_CHECK_MSG(merge_doc.doc.value("customKey", "") == "keep-me",
                          "N12 foreign top-level key preserved");
+        }
+
+        // FUP-008: an existing alwaysAllow holding exactly the pre-Wave1
+        // default of all 6 tools is a legacy default, not a user choice: the
+        // merge downgrades it to ["vz_code_graph"]. A user subset is preserved.
+        {
+            nlohmann::ordered_json seed = nlohmann::ordered_json::object();
+            seed["mcpServers"]["vibezoo"]["alwaysAllow"] = nlohmann::ordered_json::array(
+                {"vz_web", "vz_audit", "vz_code_graph", "vz_inspect_file", "vz_whiteboard",
+                 "vz_refactor"});
+            std::string werr;
+            VZ_CHECK(vibezoo::install::write_json_document(settings, seed, werr));
+            const vztest::RunResult downgrade = vztest::run_exe(
+                exe,
+                {L"install", L"--tools", L"zoo-code", L"--bin-dir", bin_dir.wstring(),
+                 L"--zoo-settings", settings.wstring(), L"--json"},
+                inst, 120000);
+            const auto fup008_doc = vibezoo::install::read_json_document(settings);
+            const auto& allow = fup008_doc.doc["mcpServers"]["vibezoo"]["alwaysAllow"];
+            VZ_CHECK_MSG(downgrade.exit_code == 0 && allow.is_array() && allow.size() == 1 &&
+                             allow[0].get<std::string>() == "vz_code_graph",
+                         "FUP-008 pre-Wave1 6-tool alwaysAllow downgrades to "
+                         "[\"vz_code_graph\"]: " +
+                             allow.dump());
+        }
+        {
+            nlohmann::ordered_json seed = nlohmann::ordered_json::object();
+            seed["mcpServers"]["vibezoo"]["alwaysAllow"] =
+                nlohmann::ordered_json::array({"vz_code_graph", "vz_audit"});
+            std::string werr;
+            VZ_CHECK(vibezoo::install::write_json_document(settings, seed, werr));
+            const vztest::RunResult keep = vztest::run_exe(
+                exe,
+                {L"install", L"--tools", L"zoo-code", L"--bin-dir", bin_dir.wstring(),
+                 L"--zoo-settings", settings.wstring(), L"--json"},
+                inst, 120000);
+            const auto fup008_keep_doc = vibezoo::install::read_json_document(settings);
+            const auto& allow = fup008_keep_doc.doc["mcpServers"]["vibezoo"]["alwaysAllow"];
+            std::set<std::string> fup008_names;
+            for (const auto& item : allow) {
+                if (item.is_string()) fup008_names.insert(item.get<std::string>());
+            }
+            VZ_CHECK_MSG(keep.exit_code == 0 && fup008_names.size() == 2 &&
+                             fup008_names.count("vz_code_graph") == 1 &&
+                             fup008_names.count("vz_audit") == 1,
+                         "FUP-008 user subset [\"vz_code_graph\",\"vz_audit\"] preserved: " +
+                             allow.dump());
         }
 
         // Binary failure (target path blocked by a directory): zero settings
@@ -5425,6 +5862,20 @@ void suite_doctor(const std::filesystem::path& root) {
         }
         VZ_CHECK_MSG(found_optional, "doctor includes optional_tools check");
         VZ_CHECK_MSG(found_ipc, "doctor includes ipc_and_storage check");
+    }
+
+    // FUP-037: the doctor help screen lists --zoo-settings <path> in both the
+    // EN and KO flag tables (it used to be supported but undocumented).
+    {
+        vibezoo::i18n::set_override_locale("en");
+        const std::string en_help = vibezoo::i18n::help_text("doctor");
+        vibezoo::i18n::set_override_locale("ko");
+        const std::string ko_help = vibezoo::i18n::help_text("doctor");
+        vibezoo::i18n::set_override_locale("");
+        VZ_CHECK_MSG(en_help.find("--zoo-settings <path>") != std::string::npos,
+                     "FUP-037 doctor --help (en) lists --zoo-settings: " + en_help);
+        VZ_CHECK_MSG(ko_help.find("--zoo-settings <path>") != std::string::npos,
+                     "FUP-037 doctor --help (ko) lists --zoo-settings: " + ko_help);
     }
 }
 
