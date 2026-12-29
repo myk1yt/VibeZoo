@@ -242,6 +242,9 @@ set(VIBEZOO_SOURCES
   src/tools/tool_inspect_file.cpp
   src/tools/tool_web.cpp
   src/install/installer.cpp
+  src/install/path_ops.cpp
+  src/install/path_env.cpp
+  src/install/modes_yaml.cpp
   src/cli/config.cpp
   src/cli/doctor.cpp
   src/cli/cli_helpers.cpp

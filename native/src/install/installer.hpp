@@ -65,7 +65,7 @@ std::filesystem::path running_executable_path();
 std::filesystem::path default_bin_dir();
 
 // ---------------------------------------------------------------------------
-// User PATH entry helpers (pure string logic; registry IO lives in installer.cpp)
+// User PATH entry helpers (pure string logic; registry IO lives in path_env.cpp)
 // Precondition: `entry` is a single directory WITHOUT a ';' character — both
 // call sites pass the constant kUserPathEntry, and a ';' in `entry` would be
 // treated as a separator, not directory content.
@@ -114,6 +114,17 @@ JsonFileDoc read_json_document(const std::filesystem::path& p,
 // 2-space pretty JSON + LF, atomic write, mtime touch (Zoo Code file watcher).
 bool write_json_document(const std::filesystem::path& p, const ordered_json& doc,
                          std::string& error);
+
+// Outcome of one file-level installer operation (mcp_settings merge/remove,
+// custom_modes merge/remove, config.json creation).
+struct FileOpResult {
+    std::string status;  // written|unchanged|cleaned|dry-run|skipped|missing|invalid|error|disabled
+    std::string path;
+    std::string message;
+    std::string backup;
+    bool changed = false;
+    std::size_t item_count = 0;
+};
 
 // Slug-level view of a custom_modes.yaml document (doctor + merger tests).
 struct CustomModesInfo {
