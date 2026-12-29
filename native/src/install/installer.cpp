@@ -4,6 +4,7 @@
 #include "../settings.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +48,109 @@ constexpr const wchar_t* kExeName = L"vibezoo";
 #else
 constexpr const wchar_t* kExeName = L"vibezoo.exe";
 #endif
+
+// Canonical user-PATH entry for the default install location. Stored once;
+// the expanded directory and the registry entry are derived from it.
+constexpr const char* kUserPathEntry = "%USERPROFILE%\\.vibezoo\\bin";
+
+// Expands %NAME% references from the process environment; unknown names stay
+// literal. Windows environment lookups are case-insensitive.
+std::string expand_env_refs(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    std::size_t i = 0;
+    while (i < input.size()) {
+        if (input[i] == '%') {
+            const std::size_t close = input.find('%', i + 1);
+            if (close != std::string_view::npos && close > i + 1) {
+                const std::string name(input.substr(i + 1, close - i - 1));
+                bool valid_name = true;
+                for (const char c : name) {
+                    if (!(std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_')) {
+                        valid_name = false;
+                        break;
+                    }
+                }
+                if (valid_name) {
+                    const auto value = platform::getenv_utf8(name.c_str());
+                    if (value && !value->empty()) {
+                        out.append(*value);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_back(input[i]);
+        ++i;
+    }
+    return out;
+}
+
+// PATH-entry comparison key: trims whitespace and surrounding quotes, folds
+// ASCII case, maps '/' to '\', drops trailing separators (keeps "c:\").
+std::string normalize_path_entry(std::string_view raw) {
+    std::size_t b = 0;
+    std::size_t e = raw.size();
+    while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+    while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+    std::string_view s = raw.substr(b, e - b);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s = s.substr(1, s.size() - 2);
+    }
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if (c == '/') {
+            out.push_back('\\');
+        } else if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            out.push_back(c);
+        }
+    }
+    while (out.size() > 1 && out.back() == '\\' &&
+           !(out.size() == 3 && out[1] == ':')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+bool path_token_matches(std::string_view candidate, std::string_view entry) {
+    const std::string raw_entry = normalize_path_entry(entry);
+    if (raw_entry.empty()) return false;
+    const std::string cand = normalize_path_entry(candidate);
+    if (cand.empty()) return false;
+    if (cand == raw_entry) return true;
+    const std::string expanded_entry = normalize_path_entry(expand_env_refs(entry));
+    if (cand == expanded_entry) return true;
+    const std::string expanded_cand = normalize_path_entry(expand_env_refs(candidate));
+    if (expanded_cand == raw_entry) return true;
+    return expanded_cand == expanded_entry;
+}
+
+// Splits on ';', dropping empty segments (separator hygiene).
+std::vector<std::string> split_path_entries(std::string_view value) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start < value.size()) {
+        const std::size_t sep = value.find(';', start);
+        const std::size_t end = sep == std::string_view::npos ? value.size() : sep;
+        if (end > start) parts.emplace_back(value.substr(start, end - start));
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return parts;
+}
+
+std::string join_path_entries(const std::vector<std::string>& parts) {
+    std::string out;
+    for (const std::string& part : parts) {
+        if (!out.empty()) out.push_back(';');
+        out += part;
+    }
+    return out;
+}
 
 std::filesystem::path path_with_suffix(const std::filesystem::path& p, const std::string& suffix) {
 #ifdef _WIN32
@@ -1267,6 +1371,15 @@ void print_install_human(const ordered_json& report) {
                         string_field(t, "status").c_str(), string_field(t, "path").c_str());
         }
     }
+    const std::string path_status = string_field(report, "path_entry");
+    std::string path_suffix;
+    if (path_status == "added") {
+        path_suffix = " (restart your terminal)";
+    } else if (path_status == "error") {
+        const std::string detail = string_field(report, "path_entry_error");
+        if (detail != "-") path_suffix = " (" + detail + ")";
+    }
+    std::printf("  path: %s -> %s%s\n", path_status.c_str(), kUserPathEntry, path_suffix.c_str());
     std::printf("  status: %s\n", string_field(report, "status").c_str());
 }
 
@@ -1400,6 +1513,37 @@ std::filesystem::path running_executable_path() {
 
 std::filesystem::path default_bin_dir() { return platform::vibezoo_home() / L"bin"; }
 
+bool path_contains_entry(std::string_view path_value, std::string_view entry) {
+    for (const std::string& token : split_path_entries(path_value)) {
+        if (path_token_matches(token, entry)) return true;
+    }
+    return false;
+}
+
+std::optional<std::string> path_add_entry(std::string_view current, std::string_view entry) {
+    if (normalize_path_entry(entry).empty()) return std::nullopt;
+    if (path_contains_entry(current, entry)) return std::nullopt;
+    std::vector<std::string> parts = split_path_entries(current);
+    parts.emplace_back(entry);
+    return join_path_entries(parts);
+}
+
+std::optional<std::string> path_remove_entry(std::string_view current, std::string_view entry) {
+    const std::vector<std::string> parts = split_path_entries(current);
+    std::vector<std::string> kept;
+    kept.reserve(parts.size());
+    bool removed = false;
+    for (const std::string& part : parts) {
+        if (path_token_matches(part, entry)) {
+            removed = true;
+            continue;
+        }
+        kept.push_back(part);
+    }
+    if (!removed) return std::nullopt;
+    return join_path_entries(kept);
+}
+
 std::filesystem::path resolve_install_target(const std::filesystem::path& requested_bin_dir,
                                              bool create_dirs) {
     std::filesystem::path bin_dir = requested_bin_dir.empty() ? default_bin_dir() : requested_bin_dir;
@@ -1444,6 +1588,168 @@ bool same_path(const std::filesystem::path& a, const std::filesystem::path& b) {
            fold_case(cb.lexically_normal().wstring());
 #else
     return ca.lexically_normal() == cb.lexically_normal();
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// User PATH registration (HKCU\Environment\Path; never the machine PATH,
+// never admin, never setx). Non-fatal: failures are reported with the Win32
+// error code and the install/uninstall flow continues.
+// ---------------------------------------------------------------------------
+
+struct PathEntryOutcome {
+    std::string status;  // added|exists|removed|absent|error|skipped|dry-run
+    std::string error;
+};
+
+// Default install directory derived from kUserPathEntry (the path is spelled
+// once, in the entry constant).
+std::filesystem::path canonical_user_bin_dir() {
+    return path_from_utf8(expand_env_refs(kUserPathEntry));
+}
+
+bool is_canonical_user_bin_dir(const std::filesystem::path& dir) {
+    return !dir.empty() && same_path(dir, canonical_user_bin_dir());
+}
+
+// Registration applies only when the default bin dir IS
+// %USERPROFILE%\.vibezoo\bin (VIBEZOO_HOME not overridden). Sandboxes with a
+// redirected VIBEZOO_HOME therefore never reach the real user registry.
+bool user_path_entry_applies() { return is_canonical_user_bin_dir(default_bin_dir()); }
+
+#ifdef _WIN32
+
+struct RegPathValue {
+    DWORD error = ERROR_SUCCESS;
+    bool missing = false;
+    DWORD type = REG_EXPAND_SZ;
+    std::string value;
+};
+
+RegPathValue read_environment_path(HKEY key) {
+    RegPathValue out;
+    DWORD type = 0;
+    DWORD size = 0;
+    LONG rc = ::RegQueryValueExW(key, L"Path", nullptr, &type, nullptr, &size);
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        out.missing = true;
+        out.type = REG_EXPAND_SZ;
+        return out;
+    }
+    if (rc != ERROR_SUCCESS) {
+        out.error = static_cast<DWORD>(rc);
+        return out;
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) {
+        out.error = ERROR_INVALID_DATA;
+        return out;
+    }
+    out.type = type;
+    if (size == 0) return out;
+    if (size % sizeof(wchar_t) != 0) {
+        out.error = ERROR_INVALID_DATA;
+        return out;
+    }
+    std::wstring buffer(static_cast<std::size_t>(size) / sizeof(wchar_t), L'\0');
+    DWORD read_size = size;
+    rc = ::RegQueryValueExW(key, L"Path", nullptr, &type,
+                            reinterpret_cast<LPBYTE>(buffer.data()), &read_size);
+    if (rc != ERROR_SUCCESS) {
+        out.error = static_cast<DWORD>(rc);
+        return out;
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) {
+        out.error = ERROR_INVALID_DATA;
+        return out;
+    }
+    std::size_t chars = static_cast<std::size_t>(read_size) / sizeof(wchar_t);
+    if (chars > buffer.size()) chars = buffer.size();
+    while (chars > 0 && buffer[chars - 1] == L'\0') --chars;
+    const std::size_t nul = buffer.find(L'\0');
+    if (nul != std::wstring::npos && nul < chars) chars = nul;
+    out.value = platform::utf16_to_utf8(std::wstring_view(buffer.data(), chars));
+    return out;
+}
+
+DWORD write_environment_path(HKEY key, DWORD type, const std::string& value) {
+    const std::wstring wide = platform::utf8_to_utf16(value);
+    const DWORD bytes = static_cast<DWORD>((wide.size() + 1) * sizeof(wchar_t));
+    const LONG rc = ::RegSetValueExW(key, L"Path", 0, type,
+                                     reinterpret_cast<const BYTE*>(wide.c_str()), bytes);
+    return rc == ERROR_SUCCESS ? ERROR_SUCCESS : static_cast<DWORD>(rc);
+}
+
+// Best-effort: tell already-running shells/Explorer the environment changed.
+// Failure is non-fatal (new logon sessions still read the registry).
+void broadcast_environment_change() {
+    DWORD_PTR ignored = 0;
+    ::SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                          reinterpret_cast<LPARAM>(L"Environment"), SMTO_ABORTIFHUNG, 5000,
+                          &ignored);
+}
+
+#endif  // _WIN32
+
+PathEntryOutcome update_user_path(bool add) {
+    PathEntryOutcome out;
+#ifdef _WIN32
+    HKEY key = nullptr;
+    const LONG open_rc = ::RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0,
+                                         KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (open_rc != ERROR_SUCCESS) {
+        out.status = "error";
+        out.error = "RegOpenKeyExW(HKCU\\Environment): " +
+                    win32_error_text(static_cast<unsigned long>(open_rc));
+        return out;
+    }
+    const RegPathValue current = read_environment_path(key);
+    if (current.error != ERROR_SUCCESS) {
+        ::RegCloseKey(key);
+        out.status = "error";
+        out.error = "RegQueryValueExW(Path): " +
+                    win32_error_text(static_cast<unsigned long>(current.error));
+        return out;
+    }
+    // Windows expands REG_EXPAND_SZ but not REG_SZ: preserve the value's type
+    // and write the form that actually resolves for that type. A missing
+    // value is created as REG_EXPAND_SZ with the %USERPROFILE% form.
+    const std::string entry = (current.type == REG_SZ && !current.missing)
+                                  ? path_to_utf8(canonical_user_bin_dir())
+                                  : std::string(kUserPathEntry);
+    std::optional<std::string> updated;
+    const char* action_status = nullptr;
+    if (add) {
+        updated = path_add_entry(current.value, entry);
+        action_status = "added";
+    } else {
+        if (current.missing) {
+            ::RegCloseKey(key);
+            out.status = "absent";
+            return out;
+        }
+        updated = path_remove_entry(current.value, entry);
+        action_status = "removed";
+    }
+    if (!updated) {
+        ::RegCloseKey(key);
+        out.status = add ? "exists" : "absent";
+        return out;
+    }
+    const DWORD write_error = write_environment_path(key, current.type, *updated);
+    ::RegCloseKey(key);
+    if (write_error != ERROR_SUCCESS) {
+        out.status = "error";
+        out.error = "RegSetValueExW(Path): " +
+                    win32_error_text(static_cast<unsigned long>(write_error));
+        return out;
+    }
+    broadcast_environment_change();
+    out.status = action_status;
+    return out;
+#else
+    (void)add;
+    out.status = "skipped";
+    return out;
 #endif
 }
 
@@ -1609,6 +1915,19 @@ int run_install(const InstallOptions& opts) {
     }
     bin["locking_processes"] = std::move(lock_arr);
 
+    // ---- user PATH registration (convenience; never fatal) ----
+    std::string path_entry_status = "skipped";
+    std::string path_entry_error;
+    if (user_path_entry_applies() && is_canonical_user_bin_dir(target.parent_path())) {
+        if (opts.dry_run) {
+            path_entry_status = "dry-run";
+        } else if (bin_status != "error") {
+            const PathEntryOutcome outcome = update_user_path(true);
+            path_entry_status = outcome.status;
+            path_entry_error = outcome.error;
+        }
+    }
+
     // Step 7: hidden `<target> --version --json` self-probe.
     ordered_json probe = ordered_json::object();
     probe["ok"] = false;
@@ -1763,7 +2082,8 @@ int run_install(const InstallOptions& opts) {
     } else {
         const bool changed = bin_status == "installed" || mcp_status == "written" ||
                              modes_status == "written" || clean_status == "cleaned" ||
-                             user_cfg_status == "written" || other_written;
+                             user_cfg_status == "written" || other_written ||
+                             path_entry_status == "added";
         status = changed ? "installed" : "unchanged";
     }
 
@@ -1781,6 +2101,9 @@ int run_install(const InstallOptions& opts) {
     report["user_config"] = std::move(user_cfg);
     report["clean_project"] = std::move(clean);
     report["other_targets"] = std::move(others);
+    report["path_entry"] = path_entry_status;
+    report["path_entry_error"] =
+        path_entry_error.empty() ? ordered_json(nullptr) : ordered_json(path_entry_error);
     report["errors"] = errors;
 
     if (opts.json) {
@@ -1931,13 +2254,27 @@ int run_uninstall(const UninstallOptions& opts) {
                  modes_result.status == "error";
     }
     const bool changed = mcp.value("removed", false) || modes.value("removed", 0) != 0;
-    const std::string status = failed ? "failed" : (changed ? "uninstalled" : "unchanged");
+    // User PATH cleanup: only when the default bin dir is the canonical
+    // %USERPROFILE%\.vibezoo\bin; non-fatal like install.
+    std::string path_entry_status = "skipped";
+    std::string path_entry_error;
+    if (user_path_entry_applies()) {
+        const PathEntryOutcome outcome = update_user_path(false);
+        path_entry_status = outcome.status;
+        path_entry_error = outcome.error;
+    }
+    const bool path_changed = path_entry_status == "removed";
+    const std::string status =
+        failed ? "failed" : (changed || path_changed ? "uninstalled" : "unchanged");
     ordered_json report = ordered_json::object();
     report["version"] = VIBEZOO_VERSION;
     report["status"] = status;
     report["tools"] = ordered_json::array({"zoo-code"});
     report["mcp_settings"] = std::move(mcp);
     report["custom_modes"] = std::move(modes);
+    report["path_entry"] = path_entry_status;
+    report["path_entry_error"] =
+        path_entry_error.empty() ? ordered_json(nullptr) : ordered_json(path_entry_error);
     if (opts.json) {
         const std::string text = report.dump(2) + "\n";
         std::fwrite(text.data(), 1, text.size(), stdout);
@@ -1949,6 +2286,13 @@ int run_uninstall(const UninstallOptions& opts) {
                     string_field(report["custom_modes"], "status").c_str(),
                     string_field(report["custom_modes"], "path").c_str(),
                     integer_field(report["custom_modes"], "removed"));
+        std::string path_suffix;
+        if (path_entry_status == "error") {
+            const std::string detail = string_field(report, "path_entry_error");
+            if (detail != "-") path_suffix = " (" + detail + ")";
+        }
+        std::printf("  path: %s -> %s%s\n", path_entry_status.c_str(), kUserPathEntry,
+                    path_suffix.c_str());
         std::printf("  status: %s\n", status.c_str());
     }
     return failed ? 1 : 0;

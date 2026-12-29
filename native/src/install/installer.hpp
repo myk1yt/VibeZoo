@@ -64,6 +64,27 @@ std::filesystem::path running_executable_path();
 // <VIBEZOO_HOME>\bin (Windows) / <VIBEZOO_HOME>/bin (POSIX).
 std::filesystem::path default_bin_dir();
 
+// ---------------------------------------------------------------------------
+// User PATH entry helpers (pure string logic; registry IO lives in installer.cpp)
+// Precondition: `entry` is a single directory WITHOUT a ';' character — both
+// call sites pass the constant kUserPathEntry, and a ';' in `entry` would be
+// treated as a separator, not directory content.
+// ---------------------------------------------------------------------------
+
+// True when `path_value` (a ';'-separated PATH) already contains `entry`.
+// Comparison is case-insensitive, tolerates trailing backslashes / forward
+// slashes, and matches both the literal directory and the %VAR% unexpanded
+// form (e.g. C:\Users\X\.vibezoo\bin matches %USERPROFILE%\.vibezoo\bin).
+bool path_contains_entry(std::string_view path_value, std::string_view entry);
+
+// Appends `entry` to `current` with a single ';' separator; nullopt when the
+// entry is already present. Output has no leading/trailing/double ';'.
+std::optional<std::string> path_add_entry(std::string_view current, std::string_view entry);
+
+// Removes every occurrence of `entry` from `current` and cleans separators;
+// nullopt when the entry is absent.
+std::optional<std::string> path_remove_entry(std::string_view current, std::string_view entry);
+
 // Resolves the cmd.exe-safe install target (§7.2 step 2): default bin dir or
 // requested_bin_dir, 8.3 short-path alias when unsafe, then ProgramData /
 // SystemDrive fallbacks. create_dirs also creates parent directories.

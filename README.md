@@ -45,6 +45,8 @@ VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code c
 
 macOS and Linux are not supported in v0.17. The extension declares `"os": ["win32"]` so it will not install on other platforms.
 
+After `vibezoo install`, `vibezoo` is available in new terminals: the installer adds `%USERPROFILE%\.vibezoo\bin` to your user `PATH` (restart your terminal to pick it up). If the installer falls back to a non-default bin directory (e.g. a user profile path that is unsafe for cmd), PATH registration is skipped and reported as `path: skipped`.
+
 ## Install
 
 There is no Marketplace listing. Install from the GitHub release in one of two ways.
@@ -76,6 +78,8 @@ If you prefer to install without the extension, download `vibezoo.exe` alone and
 ```powershell
 .\vibezoo.exe install --tools zoo-code
 ```
+
+`vibezoo install` registers `%USERPROFILE%\.vibezoo\bin` on your user `PATH` (no admin required); restart your terminal to use `vibezoo`.
 
 ### First run
 
@@ -140,7 +144,7 @@ Commands: `vibezoo --help` shows every command, `vibezoo config default` prints 
    ```powershell
    .\vibezoo.exe uninstall --tools zoo-code
    ```
-   This removes the `vibezoo` entry from Zoo Code's `mcp_settings.json` and the six VibeZoo custom modes from `custom_modes.yaml` (backups are kept next to each file). The `vibezoo.exe` copy in `%USERPROFILE%\.vibezoo\bin` is left in place; delete that folder if you no longer need it.
+   This removes the `vibezoo` entry from Zoo Code's `mcp_settings.json`, the six VibeZoo custom modes from `custom_modes.yaml` (backups are kept next to each file), and `%USERPROFILE%\.vibezoo\bin` from your user `PATH`. The `vibezoo.exe` copy in `%USERPROFILE%\.vibezoo\bin` is left in place; delete that folder if you no longer need it.
 2. Uninstall the **VibeZoo** extension from the Extensions view in VS Code.
 3. Optional cleanup: delete `%USERPROFILE%\.zoo-code\yocto` (snapshots), `%USERPROFILE%\.vibezoo-errors` (error registry), and `%USERPROFILE%\.vibezoo`, and remove the `.yoloignore` and `.zoo` starter files from your projects.
 

@@ -1953,6 +1953,117 @@ void suite_installer(const std::filesystem::path& root) {
                      "nested footer preserved: " + merged);
         VZ_CHECK_MSG(count_slug(merged, "code") == 1, "code slug replaced in place, once");
     }
+
+    // ---- user PATH entry helpers (pure string logic; no registry IO) ----
+    {
+        const std::string canonical = "%USERPROFILE%\\.vibezoo\\bin";
+        const auto profile = vibezoo::platform::getenv_utf8("USERPROFILE");
+        const std::string literal =
+            (profile ? *profile : std::string("C:\\Users\\Test")) + "\\.vibezoo\\bin";
+        std::string upper_literal = literal;
+        for (char& c : upper_literal) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        const std::string a = "C:\\Tools\\a";
+        const std::string b = "C:\\Tools\\b";
+
+        // contains
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(literal, canonical),
+                     "contains: expanded literal matches %USERPROFILE% entry");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(canonical, literal),
+                     "contains: unexpanded entry matches literal form");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(canonical, canonical),
+                     "contains: unexpanded matches itself");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(a + ";" + literal + ";" + b, canonical),
+                     "contains: middle entry found");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(a + ";" + canonical + ";" + b, canonical),
+                     "contains: middle unexpanded entry found");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(literal + "\\", canonical),
+                     "contains: trailing backslash tolerated");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(a + ";" + literal + "\\;" + b, canonical),
+                     "contains: trailing backslash inside PATH tolerated");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry(upper_literal, canonical),
+                     "contains: case-insensitive literal");
+        VZ_CHECK_MSG(vibezoo::install::path_contains_entry("%userprofile%\\.vibezoo\\bin", canonical),
+                     "contains: case-insensitive %var%");
+        VZ_CHECK_MSG(!vibezoo::install::path_contains_entry(a + ";" + b, canonical),
+                     "contains: absent entry");
+        VZ_CHECK_MSG(!vibezoo::install::path_contains_entry("", canonical),
+                     "contains: empty PATH");
+        VZ_CHECK_MSG(!vibezoo::install::path_contains_entry("C:\\Users\\X\\.vibezoo\\bin2", canonical),
+                     "contains: does not match partial segment");
+
+        // add
+        const auto added_empty = vibezoo::install::path_add_entry("", canonical);
+        VZ_CHECK_MSG(added_empty && *added_empty == canonical,
+                     "add: empty current returns entry only");
+        const auto added_plain = vibezoo::install::path_add_entry(a, canonical);
+        VZ_CHECK_MSG(added_plain && *added_plain == a + ";" + canonical,
+                     "add: appends with single separator");
+        const auto added_trailing = vibezoo::install::path_add_entry(a + ";", canonical);
+        VZ_CHECK_MSG(added_trailing && *added_trailing == a + ";" + canonical,
+                     "add: trailing ';' normalized (no double ';')");
+        const auto added_double = vibezoo::install::path_add_entry(a + ";;" + b, canonical);
+        VZ_CHECK_MSG(added_double && *added_double == a + ";" + b + ";" + canonical,
+                     "add: collapses pre-existing empty segments");
+        VZ_CHECK_MSG(!vibezoo::install::path_add_entry(a + ";" + canonical, canonical),
+                     "add: idempotent when canonical present");
+        VZ_CHECK_MSG(!vibezoo::install::path_add_entry(a + ";" + literal + "\\", canonical),
+                     "add: idempotent across literal/trailing-backslash forms");
+        VZ_CHECK_MSG(!vibezoo::install::path_add_entry(a + ";" + upper_literal, canonical),
+                     "add: idempotent case-insensitively");
+        if (added_plain) {
+            VZ_CHECK_MSG(added_plain->find(";;") == std::string::npos &&
+                             added_plain->front() != ';' && added_plain->back() != ';',
+                         "add: separator hygiene");
+        }
+
+        // remove
+        VZ_CHECK_MSG(!vibezoo::install::path_remove_entry(a + ";" + b, canonical),
+                     "remove: absent returns nullopt");
+        VZ_CHECK_MSG(!vibezoo::install::path_remove_entry("", canonical),
+                     "remove: empty PATH returns nullopt");
+        const auto removed_first =
+            vibezoo::install::path_remove_entry(canonical + ";" + a + ";" + b, canonical);
+        VZ_CHECK_MSG(removed_first && *removed_first == a + ";" + b, "remove: first entry");
+        const auto removed_middle =
+            vibezoo::install::path_remove_entry(a + ";" + canonical + ";" + b, canonical);
+        VZ_CHECK_MSG(removed_middle && *removed_middle == a + ";" + b, "remove: middle entry");
+        const auto removed_last =
+            vibezoo::install::path_remove_entry(a + ";" + b + ";" + canonical, canonical);
+        VZ_CHECK_MSG(removed_last && *removed_last == a + ";" + b, "remove: last entry");
+        const auto removed_only = vibezoo::install::path_remove_entry(canonical, canonical);
+        VZ_CHECK_MSG(removed_only && removed_only->empty(),
+                     "remove: sole entry yields empty string");
+        const auto removed_literal =
+            vibezoo::install::path_remove_entry(a + ";" + literal + ";" + b, canonical);
+        VZ_CHECK_MSG(removed_literal && *removed_literal == a + ";" + b,
+                     "remove: literal form removed by %USERPROFILE% entry");
+        const auto removed_cleanup =
+            vibezoo::install::path_remove_entry(a + ";;" + canonical + ";;" + b, canonical);
+        VZ_CHECK_MSG(removed_cleanup && *removed_cleanup == a + ";" + b,
+                     "remove: cleans leading/double separators");
+        const auto removed_edges =
+            vibezoo::install::path_remove_entry(";" + canonical + ";", canonical);
+        VZ_CHECK_MSG(removed_edges && removed_edges->empty(),
+                     "remove: cleans surrounding separators");
+        if (removed_middle) {
+            VZ_CHECK_MSG(
+                removed_middle->find(";;") == std::string::npos &&
+                    removed_middle->front() != ';' && removed_middle->back() != ';' &&
+                    !vibezoo::install::path_remove_entry(*removed_middle, canonical).has_value(),
+                "remove: separator hygiene and second remove is nullopt");
+        }
+        // round-trip: add then remove restores the original value byte-for-byte
+        const std::string base = a + ";" + b;
+        const auto round_added = vibezoo::install::path_add_entry(base, canonical);
+        VZ_CHECK_MSG(round_added.has_value(), "roundtrip: add present");
+        if (round_added) {
+            const auto round_removed = vibezoo::install::path_remove_entry(*round_added, canonical);
+            VZ_CHECK_MSG(round_removed && *round_removed == base,
+                         "roundtrip: remove restores original PATH byte-for-byte");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
