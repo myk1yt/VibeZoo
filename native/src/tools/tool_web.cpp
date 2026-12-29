@@ -4,6 +4,7 @@
 #include "tools/tool_common.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cstdarg>
@@ -26,7 +27,6 @@
 
 #include "mcp/tool_schemas.hpp"
 #include "platform/platform.hpp"
-#include "tools/tool_common.hpp"
 #include "web/html_markdown.hpp"
 #include "web/http_client.hpp"
 
@@ -62,6 +62,71 @@ bool system_proxy_configured() {
 #else
     return false;
 #endif
+}
+
+// web.accept_language lives in config.json; this helper tolerates the key being
+// absent (older settings structs) and falls back to a neutral English header.
+std::string configured_accept_language() {
+    static const std::string value = [] {
+        const std::string fallback = "en-US,en;q=0.9";
+        const auto text = platform::read_file_text(platform::vibezoo_home() / "config.json",
+                                                   1024 * 1024);
+        if (!text) return fallback;
+        const json root = json::parse(*text, nullptr, false);
+        if (root.is_discarded() || !root.is_object()) return fallback;
+        const auto web = root.find("web");
+        if (web == root.end() || !web->is_object()) return fallback;
+        const auto lang = web->find("accept_language");
+        if (lang == web->end() || !lang->is_string()) return fallback;
+        std::string v = lang->get<std::string>();
+        for (char& c : v) {
+            if (c == '\r' || c == '\n' || c == '\0') c = ' ';
+        }
+        std::size_t begin = 0;
+        std::size_t end = v.size();
+        while (begin < end && (v[begin] == ' ' || v[begin] == '\t')) ++begin;
+        while (end > begin && (v[end - 1] == ' ' || v[end - 1] == '\t')) --end;
+        v = v.substr(begin, end - begin);
+        return v.empty() ? fallback : v;
+    }();
+    return value;
+}
+
+bool explicit_url_scheme(const std::string& url, std::string& scheme) {
+    if (url.empty() || !std::isalpha(static_cast<unsigned char>(url[0]))) return false;
+    std::size_t i = 1;
+    while (i < url.size()) {
+        const char c = url[i];
+        const bool scheme_char = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' ||
+                                 c == '-' || c == '.';
+        if (!scheme_char) break;
+        ++i;
+    }
+    if (i >= url.size() || url[i] != ':') return false;
+    if (url.compare(i, 3, "://") == 0) {
+        scheme = url.substr(0, i);
+        for (char& sc : scheme) {
+            sc = static_cast<char>(std::tolower(static_cast<unsigned char>(sc)));
+        }
+        return true;
+    }
+    // "host:8080/path" is a port, not a scheme: the remainder is all digits up
+    // to the path separator.
+    bool port_like = i + 1 < url.size();
+    for (std::size_t k = i + 1; k < url.size() && url[k] != '/' && url[k] != '?' && url[k] != '#';
+         ++k) {
+        if (std::isdigit(static_cast<unsigned char>(url[k])) == 0) {
+            port_like = false;
+            break;
+        }
+    }
+    if (port_like) return false;
+    if (i == 1) return false;  // "c:/..." Windows drive letter, not a scheme
+    scheme = url.substr(0, i);
+    for (char& sc : scheme) {
+        sc = static_cast<char>(std::tolower(static_cast<unsigned char>(sc)));
+    }
+    return true;
 }
 
 std::string format_str(const char* fmt, ...) {
@@ -128,17 +193,24 @@ std::string arg_string(const json& args, const char* key, const std::string& def
 int arg_int(const json& args, const char* key, int def) {
     const auto it = args.find(key);
     if (it == args.end()) return def;
+    constexpr long long kMin = -1000000000LL;
+    constexpr long long kMax = 1000000000LL;
     if (it->is_number()) {
         const double v = it->get<double>();
-        if (v > 1e9) return 1000000000;
-        if (v < -1e9) return -1000000000;
+        if (v > static_cast<double>(kMax)) return static_cast<int>(kMax);
+        if (v < static_cast<double>(kMin)) return static_cast<int>(kMin);
         return static_cast<int>(v);
     }
     if (it->is_string()) {
         const std::string s = it->get<std::string>();
         char* end = nullptr;
-        const long v = std::strtol(s.c_str(), &end, 10);
-        if (end != nullptr && *end == '\0' && end != s.c_str()) return static_cast<int>(v);
+        errno = 0;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (end != nullptr && *end == '\0' && end != s.c_str()) {
+            if (errno == ERANGE || v > kMax) return static_cast<int>(kMax);
+            if (v < kMin) return static_cast<int>(kMin);
+            return static_cast<int>(v);
+        }
     }
     return def;
 }
@@ -167,6 +239,20 @@ web::HttpResponse request_with_retry(const std::string& method, const std::strin
                                      const std::vector<std::pair<std::string, std::string>>& headers) {
     web::HttpClientOptions options;
     options.use_proxy = web_proxy_opted_in();
+    const auto& configured = settings::instance().web;
+    options.timeout_ms = static_cast<int>(configured.timeout_ms);
+    options.max_redirects = static_cast<int>(configured.max_redirects);
+    // Non-idempotent requests (POST search engines such as Exa) must never be
+    // replayed automatically: a timeout after the server accepted the request
+    // would double-bill and stall the tool for the full backoff window.
+    const std::string upper_method = [&] {
+        std::string m = method;
+        for (char& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return m;
+    }();
+    const bool idempotent = upper_method == "GET" || upper_method == "HEAD" ||
+                            upper_method == "PUT" || upper_method == "DELETE" ||
+                            upper_method == "OPTIONS";
     static const int kBackoffMs[2] = {500, 1500};
     web::HttpRequest request;
     request.method = method;
@@ -184,7 +270,7 @@ web::HttpResponse request_with_retry(const std::string& method, const std::strin
         } else if (response.status >= 500) {
             retryable = true;
         }
-        if (!retryable || attempt == 2) return response;
+        if (!idempotent || !retryable || attempt == 2) return response;
         std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[attempt]));
     }
     return response;
@@ -194,39 +280,8 @@ web::HttpResponse request_with_retry(const std::string& method, const std::strin
 // search
 // ---------------------------------------------------------------------------
 
-std::vector<SearchHit> search_exa(const std::string& query, const std::string& api_key,
-                                  int max_results, std::string& error) {
-    json body = json::object();
-    body["query"] = query;
-    body["numResults"] = max_results;
-    json contents = json::object();
-    contents["highlights"] = true;
-    body["contents"] = std::move(contents);
-
-    std::vector<std::pair<std::string, std::string>> headers;
-    headers.emplace_back("x-api-key", api_key);
-    headers.emplace_back("Content-Type", "application/json");
-    headers.emplace_back("Accept", "application/json");
-    const web::HttpResponse response =
-        request_with_retry("POST", "https://api.exa.ai/search", body.dump(), headers);
-    if (!response.ok) {
-        error = with_system_proxy_hint(response.error, response.error_code,
-                                       system_proxy_configured(), web_proxy_opted_in()) +
-                " (" + response.error_code + ")";
-        return {};
-    }
-    if (response.status < 200 || response.status >= 300) {
-        error = format_str("HTTP %d from api.exa.ai", response.status);
-        return {};
-    }
-    const json parsed =
-        mcp::json_nesting_within(response.body, kMaxRemoteJsonDepth)
-            ? json::parse(response.body, nullptr, false)
-            : json(json::value_t::discarded);
-    if (parsed.is_discarded() || !parsed.is_object()) {
-        error = "invalid JSON response from api.exa.ai";
-        return {};
-    }
+std::vector<SearchHit> parse_exa_results(const json& parsed, int max_results) {
+    if (parsed.is_discarded() || !parsed.is_object()) return {};
     const auto results_it = parsed.find("results");
     if (results_it == parsed.end() || !results_it->is_array()) return {};
     std::vector<SearchHit> hits;
@@ -293,8 +348,6 @@ std::string url_encode_component(const std::string& s) {
     for (const unsigned char c : s) {
         if (std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '~') {
             out.push_back(static_cast<char>(c));
-        } else if (c == ' ') {
-            out.push_back('+');
         } else {
             out += format_str("%%%02X", static_cast<unsigned>(c));
         }
@@ -302,21 +355,46 @@ std::string url_encode_component(const std::string& s) {
     return out;
 }
 
+// DuckDuckGo wraps outbound links in a redirector
+// (//duckduckgo.com/l/?uddg=<percent-encoded target>). Only that host may be
+// unwrapped: a third-party URL that merely carries an "uddg=" query parameter
+// is returned untouched, and only a real "?uddg=" or "&uddg=" boundary counts.
 std::string decode_ddg_url(const std::string& raw) {
     const std::string decoded = web::decode_html_entities(raw);
-    const std::size_t uddg = decoded.find("uddg=");
-    if (uddg != std::string::npos) {
-        std::string encoded = decoded.substr(uddg + 5);
-        const std::size_t amp = encoded.find('&');
-        if (amp != std::string::npos) encoded = encoded.substr(0, amp);
-        return percent_decode(encoded);
+    std::string host;
+    if (decoded.rfind("//", 0) == 0) {
+        const std::size_t start = 2;
+        host = decoded.substr(start, decoded.find_first_of("/?#", start) - start);
+    } else if (const std::size_t scheme = decoded.find("://");
+               scheme != std::string::npos) {
+        const std::size_t start = scheme + 3;
+        host = decoded.substr(start, decoded.find_first_of("/?#", start) - start);
     }
-    if (decoded.rfind("//", 0) == 0) return "https:" + decoded;
-    return decoded;
+    host = to_lower(host);
+    const std::size_t colon = host.find(':');
+    if (colon != std::string::npos) host = host.substr(0, colon);
+    bool is_ddg = host == "duckduckgo.com" || host == "www.duckduckgo.com";
+    if (!is_ddg && host.size() > 13 && host.compare(host.size() - 13, 13, ".duckduckgo.com") == 0) {
+        is_ddg = true;
+    }
+    if (!is_ddg) return decoded;
+    const std::size_t query = decoded.find('?');
+    if (query == std::string::npos) return decoded;
+    std::size_t uddg = decoded.find("uddg=", query + 1);
+    while (uddg != std::string::npos && uddg > 0 && decoded[uddg - 1] != '?' &&
+           decoded[uddg - 1] != '&') {
+        uddg = decoded.find("uddg=", uddg + 1);
+    }
+    if (uddg == std::string::npos) return decoded;
+    std::string encoded = decoded.substr(uddg + 5);
+    const std::size_t amp = encoded.find('&');
+    if (amp != std::string::npos) encoded = encoded.substr(0, amp);
+    return percent_decode(encoded);
 }
 
 bool expand_template(const std::string& input, const std::string& query, int max_results,
-                     bool url_context, std::string& out, std::string& error) {
+                     bool url_context, std::string& out, std::string& error,
+                     const std::string& exa_key_fallback = {}) {
     out.clear();
     error.clear();
     const std::string query_value = url_context ? url_encode_component(query) : query;
@@ -341,12 +419,16 @@ bool expand_template(const std::string& input, const std::string& query, int max
             out += max_value;
         } else if (token.starts_with("env:")) {
             const std::string name = token.substr(4);
-            const auto value = platform::getenv_utf8(name.c_str());
+            auto value = platform::getenv_utf8(name.c_str());
+            if ((!value || value->empty()) && name == "EXA_API_KEY" && !exa_key_fallback.empty()) {
+                value = exa_key_fallback;
+            }
             if (name.empty() || !value || value->empty()) {
-                error = "unresolved environment variable " + (name.empty() ? std::string("<empty>") : name);
+                error = "unresolved environment variable " +
+                        (name.empty() ? std::string("<empty>") : name);
                 return false;
             }
-            out += *value;
+            out += url_context ? url_encode_component(*value) : *value;
         } else {
             out += input.substr(open, close - open + 1);
         }
@@ -358,15 +440,24 @@ bool expand_template(const std::string& input, const std::string& query, int max
 json expand_json_value(const json& value, const std::string& query, int max_results,
                        bool& ok, std::string& error) {
     if (value.is_string()) {
+        const std::string& raw = value.get_ref<const std::string&>();
+        if (raw == "{max_results}") return json(max_results);
         std::string expanded;
-        ok = expand_template(value.get<std::string>(), query, max_results, false, expanded, error);
-        return ok ? json(expanded) : json();
+        if (!expand_template(raw, query, max_results, false, expanded, error)) {
+            ok = false;
+            if (error.empty()) error = "failed to expand engine request template";
+            return json();
+        }
+        return json(expanded);
     }
     if (value.is_array()) {
         json out = json::array();
         for (const auto& item : value) {
             out.push_back(expand_json_value(item, query, max_results, ok, error));
-            if (!ok) return json();
+            if (!ok) {
+                if (error.empty()) error = "failed to expand engine request template";
+                return json();
+            }
         }
         return out;
     }
@@ -374,7 +465,10 @@ json expand_json_value(const json& value, const std::string& query, int max_resu
         json out = json::object();
         for (auto it = value.begin(); it != value.end(); ++it) {
             out[it.key()] = expand_json_value(it.value(), query, max_results, ok, error);
-            if (!ok) return json();
+            if (!ok) {
+                if (error.empty()) error = "failed to expand engine request template";
+                return json();
+            }
         }
         return out;
     }
@@ -395,19 +489,35 @@ std::string safe_url_validation_error(const web::UrlValidation& validation) {
 }
 
 bool prepare_engine_request(const settings::WebEngine& engine, const std::string& query,
-                            int max_results, web::HttpRequest& request, std::string& error) {
+                            int max_results, web::HttpRequest& request, std::string& error,
+                            const std::string& exa_key_fallback = {}) {
     request = web::HttpRequest{};
     request.method = engine.method.empty() ? "GET" : engine.method;
-    if (!expand_template(engine.url, query, max_results, true, request.url, error)) return false;
+    if (!expand_template(engine.url, query, max_results, true, request.url, error,
+                         exa_key_fallback)) {
+        return false;
+    }
     for (const auto& [name, value] : engine.headers) {
         std::string expanded;
-        if (!expand_template(value, query, max_results, false, expanded, error)) return false;
+        if (!expand_template(value, query, max_results, false, expanded, error,
+                             exa_key_fallback)) {
+            return false;
+        }
+        // Header values must never carry CR/LF/NUL (CWE-113); the HTTP client
+        // rejects them too, but sanitizing here keeps the error about the
+        // engine config instead of a transport-level bad_header.
+        for (char& c : expanded) {
+            if (c == '\r' || c == '\n' || c == '\0') c = ' ';
+        }
         request.headers.emplace_back(name, expanded);
     }
     if (!engine.body.is_null() && !engine.body.empty()) {
-        bool ok = false;
+        bool ok = true;
         const json expanded = expand_json_value(engine.body, query, max_results, ok, error);
-        if (!ok) return false;
+        if (!ok) {
+            if (error.empty()) error = "failed to expand engine request template";
+            return false;
+        }
         request.body = expanded.dump();
     }
     return true;
@@ -472,6 +582,23 @@ std::size_t html_tag_end(const std::string& html, std::size_t open) {
     return std::string::npos;
 }
 
+std::size_t find_ascii_ci(const std::string& haystack, const char* needle, std::size_t from) {
+    const std::size_t needle_len = std::char_traits<char>::length(needle);
+    if (needle_len == 0 || from >= haystack.size() || haystack.size() - from < needle_len) {
+        return std::string::npos;
+    }
+    for (std::size_t i = from; i + needle_len <= haystack.size(); ++i) {
+        std::size_t k = 0;
+        while (k < needle_len &&
+               std::tolower(static_cast<unsigned char>(haystack[i + k])) ==
+                   std::tolower(static_cast<unsigned char>(needle[k]))) {
+            ++k;
+        }
+        if (k == needle_len) return i;
+    }
+    return std::string::npos;
+}
+
 std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
     std::vector<HtmlNode> nodes;
     std::vector<std::size_t> stack;
@@ -519,13 +646,71 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
         if (closing) {
             for (std::size_t i = stack.size(); i-- > 0;) {
                 if (nodes[stack[i]].tag == name) {
-                    nodes[stack[i]].end = open;
+                    // Implicitly close every unclosed descendant still on the
+                    // stack, not only the matched ancestor: a stray <li>/<p>
+                    // would otherwise keep end == html.size() and swallow
+                    // every later result.
+                    for (std::size_t k = i; k < stack.size(); ++k) {
+                        nodes[stack[k]].end = open;
+                    }
                     stack.resize(i);
                     break;
                 }
             }
             pos = tag_end + 1;
             continue;
+        }
+        bool self_closing = false;
+        for (std::size_t i = tag_text.size(); i-- > 0;) {
+            if (std::isspace(static_cast<unsigned char>(tag_text[i]))) continue;
+            self_closing = tag_text[i] == '/';
+            break;
+        }
+        const bool rawtext = name == "script" || name == "style";
+        if (!rawtext) {
+            // HTML5 implicit end tags: a new <li> closes an open <li> in the
+            // same list, <td>/<th>/<tr> close the preceding cell/row, and a
+            // block element closes an open <p>. Without this an unclosed
+            // result element keeps end == html.size() and swallows every
+            // later search result.
+            const auto close_within = [&](const char* what,
+                                          std::initializer_list<const char*> barriers) {
+                for (std::size_t k = stack.size(); k-- > 0;) {
+                    const std::string& t = nodes[stack[k]].tag;
+                    if (t == what) {
+                        for (std::size_t j = k; j < stack.size(); ++j) {
+                            nodes[stack[j]].end = open;
+                        }
+                        stack.resize(k);
+                        return true;
+                    }
+                    for (const char* barrier : barriers) {
+                        if (t == barrier) return false;
+                    }
+                }
+                return false;
+            };
+            if (name == "li") {
+                close_within("li", {"ul", "ol", "menu", "table"});
+            } else if (name == "td" || name == "th") {
+                if (!close_within(name == "td" ? "td" : "th", {"tr", "table"})) {
+                    close_within(name == "td" ? "th" : "td", {"tr", "table"});
+                }
+            } else if (name == "tr") {
+                close_within("tr", {"table"});
+            } else if (name == "option") {
+                close_within("option", {"select"});
+            }
+            static const std::unordered_set<std::string> p_closers = {
+                "address", "article", "aside", "blockquote", "details", "div", "dl",
+                "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+                "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol",
+                "p", "pre", "section", "table", "ul",
+            };
+            if (!stack.empty() && nodes[stack.back()].tag == "p" && p_closers.contains(name)) {
+                nodes[stack.back()].end = open;
+                stack.pop_back();
+            }
         }
         HtmlNode node;
         node.tag = name;
@@ -539,11 +724,21 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
         while (classes >> class_name) node.classes.push_back(class_name);
         const std::size_t index = nodes.size();
         nodes.push_back(std::move(node));
-        bool self_closing = false;
-        for (std::size_t i = tag_text.size(); i-- > 0;) {
-            if (std::isspace(static_cast<unsigned char>(tag_text[i]))) continue;
-            self_closing = tag_text[i] == '/';
-            break;
+        if (!self_closing && rawtext) {
+            // RAWTEXT: markup inside <script>/<style> is data, not tags. A
+            // comparison such as `a < b` or `x !== "it's"` must not be parsed
+            // as an element or an unterminated attribute quote.
+            const char* closer = name == "script" ? "</script" : "</style";
+            const std::size_t close = find_ascii_ci(html, closer, tag_end + 1);
+            const std::size_t content_end = close == std::string::npos ? html.size() : close;
+            nodes[index].end = content_end;
+            if (close == std::string::npos) {
+                pos = html.size();
+            } else {
+                const std::size_t close_tag_end = html.find('>', close);
+                pos = close_tag_end == std::string::npos ? html.size() : close_tag_end + 1;
+            }
+            continue;
         }
         if (!self_closing && !void_tags.contains(name)) {
             stack.push_back(index);
@@ -615,8 +810,12 @@ bool selector_matches(const std::vector<HtmlNode>& nodes, std::size_t index,
 std::size_t first_selector_match(const std::vector<HtmlNode>& nodes, std::size_t ancestor,
                                  const std::string& selector) {
     const auto parts = parse_selector(selector);
+    if (parts.empty() || ancestor >= nodes.size()) return std::string::npos;
     const std::size_t end = nodes[ancestor].end;
-    for (std::size_t i = ancestor + 1; i < nodes.size() && nodes[i].begin < end; ++i) {
+    // The ancestor itself may satisfy the selector (e.g. title_selector ==
+    // result_selector when the result element is the anchor).
+    for (std::size_t i = ancestor; i < nodes.size() && nodes[i].begin <= end; ++i) {
+        if (i != ancestor && nodes[i].begin >= end) break;
         if (selector_matches(nodes, i, parts)) return i;
     }
     return std::string::npos;
@@ -631,7 +830,8 @@ std::string html_node_text(const std::string& html, const std::vector<HtmlNode>&
 }
 
 std::vector<SearchHit> parse_html_scrape_impl(const std::string& html,
-                                              const HtmlSelectors& selectors, int max_results) {
+                                              const HtmlSelectors& selectors, int max_results,
+                                              const std::string& base_url) {
     if (selectors.result.empty() || selectors.title.empty() || selectors.link.empty() ||
         max_results <= 0) {
         return {};
@@ -649,10 +849,14 @@ std::vector<SearchHit> parse_html_scrape_impl(const std::string& html,
         const std::size_t title_node = first_selector_match(nodes, i, selectors.title);
         const std::size_t link_node = first_selector_match(nodes, i, selectors.link);
         const std::size_t snippet_node = first_selector_match(nodes, i, selectors.snippet);
-        const std::string url = link_node == std::string::npos
-                                    ? std::string()
-                                    : decode_ddg_url(nodes[link_node].href);
+        std::string url = link_node == std::string::npos
+                              ? std::string()
+                              : decode_ddg_url(nodes[link_node].href);
         if (url.empty()) continue;
+        if (!base_url.empty()) {
+            const std::string resolved = web::resolve_redirect_url(base_url, url);
+            if (!resolved.empty()) url = resolved;
+        }
         SearchHit hit;
         hit.url = url;
         hit.title = html_node_text(html, nodes, title_node);
@@ -713,7 +917,10 @@ std::vector<SearchHit> parse_json_api_results_impl(const json& document,
         SearchHit hit;
         hit.title = json_scalar_text(resolve_dot_path(item, paths.title));
         hit.url = json_scalar_text(resolve_dot_path(item, paths.link));
-        hit.snippet = json_scalar_text(resolve_dot_path(item, paths.snippet));
+        hit.snippet = paths.snippet.empty()
+                          ? std::string()
+                          : json_scalar_text(resolve_dot_path(item, paths.snippet));
+        if (hit.url.empty()) return;
         if (hit.title.empty()) hit.title = hit.url;
         if (hit.snippet.empty()) hit.snippet = "No description available.";
         hits.push_back(std::move(hit));
@@ -726,87 +933,87 @@ std::vector<SearchHit> parse_json_api_results_impl(const json& document,
     return hits;
 }
 
-std::vector<SearchHit> parse_ddg_html_impl(const std::string& html, int max_results) {
-    std::vector<std::string> snippets;
-    {
-        std::size_t pos = 0;
-        while (snippets.size() < 64) {
-            const std::size_t at = html.find("result__snippet", pos);
-            if (at == std::string::npos) break;
-            const std::size_t tag_end = html.find('>', at);
-            if (tag_end == std::string::npos) break;
-            const std::size_t close = html.find("</a>", tag_end);
-            const std::size_t stop = close == std::string::npos ? html.find('<', tag_end) : close;
-            if (stop == std::string::npos) break;
-            snippets.push_back(
-                web::strip_html_tags(std::string_view(html).substr(tag_end + 1, stop - tag_end - 1)));
-            pos = stop + 4;
-        }
-    }
-    std::vector<SearchHit> hits;
-    std::size_t pos = 0;
-    while (static_cast<int>(hits.size()) < max_results) {
-        const std::size_t at = html.find("result__a", pos);
-        if (at == std::string::npos) break;
-        const std::size_t open = html.rfind('<', at);
-        if (open == std::string::npos) break;
-        const std::size_t tag_end = html.find('>', at);
-        if (tag_end == std::string::npos) break;
-        const std::string tag_text = html.substr(open, tag_end - open + 1);
-        const std::size_t close = html.find("</a>", tag_end);
-        const std::size_t stop = close == std::string::npos ? html.find('<', tag_end) : close;
-        if (stop == std::string::npos) break;
-        const std::string href = attr_of_tag(tag_text, "href");
-        const std::string url = decode_ddg_url(href);
-        if (url.empty()) {
-            pos = tag_end + 1;
-            continue;
-        }
-        std::string title =
-            web::strip_html_tags(std::string_view(html).substr(tag_end + 1, stop - tag_end - 1));
-        SearchHit hit;
-        hit.url = url;
-        hit.title = title.empty() ? url : title;
-        const std::size_t index = hits.size();
-        hit.snippet = index < snippets.size() && !snippets[index].empty()
-                          ? snippets[index]
-                          : std::string("No description available.");
-        hits.push_back(std::move(hit));
-        pos = close == std::string::npos ? tag_end + 1 : close + 4;
-    }
-    return hits;
-}
-
 std::string ddg_empty_page_message_impl(const std::string& html) {
     const std::string lower = to_lower(html);
-    if (lower.find("captcha") != std::string::npos || lower.find("anomaly") != std::string::npos ||
-        lower.find("challenge") != std::string::npos) {
-        return "DDG challenge page received; parser matched nothing (DDG markup may have changed)";
-    }
+    // An explicit "no results" page is an ordinary empty result set even when
+    // its boilerplate also mentions "challenge" or captcha copy elsewhere.
     if (lower.find("no results found") != std::string::npos ||
         lower.find("result--no-results") != std::string::npos ||
         lower.find("no-results") != std::string::npos) {
         return {};
+    }
+    if (lower.find("captcha") != std::string::npos || lower.find("anomaly") != std::string::npos ||
+        lower.find("challenge") != std::string::npos) {
+        return "DDG challenge page received; parser matched nothing (DDG markup may have changed)";
     }
     return "parser matched nothing (DDG markup may have changed)";
 }
 
 std::string resolve_exa_key();
 
+settings::WebEngine effective_exa_engine(const settings::WebEngine& engine) {
+    settings::WebEngine effective = engine;
+    if (effective.url.empty()) effective.url = "https://api.exa.ai/search";
+    if (effective.method.empty()) effective.method = "POST";
+    if (effective.headers.empty()) {
+        effective.headers = {{"x-api-key", "{env:EXA_API_KEY}"},
+                             {"Content-Type", "application/json"},
+                             {"Accept", "application/json"}};
+    }
+    if (effective.body.is_null() || effective.body.empty()) {
+        effective.body = {{"query", "{query}"},
+                          {"numResults", "{max_results}"},
+                          {"contents", {{"highlights", true}}}};
+    }
+    return effective;
+}
+
 std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
                                       const std::string& query, int max_results,
                                       std::string& error) {
     error.clear();
+    // Exa is billed per result and its documented mandate is exactly 10
+    // results for engine=exa / auto; ddg and custom engines honor the caller.
+    const int effective_max = engine.type == "exa" ? 10 : max_results;
     if (engine.type == "exa") {
+        const settings::WebEngine effective = effective_exa_engine(engine);
         const std::string key = resolve_exa_key();
-        if (key.empty()) {
-            error =
-                "engine=exa requires EXA_API_KEY (environment variable or Windows credential "
-                "'VibeZoo:EXA_API_KEY'); use engine=ddg for DuckDuckGo";
+        web::HttpRequest request;
+        if (!prepare_engine_request(effective, query, effective_max, request, error, key)) {
+            if (error.find("EXA_API_KEY") != std::string::npos) {
+                error =
+                    "engine=exa requires EXA_API_KEY (environment variable or Windows credential "
+                    "'VibeZoo:EXA_API_KEY'); use engine=ddg for DuckDuckGo";
+            }
             return {};
         }
-        if (!validate_engine_url(engine, query, max_results, error)) return {};
-        return search_exa(query, key, max_results, error);
+        const web::UrlValidation validation =
+            web::validate_url_and_resolve_ip(request.url, false);
+        if (!validation.ok) {
+            error = safe_url_validation_error(validation);
+            return {};
+        }
+        const web::HttpResponse response =
+            request_with_retry(request.method, request.url, request.body, request.headers);
+        if (!response.ok) {
+            error = with_system_proxy_hint(response.error, response.error_code,
+                                           system_proxy_configured(), web_proxy_opted_in()) +
+                    " (" + response.error_code + ")";
+            return {};
+        }
+        if (response.status < 200 || response.status >= 300) {
+            error = format_str("HTTP %d from engine %s", response.status, effective.name.c_str());
+            return {};
+        }
+        const bool depth_ok = mcp::json_nesting_within(response.body, kMaxRemoteJsonDepth);
+        const json parsed = depth_ok ? json::parse(response.body, nullptr, false)
+                                     : json(json::value_t::discarded);
+        if (parsed.is_discarded()) {
+            error = depth_ok ? "invalid JSON response from engine " + effective.name
+                             : "JSON response exceeds nesting cap from engine " + effective.name;
+            return {};
+        }
+        return parse_exa_results(parsed, effective_max);
     }
 
     web::HttpRequest request;
@@ -825,7 +1032,7 @@ std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
         }
     } else if (engine.type == "json_api") {
         if (engine.results_path.empty() || engine.title_path.empty() ||
-            engine.link_path.empty() || engine.snippet_path.empty()) {
+            engine.link_path.empty()) {
             error = "json_api engine is missing required dot-paths";
             return {};
         }
@@ -837,9 +1044,15 @@ std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
     const web::HttpResponse response =
         request_with_retry(request.method, request.url, request.body, request.headers);
     if (!response.ok) {
-        error = with_system_proxy_hint("WinHTTP error", response.error_code,
+        error = with_system_proxy_hint(response.error, response.error_code,
                                        system_proxy_configured(), web_proxy_opted_in()) +
                 " (" + response.error_code + ")";
+        return {};
+    }
+    if (engine.type == "html_scrape" && engine.name == "ddg" && response.status == 202) {
+        // DuckDuckGo answers bot-like traffic with 202 + an anomaly page.
+        error = "DDG challenge page received (HTTP 202); parser matched nothing "
+                "(DDG markup may have changed)";
         return {};
     }
     if (response.status < 200 || response.status >= 300) {
@@ -851,7 +1064,7 @@ std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
             response.body,
             {engine.result_selector, engine.title_selector, engine.link_selector,
              engine.snippet_selector},
-            max_results);
+            max_results, request.url);
         if (hits.empty() && engine.name == "ddg") {
             const std::string note = ddg_empty_page_message_impl(response.body);
             if (!note.empty()) error = note;
@@ -881,7 +1094,7 @@ std::string resolve_exa_key() {
 mcp::ToolResult run_search(const json& args) {
     const std::string query = trim_copy(arg_string(args, "query"));
     if (query.empty()) return error_result("vz_web(search): 'query' is required");
-    int max_results = arg_int(args, "max_results", 5);
+    int max_results = arg_int(args, "max_results", 10);
     if (max_results < 1) max_results = 1;
     if (max_results > 10) max_results = 10;
     const std::string engine = to_lower(trim_copy(arg_string(args, "engine", "auto")));
@@ -927,9 +1140,15 @@ bool looks_like_html(const std::string& body) {
 mcp::ToolResult run_fetch(const json& args) {
     std::string url = trim_copy(arg_string(args, "url"));
     if (url.empty()) return error_result("vz_web(fetch): 'url' is required");
-    const std::string lower_url = to_lower(url);
-    if (lower_url.rfind("http://", 0) != 0 && lower_url.rfind("https://", 0) != 0 &&
-        url.find("://") == std::string::npos) {
+    std::string scheme;
+    if (explicit_url_scheme(url, scheme)) {
+        if (scheme != "http" && scheme != "https") {
+            return error_result(format_str(
+                "vz_web(fetch) blocked (bad_url): unsupported URL scheme '%s' (only http and "
+                "https are allowed)",
+                scheme.c_str()));
+        }
+    } else {
         url = "https://" + url;
     }
     int max_length = arg_int(args, "max_length", 50000);
@@ -947,7 +1166,7 @@ mcp::ToolResult run_fetch(const json& args) {
     request.url = url;
     request.headers.emplace_back(
         "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5");
-    request.headers.emplace_back("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8");
+    request.headers.emplace_back("Accept-Language", configured_accept_language());
     const web::HttpResponse response = web::http_request(request, options);
     if (!response.ok) {
         const std::string detail = with_system_proxy_hint(
@@ -1025,7 +1244,13 @@ mcp::ToolResult run_fetch(const json& args) {
 
 std::vector<SearchHit> parse_html_scrape(const std::string& html, const HtmlSelectors& selectors,
                                          int max_results) {
-    return parse_html_scrape_impl(html, selectors, max_results);
+    return parse_html_scrape_impl(html, selectors, max_results, {});
+}
+
+std::vector<SearchHit> parse_html_scrape_with_base(const std::string& html,
+                                                   const HtmlSelectors& selectors, int max_results,
+                                                   const std::string& base_url) {
+    return parse_html_scrape_impl(html, selectors, max_results, base_url);
 }
 
 std::vector<SearchHit> parse_json_api_results(const mcp::json& document,
@@ -1083,6 +1308,7 @@ SearchPlanResult run_search_plan(const settings::WebSettings& web, const std::st
 
     std::size_t attempted = 0;
     std::size_t failed = 0;
+    std::string empty_engine;
     for (const auto& name : order) {
         const auto found = find_engine(name);
         if (found == web.engines.end()) {
@@ -1099,12 +1325,27 @@ SearchPlanResult run_search_plan(const settings::WebSettings& web, const std::st
             result.errors.push_back(found->name + ": " + error);
             continue;
         }
-        if (!hits.empty() || !web.fallback_on_empty || explicit_engine) {
+        if (!hits.empty()) {
             result.engine = found->name;
             result.hits = std::move(hits);
             result.all_failed = false;
             return result;
         }
+        if (empty_engine.empty()) empty_engine = found->name;
+        if (!web.fallback_on_empty || explicit_engine) {
+            result.engine = found->name;
+            result.hits = std::move(hits);
+            result.all_failed = false;
+            return result;
+        }
+    }
+    // No engine produced hits. If at least one engine answered cleanly with an
+    // empty result set, that is a successful search that found nothing: name
+    // it and keep the errors from the engines that actually failed before it.
+    if (!empty_engine.empty()) {
+        result.engine = empty_engine;
+        result.all_failed = false;
+        return result;
     }
     result.all_failed = attempted > 0 && failed == attempted;
     return result;
@@ -1118,9 +1359,25 @@ std::string format_search_results(const std::string& query, const SearchPlanResu
         md += "No results found.\n";
         return md;
     }
+    const auto markdown_url = [](const std::string& url) {
+        std::string out;
+        out.reserve(url.size() + 16);
+        for (const char c : url) {
+            if (c == ')' || c == '(') {
+                out += c == ')' ? "%29" : "%28";
+            } else if (c == ' ') {
+                out += "%20";
+            } else if (c == '\n' || c == '\r') {
+                out += "%0A";
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
     for (std::size_t i = 0; i < plan.hits.size(); ++i) {
         md += format_str("%zu. [%s](%s)\n", i + 1, one_line(plan.hits[i].title).c_str(),
-                         plan.hits[i].url.c_str());
+                         markdown_url(plan.hits[i].url).c_str());
         md += "   - URL: " + plan.hits[i].url + "\n";
         md += "   - Summary: " + one_line(plan.hits[i].snippet) + "\n";
     }
@@ -1128,7 +1385,17 @@ std::string format_search_results(const std::string& query, const SearchPlanResu
 }
 
 std::vector<SearchHit> parse_ddg_html(const std::string& html, int max_results) {
-    return parse_ddg_html_impl(html, max_results);
+    // Delegate to the production scraper with the built-in DDG selectors; bare
+    // anchors without the .result wrapper fall back to the anchor selector.
+    static constexpr const char* kDdgBase = "https://html.duckduckgo.com/html/";
+    auto hits = parse_html_scrape_impl(
+        html, {".result", ".result__a", ".result__a", ".result__snippet"}, max_results, kDdgBase);
+    if (hits.empty()) {
+        hits = parse_html_scrape_impl(
+            html, {".result__a", ".result__a", ".result__a", ".result__snippet"}, max_results,
+            kDdgBase);
+    }
+    return hits;
 }
 
 std::string ddg_empty_page_message(const std::string& html) {

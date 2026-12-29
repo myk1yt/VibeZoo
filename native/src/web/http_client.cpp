@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -11,11 +12,18 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #endif
+
+#if defined(_WIN32) && defined(_MSC_VER)
+#pragma comment(lib, "normaliz.lib")  // IdnToAscii (FIX-050)
+#endif
+
+#include "platform/platform.hpp"
 
 namespace vibezoo::web {
 namespace {
@@ -27,6 +35,31 @@ std::string lower_ascii(std::string_view s) {
 }
 
 bool is_url_forbidden_char(unsigned char c) { return c <= 0x20 || c == 0x7F; }
+
+// RFC 9110 token characters for header field names.
+bool is_header_token_char(unsigned char c) {
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
+    switch (c) {
+        case '!':
+        case '#':
+        case '$':
+        case '%':
+        case '&':
+        case '\'':
+        case '*':
+        case '+':
+        case '-':
+        case '.':
+        case '^':
+        case '_':
+        case '`':
+        case '|':
+        case '~':
+            return true;
+        default:
+            return false;
+    }
+}
 
 // Strict dotted-quad only: exactly four decimal octets 0-255 with no leading
 // zeros (0177.0.0.1 is an octal alias for loopback that Windows inet_addr
@@ -77,6 +110,64 @@ void ensure_winsock() {
     (void)started;
 }
 #endif
+
+bool has_non_ascii(std::string_view s) {
+    for (const char c : s) {
+        if (static_cast<unsigned char>(c) >= 0x80) return true;
+    }
+    return false;
+}
+
+// Converts an internationalized host name to its Punycode ASCII form so that
+// getaddrinfo() and WinHttpConnect() (which performs its own IDN conversion)
+// always receive the exact same host string (FIX-050).
+bool idn_to_ascii(const std::string& host, std::string& out) {
+#ifdef _WIN32
+    const std::wstring wide = platform::utf8_to_utf16(host);
+    if (wide.empty()) return false;
+    const int length = static_cast<int>(wide.size());
+    const int needed = ::IdnToAscii(IDN_USE_STD3_ASCII_RULES, wide.c_str(), length, nullptr, 0);
+    if (needed <= 0) return false;
+    std::wstring buffer(static_cast<std::size_t>(needed), L'\0');
+    const int written =
+        ::IdnToAscii(IDN_USE_STD3_ASCII_RULES, wide.c_str(), length, buffer.data(), needed);
+    if (written <= 0) return false;
+    buffer.resize(static_cast<std::size_t>(written));
+    while (!buffer.empty() && buffer.back() == L'\0') buffer.pop_back();
+    if (buffer.empty()) return false;
+    std::string ascii = platform::utf16_to_utf8(buffer);
+    if (ascii.empty() || has_non_ascii(ascii) || ascii.size() > 253) return false;
+    for (const char c : ascii) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u <= 0x20 || u == 0x7F) return false;
+    }
+    out = lower_ascii(ascii);
+    return !out.empty();
+#else
+    (void)host;
+    (void)out;
+    return false;
+#endif
+}
+
+std::string host_ascii_or_raw(const std::string& host) {
+    if (!has_non_ascii(host)) return lower_ascii(host);
+    std::string ascii;
+    if (idn_to_ascii(host, ascii)) return ascii;
+    return lower_ascii(host);
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool is_local_host_name(std::string_view host) {
+    std::string h(host);
+    if (!h.empty() && h.back() == '.') h.pop_back();
+    if (h.empty()) return false;
+    return h == "localhost" || ends_with(h, ".localhost") || ends_with(h, ".local") ||
+           ends_with(h, ".internal");
+}
 
 std::string normalize_path_segments(std::string_view path) {
     std::vector<std::string> segs;
@@ -130,181 +221,25 @@ std::string trim_copy(std::string_view s) {
     return std::string(s.substr(begin, end - begin));
 }
 
-}  // namespace
-
-// ---------------------------------------------------------------------------
-ParsedUrl parse_url(std::string_view url) {
-    ParsedUrl out;
-    if (url.empty()) {
-        out.error = "URL is empty";
-        return out;
-    }
-    for (const char ch : url) {
-        if (is_url_forbidden_char(static_cast<unsigned char>(ch))) {
-            out.error = "URL contains whitespace or control characters";
-            return out;
-        }
-    }
-    const std::size_t scheme_sep = url.find("://");
-    if (scheme_sep == std::string_view::npos || scheme_sep == 0) {
-        out.error = "URL must start with http:// or https://";
-        return out;
-    }
-    const std::string scheme = lower_ascii(url.substr(0, scheme_sep));
-    if (scheme != "http" && scheme != "https") {
-        out.error = "unsupported URL scheme '" + scheme + "' (only http and https are allowed)";
-        return out;
-    }
-    out.scheme = scheme;
-    std::string_view rest = url.substr(scheme_sep + 3);
-    const std::size_t hash = rest.find('#');
-    if (hash != std::string_view::npos) rest = rest.substr(0, hash);
-    std::string_view authority = rest;
-    std::string_view path_query;
-    const std::size_t slash = rest.find_first_of("/?");
-    if (slash != std::string_view::npos) {
-        authority = rest.substr(0, slash);
-        path_query = rest.substr(slash);
-    }
-    if (authority.empty()) {
-        out.error = "URL has no host";
-        return out;
-    }
-    if (authority.find('@') != std::string_view::npos) {
-        out.error = "URL credentials (user:pass@host) are not supported";
-        return out;
-    }
-    std::string host;
-    std::string port_text;
-    if (authority.front() == '[') {
-        const std::size_t close = authority.find(']');
-        if (close == std::string_view::npos) {
-            out.error = "malformed IPv6 literal in URL";
-            return out;
-        }
-        host = std::string(authority.substr(1, close - 1));
-        out.is_ipv6_literal = true;
-        if (close + 1 < authority.size()) {
-            if (authority[close + 1] != ':') {
-                out.error = "malformed authority in URL";
-                return out;
-            }
-            port_text = std::string(authority.substr(close + 2));
-        }
-    } else {
-        const std::size_t colon = authority.rfind(':');
-        if (colon != std::string_view::npos) {
-            host = std::string(authority.substr(0, colon));
-            port_text = std::string(authority.substr(colon + 1));
-        } else {
-            host = std::string(authority);
-        }
-    }
-    if (host.empty()) {
-        out.error = "URL has no host";
-        return out;
-    }
-    if (host.size() > 253) {
-        out.error = "host name is too long";
-        return out;
-    }
-    out.host = lower_ascii(host);
-    int port = scheme == "https" ? 443 : 80;
-    if (!port_text.empty()) {
-        if (port_text.size() > 5) {
-            out.error = "invalid port '" + port_text + "'";
-            return out;
-        }
-        int value = 0;
-        for (const char c : port_text) {
-            if (c < '0' || c > '9') {
-                out.error = "invalid port '" + port_text + "'";
-                return out;
-            }
-            value = value * 10 + (c - '0');
-        }
-        if (value < 1 || value > 65535) {
-            out.error = "port out of range: " + port_text;
-            return out;
-        }
-        port = value;
-    }
-    out.port = port;
-    if (path_query.empty()) {
-        out.path_query = "/";
-    } else if (path_query.front() == '?') {
-        out.path_query = "/" + std::string(path_query);
-    } else {
-        out.path_query = std::string(path_query);
-    }
-    out.valid = true;
-    return out;
+// Headers that carry credentials and must never follow a redirect to a
+// different origin (FIX-003).
+bool is_sensitive_header_name(std::string_view lower_name) {
+    return lower_name == "authorization" || lower_name == "proxy-authorization" ||
+           lower_name == "cookie" || lower_name == "x-api-key" || lower_name == "api-key" ||
+           lower_name == "x-auth-token";
 }
 
-// ---------------------------------------------------------------------------
-bool is_ipv4_denied(const std::uint8_t ip[4]) {
-    const std::uint8_t a = ip[0];
-    const std::uint8_t b = ip[1];
-    if (a == 0) return true;                        // 0.0.0.0/8
-    if (a == 10) return true;                       // 10.0.0.0/8
-    if (a == 100 && (b & 0xC0) == 64) return true;  // 100.64.0.0/10
-    if (a == 127) return true;                      // 127.0.0.0/8
-    if (a == 169 && b == 254) return true;          // 169.254.0.0/16
-    if (a == 172 && (b & 0xF0) == 16) return true;  // 172.16.0.0/12
-    if (a == 192 && b == 168) return true;          // 192.168.0.0/16
-    if (a >= 224) return true;                      // 224.0.0.0/4 and 240.0.0.0/4
-    return false;
-}
-
-bool is_ipv6_denied(const std::uint8_t ip[16]) {
-    bool all_zero = true;
-    for (int i = 0; i < 16; ++i) {
-        if (ip[i] != 0) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero) return true;  // ::/128
-    bool zero_prefix = true;
-    for (int i = 0; i < 15; ++i) {
-        if (ip[i] != 0) {
-            zero_prefix = false;
-            break;
-        }
-    }
-    if (zero_prefix && ip[15] == 1) return true;              // ::1/128
-    if ((ip[0] & 0xFE) == 0xFC) return true;                  // fc00::/7
-    if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80) return true;  // fe80::/10
-    if (ip[0] == 0xFF) return true;                           // ff00::/8
-    bool mapped_prefix = true;
-    for (int i = 0; i < 10; ++i) {
-        if (ip[i] != 0) {
-            mapped_prefix = false;
-            break;
-        }
-    }
-    if (mapped_prefix && ip[10] == 0xFF && ip[11] == 0xFF) {
-        return is_ipv4_denied(ip + 12);  // ::ffff:0:0/96
-    }
-    bool compat_prefix = mapped_prefix;
-    if (compat_prefix) {
-        if (ip[10] == 0 && ip[11] == 0) return is_ipv4_denied(ip + 12);  // ::a.b.c.d
-    }
-    if (ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xFF && ip[3] == 0x9B) {
-        bool nat64_prefix = true;
-        for (int i = 4; i < 12; ++i) {
-            if (ip[i] != 0) {
-                nat64_prefix = false;
-                break;
-            }
-        }
-        if (nat64_prefix) return is_ipv4_denied(ip + 12);  // 64:ff9b::/96
+bool has_sensitive_credentials(const HttpRequest& request) {
+    for (const auto& kv : request.headers) {
+        if (is_sensitive_header_name(lower_ascii(kv.first))) return true;
     }
     return false;
 }
 
-// ---------------------------------------------------------------------------
-UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local_network) {
+// Shared URL validation core. resolve_dns=false is the explicit-proxy mode:
+// the proxy resolves the target name, so only literal-IP and local-name blocks
+// apply (see validate_url_impl for the trade-off note).
+UrlValidation validate_url_impl(std::string_view url, bool allow_local_network, bool resolve_dns) {
     UrlValidation out;
     out.parsed = parse_url(url);
     if (!out.parsed.valid) {
@@ -312,10 +247,26 @@ UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local
         out.error_code = "bad_url";
         return out;
     }
-    const ParsedUrl& p = out.parsed;
+    ParsedUrl& p = out.parsed;
 #ifdef _WIN32
     ensure_winsock();
 #endif
+    if (!p.is_ipv6_literal && has_non_ascii(p.host)) {
+        std::string ascii_host;
+        if (!idn_to_ascii(p.host, ascii_host)) {
+            out.error = "host name '" + p.host + "' cannot be converted to Punycode";
+            out.error_code = "bad_url";
+            return out;
+        }
+        p.host = ascii_host;
+    }
+    if (!p.is_ipv6_literal && is_local_host_name(p.host)) {
+        if (!allow_local_network) {
+            out.error = "host '" + p.host + "' is a local-only name (SSRF blocked)";
+            out.error_code = "ssrf_blocked";
+            return out;
+        }
+    }
     std::uint8_t v4[4] = {};
     if (!p.is_ipv6_literal && parse_ipv4_literal(p.host, v4)) {
         out.resolved_ips.push_back(format_ipv4(v4));
@@ -342,6 +293,17 @@ UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local
             out.error_code = "ssrf_blocked";
             return out;
         }
+        out.ok = true;
+        return out;
+    }
+    if (!resolve_dns) {
+        // Explicit proxy mode (VIBEZOO_WEB_PROXY=http://[user:pass@]host:port):
+        // the proxy performs the name lookup, so a local getaddrinfo() would
+        // simply fail on proxy-only corporate networks (and would leak internal
+        // host names to the local resolver). Literal IPs and local host names
+        // were already judged statically above; for host names the SSRF verdict
+        // is delegated to the proxy. That trade-off is the documented price of
+        // opting into a proxy (README "VIBEZOO_WEB_PROXY").
         out.ok = true;
         return out;
     }
@@ -396,6 +358,285 @@ UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local
     return out;
 }
 
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Transport-facing helpers (defined here; declared in http_client_win32.cpp).
+// ---------------------------------------------------------------------------
+
+#if defined(_WIN32)
+// Defined in http_client_win32.cpp from VIBEZOO_WEB_PROXY / options.use_proxy.
+bool proxy_transport_active(const HttpClientOptions& options);
+#endif
+
+// Rejects header names outside the RFC 9110 token set and header values that
+// carry CR, LF, or NUL (CWE-113 header injection, FIX-048).
+bool validate_http_headers(const std::vector<std::pair<std::string, std::string>>& headers,
+                           std::string& error) {
+    for (const auto& kv : headers) {
+        if (kv.first.empty()) {
+            error = "invalid characters in HTTP header";
+            return false;
+        }
+        for (const char c : kv.first) {
+            if (!is_header_token_char(static_cast<unsigned char>(c))) {
+                error = "invalid characters in HTTP header";
+                return false;
+            }
+        }
+        for (const char c : kv.second) {
+            if (c == '\r' || c == '\n' || c == '\0') {
+                error = "invalid characters in HTTP header";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+#if !defined(_WIN32)
+bool proxy_transport_active(const HttpClientOptions& options) {
+    (void)options;
+    return false;
+}
+#endif
+
+// Redirect decision state machine (FIX-003), exposed so tests can cover the
+// HTTPS-to-HTTP downgrade without a TLS fixture.
+//   0 = follow (same origin, headers and body may be kept)
+//   1 = cross-origin: strip credential headers before following
+//   2 = refuse: HTTPS->HTTP downgrade carrying credentials or a request body
+//   3 = refuse: cross-origin 307/308 would replay the request body
+int redirect_origin_verdict(const ParsedUrl& from, const ParsedUrl& to, int status,
+                            bool has_credentials, bool has_body) {
+    if (from.scheme == "https" && to.scheme == "http" && (has_credentials || has_body)) return 2;
+    if (from.scheme == to.scheme && from.port == to.port &&
+        host_ascii_or_raw(from.host) == host_ascii_or_raw(to.host)) {
+        return 0;
+    }
+    if ((status == 307 || status == 308) && has_body) return 3;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+ParsedUrl parse_url(std::string_view url) {
+    ParsedUrl out;
+    if (url.empty()) {
+        out.error = "URL is empty";
+        return out;
+    }
+    for (const char ch : url) {
+        if (is_url_forbidden_char(static_cast<unsigned char>(ch))) {
+            out.error = "URL contains whitespace or control characters";
+            return out;
+        }
+    }
+    const std::size_t scheme_sep = url.find("://");
+    if (scheme_sep == std::string_view::npos || scheme_sep == 0) {
+        out.error = "URL must start with http:// or https://";
+        return out;
+    }
+    const std::string scheme = lower_ascii(url.substr(0, scheme_sep));
+    if (scheme != "http" && scheme != "https") {
+        out.error = "unsupported URL scheme '" + scheme + "' (only http and https are allowed)";
+        return out;
+    }
+    out.scheme = scheme;
+    std::string_view rest = url.substr(scheme_sep + 3);
+    const std::size_t hash = rest.find('#');
+    if (hash != std::string_view::npos) rest = rest.substr(0, hash);
+    std::string_view authority = rest;
+    std::string_view path_query;
+    const std::size_t slash = rest.find_first_of("/?");
+    if (slash != std::string_view::npos) {
+        authority = rest.substr(0, slash);
+        path_query = rest.substr(slash);
+    }
+    if (authority.empty()) {
+        out.error = "URL has no host";
+        return out;
+    }
+    for (const char ch : authority) {
+        const unsigned char cu = static_cast<unsigned char>(ch);
+        if (ch == '\\') {
+            out.error = "URL authority contains a backslash";
+            return out;
+        }
+        if (cu <= 0x20 || cu == 0x7F) {
+            out.error = "URL authority contains whitespace or control characters";
+            return out;
+        }
+    }
+    if (authority.find('@') != std::string_view::npos) {
+        out.error = "URL credentials (user:pass@host) are not supported";
+        return out;
+    }
+    std::string host;
+    std::string port_text;
+    if (authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos) {
+            out.error = "malformed IPv6 literal in URL";
+            return out;
+        }
+        host = std::string(authority.substr(1, close - 1));
+        out.is_ipv6_literal = true;
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') {
+                out.error = "malformed authority in URL";
+                return out;
+            }
+            port_text = std::string(authority.substr(close + 2));
+            if (port_text.find(':') != std::string::npos) {
+                out.error = "malformed authority in URL";
+                return out;
+            }
+        }
+    } else {
+        const std::size_t first_colon = authority.find(':');
+        const std::size_t last_colon = authority.rfind(':');
+        if (first_colon != std::string_view::npos && first_colon != last_colon) {
+            out.error = "malformed authority in URL (unbracketed ':' in host)";
+            return out;
+        }
+        if (last_colon != std::string_view::npos) {
+            host = std::string(authority.substr(0, last_colon));
+            port_text = std::string(authority.substr(last_colon + 1));
+        } else {
+            host = std::string(authority);
+        }
+    }
+    if (host.empty()) {
+        out.error = "URL has no host";
+        return out;
+    }
+    if (host.size() > 253) {
+        out.error = "host name is too long";
+        return out;
+    }
+    out.host = lower_ascii(host);
+    int port = scheme == "https" ? 443 : 80;
+    if (!port_text.empty()) {
+        if (port_text.size() > 5) {
+            out.error = "invalid port '" + port_text + "'";
+            return out;
+        }
+        int value = 0;
+        for (const char c : port_text) {
+            if (c < '0' || c > '9') {
+                out.error = "invalid port '" + port_text + "'";
+                return out;
+            }
+            value = value * 10 + (c - '0');
+        }
+        if (value < 1 || value > 65535) {
+            out.error = "port out of range: " + port_text;
+            return out;
+        }
+        port = value;
+    }
+    out.port = port;
+    if (path_query.empty()) {
+        out.path_query = "/";
+    } else if (path_query.front() == '?') {
+        out.path_query = "/" + std::string(path_query);
+    } else {
+        out.path_query = std::string(path_query);
+    }
+    out.valid = true;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+bool is_ipv4_denied(const std::uint8_t ip[4]) {
+    const std::uint8_t a = ip[0];
+    const std::uint8_t b = ip[1];
+    const std::uint8_t c = ip[2];
+    if (a == 0) return true;                        // 0.0.0.0/8
+    if (a == 10) return true;                       // 10.0.0.0/8
+    if (a == 100 && (b & 0xC0) == 64) return true;  // 100.64.0.0/10
+    if (a == 127) return true;                      // 127.0.0.0/8
+    if (a == 169 && b == 254) return true;          // 169.254.0.0/16
+    if (a == 172 && (b & 0xF0) == 16) return true;  // 172.16.0.0/12
+    if (a == 192 && b == 0 && c == 0) return true;  // 192.0.0.0/24
+    if (a == 192 && b == 0 && c == 2) return true;  // 192.0.2.0/24 (TEST-NET-1)
+    if (a == 192 && b == 88 && c == 99) return true;  // 192.88.99.0/24 (6to4 relay)
+    if (a == 192 && b == 168) return true;          // 192.168.0.0/16
+    if (a == 198 && (b == 18 || b == 19)) return true;  // 198.18.0.0/15 (benchmark)
+    if (a == 198 && b == 51 && c == 100) return true;   // 198.51.100.0/24 (TEST-NET-2)
+    if (a == 203 && b == 0 && c == 113) return true;    // 203.0.113.0/24 (TEST-NET-3)
+    if (a >= 224) return true;                      // 224.0.0.0/4 and 240.0.0.0/4
+    return false;
+}
+
+bool is_ipv6_denied(const std::uint8_t ip[16]) {
+    bool all_zero = true;
+    for (int i = 0; i < 16; ++i) {
+        if (ip[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) return true;  // ::/128
+    bool zero_prefix = true;
+    for (int i = 0; i < 15; ++i) {
+        if (ip[i] != 0) {
+            zero_prefix = false;
+            break;
+        }
+    }
+    if (zero_prefix && ip[15] == 1) return true;              // ::1/128
+    if (ip[0] == 0x20 && ip[1] == 0x02) return true;          // 2002::/16 (6to4)
+    if (ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x00) {
+        return true;                                          // 2001:0000::/32 (Teredo)
+    }
+    if (ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0D && ip[3] == 0xB8) {
+        return true;                                          // 2001:db8::/32 (documentation)
+    }
+    if (ip[0] == 0x01 && ip[1] == 0x00 && ip[2] == 0x00 && ip[3] == 0x00 && ip[4] == 0x00 &&
+        ip[5] == 0x00 && ip[6] == 0x00 && ip[7] == 0x00) {
+        return true;                                          // 100::/64 (discard)
+    }
+    if (ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xFF && ip[3] == 0x9B && ip[4] == 0x00 &&
+        ip[5] == 0x01) {
+        return true;                                          // 64:ff9b:1::/48 (local NAT64)
+    }
+    if ((ip[0] & 0xFE) == 0xFC) return true;                  // fc00::/7
+    if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80) return true;  // fe80::/10
+    if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0xC0) return true;  // fec0::/10 (deprecated site-local)
+    if (ip[0] == 0xFF) return true;                           // ff00::/8
+    bool mapped_prefix = true;
+    for (int i = 0; i < 10; ++i) {
+        if (ip[i] != 0) {
+            mapped_prefix = false;
+            break;
+        }
+    }
+    if (mapped_prefix && ip[10] == 0xFF && ip[11] == 0xFF) {
+        return is_ipv4_denied(ip + 12);  // ::ffff:0:0/96
+    }
+    bool compat_prefix = mapped_prefix;
+    if (compat_prefix) {
+        if (ip[10] == 0 && ip[11] == 0) return is_ipv4_denied(ip + 12);  // ::a.b.c.d
+    }
+    if (ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xFF && ip[3] == 0x9B) {
+        bool nat64_prefix = true;
+        for (int i = 4; i < 12; ++i) {
+            if (ip[i] != 0) {
+                nat64_prefix = false;
+                break;
+            }
+        }
+        if (nat64_prefix) return is_ipv4_denied(ip + 12);  // 64:ff9b::/96
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local_network) {
+    return validate_url_impl(url, allow_local_network, true);
+}
+
 // ---------------------------------------------------------------------------
 std::string resolve_redirect_url(std::string_view base_url, std::string_view location) {
     const std::string loc = trim_copy(location);
@@ -447,13 +688,29 @@ std::string resolve_redirect_url(std::string_view base_url, std::string_view loc
 
 // ---------------------------------------------------------------------------
 HttpResponse http_request(const HttpRequest& request, const HttpClientOptions& options) {
+    {
+        std::string header_error;
+        if (!validate_http_headers(request.headers, header_error)) {
+            HttpResponse fail;
+            fail.error = header_error;
+            fail.error_code = "bad_header";
+            fail.final_url = request.url;
+            return fail;
+        }
+    }
     HttpRequest current = request;
     if (current.method.empty()) current.method = "GET";
+    const long long base_timeout_ms = options.timeout_ms > 0 ? options.timeout_ms : 15000;
+    // One wall-clock deadline covers every redirect hop plus the body stream
+    // (FIX-081 slow-drip defense); each hop gets the remaining budget.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(base_timeout_ms * 2, 30000LL));
+    const bool proxy_active = proxy_transport_active(options);
     std::string current_url = request.url;
     int redirects = 0;
     for (int hop = 0; hop < 200; ++hop) {
         const UrlValidation validation =
-            validate_url_and_resolve_ip(current_url, options.allow_local_network);
+            validate_url_impl(current_url, options.allow_local_network, !proxy_active);
         if (!validation.ok) {
             HttpResponse fail;
             fail.error = validation.error;
@@ -463,8 +720,22 @@ HttpResponse http_request(const HttpRequest& request, const HttpClientOptions& o
             fail.redirects = redirects;
             return fail;
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            HttpResponse fail;
+            fail.error = "request exceeded its total wall-clock deadline";
+            fail.error_code = "timeout";
+            fail.final_url = current_url;
+            fail.redirects = redirects;
+            return fail;
+        }
+        const long long remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        HttpClientOptions hop_options = options;
+        hop_options.timeout_ms =
+            static_cast<int>(std::max<long long>(1, std::min(base_timeout_ms, remaining_ms)));
         current.url = current_url;
-        HttpResponse resp = perform_http_once(current, options, validation.parsed);
+        HttpResponse resp = perform_http_once(current, hop_options, validation.parsed);
         resp.final_url = current_url;
         resp.redirects = redirects;
         if (!resp.ok) return resp;
@@ -488,6 +759,37 @@ HttpResponse http_request(const HttpRequest& request, const HttpClientOptions& o
             fail.final_url = current_url;
             fail.redirects = redirects;
             return fail;
+        }
+        const ParsedUrl next_parsed = parse_url(next);
+        if (next_parsed.valid) {
+            const int verdict =
+                redirect_origin_verdict(validation.parsed, next_parsed, resp.status,
+                                        has_sensitive_credentials(current), !current.body.empty());
+            if (verdict == 2) {
+                HttpResponse fail;
+                fail.error = "refused HTTPS-to-HTTP redirect with credentials or request body";
+                fail.error_code = "insecure_redirect";
+                fail.final_url = current_url;
+                fail.redirects = redirects;
+                return fail;
+            }
+            if (verdict == 3) {
+                HttpResponse fail;
+                fail.error =
+                    "refused cross-origin redirect that would replay the request body";
+                fail.error_code = "cross_origin_redirect_body";
+                fail.final_url = current_url;
+                fail.redirects = redirects;
+                return fail;
+            }
+            if (verdict == 1) {
+                current.headers.erase(
+                    std::remove_if(current.headers.begin(), current.headers.end(),
+                                   [](const std::pair<std::string, std::string>& kv) {
+                                       return is_sensitive_header_name(lower_ascii(kv.first));
+                                   }),
+                    current.headers.end());
+            }
         }
         if (resp.status == 303 ||
             ((resp.status == 301 || resp.status == 302) && current.method != "GET" &&

@@ -203,6 +203,19 @@ int main() {
         logf("[tier1] code_graph impact: %lld ms\n", sw.elapsed_ms());
     }
 
+    // ---- vz_code_graph: impact(target_path) reverse importer (FIX-007/026) --
+    {
+        RpcReply r = vztest::tool_call(s, id++, "vz_code_graph",
+                                       {{"action", "impact"}, {"target_path", "src/util.ts"}});
+        const std::string text = vztest::result_text(r);
+        VZ_CHECK_MSG(!vztest::result_is_error(r),
+                     "impact target_path not isError: " + text.substr(0, 200));
+        VZ_CHECK_MSG(text.find("- Reverse importer: `src/app.ts` -> `src/util.ts`") !=
+                         std::string::npos,
+                     "target_path impact lists the reverse importer: " + text.substr(0, 500));
+        logf("[tier1] code_graph impact target: %lld ms\n", sw.elapsed_ms());
+    }
+
     // ---- vz_audit: diff (git repo) ----------------------------------------
     // Runs BEFORE the refactor tests so the only working-tree change vs the
     // fixture commit is diffme.ts (refactor would add two more changed files).

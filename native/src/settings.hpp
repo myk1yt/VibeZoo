@@ -42,6 +42,11 @@ struct AuditSettings {
     double entropy_threshold = 4.5;
     std::size_t oversized_function_lines = 80;
     std::size_t god_class_methods = 15;
+    bool allow_linter = false;
+    std::size_t complexity_warn = 10;
+    std::size_t complexity_high = 15;
+    std::size_t max_nesting_depth = 4;
+    std::size_t complexity_spike_delta = 2;
 };
 
 struct CodeGraphSettings {
@@ -57,7 +62,7 @@ struct InspectSettings {
 
 struct RefactorSettings {
     double fuzzy_threshold = 0.85;
-    std::int64_t backup_keep_days = 0;
+    std::int64_t backup_keep_days = 14;
 };
 
 struct Settings {

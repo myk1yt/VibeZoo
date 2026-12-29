@@ -39,6 +39,10 @@ setTimeout(() => {
     if (tools.length !== 6) fail.push("toolcount=" + tools.length);
     for (const n of expected) if (!tools.some(t => t.name === n)) fail.push("missing " + n);
     const schemaBytes = Buffer.byteLength(JSON.stringify(tools), "utf8");
+    // Exact payload regression guard: N3 schema edits moved 6842 -> 7406.
+    const EXPECTED_SCHEMA_BYTES = 7406;
+    if (schemaBytes !== EXPECTED_SCHEMA_BYTES)
+      fail.push("schemaBytes=" + schemaBytes + " expected=" + EXPECTED_SCHEMA_BYTES);
     if (schemaBytes > 16384) fail.push("schemaBytes=" + schemaBytes);
     if (!call?.result?.content?.[0]?.text || call.result.isError) fail.push("outline");
     if (!nulErr) fail.push("nul-reject");

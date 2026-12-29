@@ -68,7 +68,7 @@ struct AstNodeRange {
     std::size_t start_line = 0;
     std::size_t end_line = 0;
     std::size_t nesting_depth = 0;
-    std::string op_text;  // binary_expression: direct "&&" / "||" operator token
+    std::string op_text;  // binary_expression: direct "&&" / "||" / "??" operator token
 };
 
 class AstEngine {
@@ -120,7 +120,7 @@ private:
     friend struct Snapshot;
 
     struct CacheEntry {
-        std::uint64_t mtime_ms = 0;
+        std::uint64_t mtime_ticks = 0;
         std::uint64_t size = 0;
         std::string text;
         std::unique_ptr<TSTree, void (*)(TSTree*)> tree{nullptr, &ts_tree_delete};
@@ -132,7 +132,7 @@ private:
 
     SharedEntry entry_for(const std::filesystem::path& path, Grammar g);
     TSTree* parse_source(const std::filesystem::path& path, std::string_view source);
-    static std::uint64_t mtime_of_ms(const std::filesystem::path& path);
+    static std::uint64_t mtime_of_ticks(const std::filesystem::path& path);
 
     std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<CacheEntry>> cache_;

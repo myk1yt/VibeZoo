@@ -232,6 +232,7 @@ set(VIBEZOO_SOURCES
   src/web/http_client.cpp
   src/web/http_client_win32.cpp
   src/web/http_client_posix.cpp
+  src/web/charset.cpp
   src/web/html_markdown.cpp
   src/ast/ast_engine.cpp
   src/ast/workspace_walker.cpp

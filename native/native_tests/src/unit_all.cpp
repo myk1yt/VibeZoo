@@ -745,6 +745,137 @@ void suite_code_graph(const std::filesystem::path& root) {
                      "outline reports the oversized-file skip count and limit");
         VZ_CHECK_MSG(outline.stderr_text.empty(), "configured code_graph keeps stderr at 0 bytes");
     }
+
+    // ---- FIX-007/026/034/077 regressions ----------------------------------
+    {
+        const std::filesystem::path fx = root / "code_graph_fx";
+        vztest::write_text(fx / "src" / "core" / "util.ts",
+                           "export function utilFn(n: number): number { return n + 1; }\n");
+        vztest::write_text(fx / "src" / "app" / "main.ts",
+                           "import fs from \"fs\";\n"
+                           "import { utilFn } from \"../core/util\";\n"
+                           "\n"
+                           "export function appMain(n: number): number {\n"
+                           "  return utilFn(n) + (fs.constants ? 0 : 1);\n"
+                           "}\n");
+        vztest::write_text(fx / "cyc" / "a.ts", "import \"./b\";\nexport function cycA() { return 1; }\n");
+        vztest::write_text(fx / "cyc" / "b.ts", "import \"./c\";\nexport function cycB() { return 2; }\n");
+        vztest::write_text(fx / "cyc" / "c.ts", "import \"./a\";\nexport function cycC() { return 3; }\n");
+        vztest::write_text(fx / "classes.ts",
+                           "class A { run() { return 1; } callSelf() { return this.run(); } }\n"
+                           "class B { run() { return 2; } }\n");
+        vztest::write_text(fx / "getdef.ts", "export function get() { return 1; }\n");
+        vztest::write_text(fx / "getuse.ts",
+                           "declare const http: { get(url: string): unknown };\n"
+                           "export function useHttp() { return http.get(\"/x\"); }\n");
+
+        ServerContext fx_ctx;
+        fx_ctx.workspace_root = fx.string();
+        const auto cg = [&](const json& args) {
+            return vibezoo::tools::handle_code_graph(args, fx_ctx);
+        };
+
+        // FIX-007: dependencies must show internal edges (relative keys) and,
+        // with include_external, external packages.
+        const auto deps = cg({{"action", "dependencies"},
+                              {"include_external", true},
+                              {"max_tokens", 4000}});
+        VZ_CHECK_MSG(!deps.is_error, "fx dependencies ok: " + deps.text.substr(0, 300));
+        VZ_CHECK_MSG(deps.text.find("- `src/app/main.ts` ->") != std::string::npos &&
+                         deps.text.find("`src/core/util.ts`") != std::string::npos,
+                     "dependencies lists the internal edge: " + deps.text.substr(0, 800));
+        VZ_CHECK_MSG(deps.text.find("`fs`") != std::string::npos,
+                     "include_external lists the external package: " + deps.text.substr(0, 800));
+        const auto deps_plain = cg({{"action", "dependencies"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(deps_plain.text.find("`fs`") == std::string::npos,
+                     "external package hidden without include_external: " +
+                         deps_plain.text.substr(0, 800));
+
+        // FIX-026: a narrow target never narrows the dependencies workspace.
+        const auto deps_narrow =
+            cg({{"action", "dependencies"}, {"target_path", "src/core/util.ts"},
+                {"max_tokens", 4000}});
+        VZ_CHECK_MSG(deps_narrow.text.find("`src/app/main.ts`") != std::string::npos &&
+                         deps_narrow.text.find("`src/core/util.ts`") != std::string::npos,
+                     "dependencies spans the workspace with a narrow target: " +
+                         deps_narrow.text.substr(0, 800));
+
+        // FIX-007/026: impact(file) reports the reverse importer.
+        const auto imp =
+            cg({{"action", "impact"}, {"target_path", "src/core/util.ts"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(!imp.is_error, "fx impact ok: " + imp.text.substr(0, 300));
+        VZ_CHECK_MSG(imp.text.find("- Reverse importer: `src/app/main.ts` -> `src/core/util.ts`") !=
+                         std::string::npos,
+                     "impact lists the reverse importer: " + imp.text.substr(0, 800));
+
+        // FIX-026: impact(directory) seeds every file under the directory.
+        const auto imp_dir =
+            cg({{"action", "impact"}, {"target_path", "src/core"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(
+            imp_dir.text.find("- Reverse importer: `src/app/main.ts` -> `src/core/util.ts`") !=
+                std::string::npos,
+            "directory impact seeds its subtree: " + imp_dir.text.substr(0, 800));
+
+        // FIX-026: call_graph with a directory target walks the workspace once.
+        const auto dir_cg =
+            cg({{"action", "call_graph"}, {"target_path", "src"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(dir_cg.text.find("cycA") != std::string::npos,
+                     "directory call_graph spans the workspace: " + dir_cg.text.substr(0, 800));
+
+        // FIX-034: the import cycle prints in forward direction.
+        const auto deps_cyc = cg({{"action", "dependencies"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(
+            deps_cyc.text.find("- cyc/a.ts -> cyc/b.ts -> cyc/c.ts -> cyc/a.ts") !=
+                std::string::npos,
+            "cycle printed forward: " + deps_cyc.text.substr(0, 800));
+
+        // FIX-034: A::run and B::run stay distinct; this.run() resolves to
+        // the caller's own type instead of merging or guessing.
+        const auto cls_graph =
+            cg({{"action", "call_graph"}, {"depth", 3}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(cls_graph.text.find("`classes.ts::A::run`") != std::string::npos &&
+                         cls_graph.text.find("`classes.ts::B::run`") != std::string::npos,
+                     "A::run and B::run are separate nodes: " + cls_graph.text);
+        VZ_CHECK_MSG(cls_graph.text.find("`callSelf` -> `classes.ts::A::run`") !=
+                         std::string::npos,
+                     "method call binds to the caller's type: " + cls_graph.text);
+
+        // FIX-034: obj.get() must never bind to the workspace-unique free
+        // function get(); symbol queries print Callers/Callees and skip the
+        // global unreferenced dump.
+        const auto get_graph =
+            cg({{"action", "call_graph"}, {"symbol", "get"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(get_graph.text.find("### Callers") != std::string::npos,
+                     "symbol call_graph has a Callers section: " + get_graph.text);
+        VZ_CHECK_MSG(get_graph.text.find("useHttp") == std::string::npos,
+                     "obj.get() does not bind to free function get(): " + get_graph.text);
+        VZ_CHECK_MSG(get_graph.text.find("Unreferenced") == std::string::npos,
+                     "symbol query skips the unreferenced dump: " + get_graph.text);
+        const auto am_graph =
+            cg({{"action", "call_graph"}, {"symbol", "appMain"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(am_graph.text.find("- `appMain` -> `utilFn`") != std::string::npos,
+                     "symbol callees printed: " + am_graph.text);
+        VZ_CHECK_MSG(am_graph.text.find("### Callers") != std::string::npos &&
+                         am_graph.text.find("Unreferenced") == std::string::npos,
+                     "symbol query has Callers and no unreferenced dump: " + am_graph.text);
+        const auto uf_graph =
+            cg({{"action", "call_graph"}, {"symbol", "utilFn"}, {"max_tokens", 4000}});
+        VZ_CHECK_MSG(uf_graph.text.find("### Callers") != std::string::npos &&
+                         uf_graph.text.find("- `appMain` -> `utilFn`") != std::string::npos,
+                     "symbol callers printed: " + uf_graph.text);
+
+        // FIX-077: summary lines survive max_tokens truncation.
+        const auto trunc =
+            cg({{"action", "call_graph"}, {"depth", 1}, {"max_tokens", 64}});
+        VZ_CHECK_MSG(!trunc.is_error && trunc.text.find("Files scanned:") != std::string::npos,
+                     "Files scanned survives max_tokens=64: " + trunc.text);
+
+        // FIX-077: schema default moved to 2000.
+        VZ_CHECK_MSG(std::string_view(vibezoo::mcp::kToolDefinitions[0].input_schema)
+                             .find("\"max_tokens\":{\"type\":\"integer\",\"default\":2000") !=
+                         std::string_view::npos,
+                     "code_graph max_tokens schema default is 2000");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,6 +1203,496 @@ void suite_refactor(const std::filesystem::path& root) {
         VZ_CHECK_MSG(after.find("  return 1;") != std::string::npos, "return 1 line intact");
     }
 
+    // Empty context lines in apply_patch hunks are valid blank lines.
+    {
+        const auto file = dir / "empty_context.txt";
+        vztest::write_text(file, "first\n\nlast\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "*** Update File: empty_context.txt\n"
+                                    " first\n"
+                                    "\n"
+                                    "-last\n"
+                                    "+changed\n"
+                                    "\\ No newline at end of file\n"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "empty-context Update File patch applied: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file) == "first\n\nchanged\n",
+                     "empty context line preserved: " + vztest::read_text(file));
+    }
+
+    // Ellipsis keeps the complete skipped body and consumes the complete
+    // prefix/suffix blocks, so closing braces are not duplicated.
+    {
+        const auto file = dir / "ellipsis_full_blocks.ts";
+        vztest::write_text(file,
+                           "export function update(): number {\n"
+                           "  const first = 1;\n"
+                           "  const second = 2;\n"
+                           "  const kept = first + second;\n"
+                           "  return kept;\n"
+                           "  console.log(kept);\n"
+                           "}\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n"
+                                    "export function update(): number {\n"
+                                    "  const first = 1;\n"
+                                    "  const second = 2;\n"
+                                    "  // ...\n"
+                                    "  return kept;\n"
+                                    "  console.log(kept);\n"
+                                    "}\n"
+                                    "=======\n"
+                                    "export function update(): number {\n"
+                                    "  const first = 1;\n"
+                                    "  const second = 2;\n"
+                                    "  const added = 3;\n"
+                                    "  // ...\n"
+                                    "  return kept;\n"
+                                    "  console.log(kept);\n"
+                                    "}\n"
+                                    ">>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "full-block ellipsis patch applied: " + tr.text.substr(0, 250));
+        const std::string after = vztest::read_text(file);
+        VZ_CHECK_MSG(after.find("const added = 3;") != std::string::npos &&
+                         after.find("const kept = first + second;") != std::string::npos,
+                     "ellipsis inserted prefix and kept body once: " + after);
+        VZ_CHECK_MSG(after.find("// ...") == std::string::npos,
+                     "ellipsis placeholder removed from output: " + after);
+        VZ_CHECK_MSG(after.size() - after.find("return kept;") -
+                         std::string("return kept;\n  console.log(kept);\n}\n").size() == 0,
+                     "ellipsis suffix and closing brace appear once: " + after);
+    }
+
+    // A relative-path comment is literal text, never an ellipsis placeholder.
+    {
+        const auto file = dir / "relative_path.txt";
+        vztest::write_text(file, "// ../relative/path\nkeep\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n// ../relative/path\n=======\n"
+                                    "// ../../updated/path\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "relative path comment patch applied: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file) == "// ../../updated/path\nkeep\n",
+                     "relative path comment replaced literally: " + vztest::read_text(file));
+    }
+
+    // SEARCH/REPLACE delimiters match only complete trimmed lines.
+    {
+        const auto file = dir / "banner_comment.txt";
+        vztest::write_text(file, "// =======\nvalue\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n// =======\nvalue\n=======\n"
+                                    "// banner\nchanged\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "banner comment does not terminate SEARCH: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file) == "// banner\nchanged\n",
+                     "banner comment patch applied: " + vztest::read_text(file));
+    }
+
+    // :start_line selects the nearest duplicate block rather than the first.
+    {
+        const auto file = dir / "anchored_duplicate.txt";
+        vztest::write_text(file, "same\nmiddle\nsame\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n:start_line:3\n:end_line:3\n-------\n"
+                                    "same\n=======\nchosen\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "anchored duplicate patch applied: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file) == "same\nmiddle\nchosen\n",
+                     "start_line selected second duplicate: " + vztest::read_text(file));
+    }
+
+    // Headerless Update File hunks work, while multi-file diffs require edits[].
+    {
+        const auto file = dir / "headerless.txt";
+        vztest::write_text(file, "old\nkeep\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "*** Update File: headerless.txt\n-old\n+new\n"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "headerless Update File hunk applied: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file) == "new\nkeep\n",
+                     "headerless hunk replaced its line: " + vztest::read_text(file));
+        const json multi = {{"action", "patch"},
+                            {"target_path", dir.string()},
+                            {"path", file.string()},
+                            {"diff", "*** Update File: a.txt\n-old\n+new\n"
+                                     "*** Update File: b.txt\n-old\n+new\n"},
+                            {"dry_run", true}};
+        bool threw = false;
+        std::string message;
+        try {
+            (void)vibezoo::tools::handle_refactor(multi, ctx);
+        } catch (const std::exception& e) {
+            threw = true;
+            message = e.what();
+        }
+        VZ_CHECK_MSG(threw && message.find("edits[]") != std::string::npos,
+                     "multi-file Update File diff rejected with edits[] guidance: " + message);
+    }
+
+    // Whole-line matching never splices `return 1` into `return 123`.
+    {
+        const auto file = dir / "midline.txt";
+        vztest::write_text(file, "if (ok) return 123;\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\nreturn 1\n=======\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        bool threw = false;
+        try {
+            (void)vibezoo::tools::handle_refactor(args, ctx);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        VZ_CHECK_MSG(threw, "mid-line-only exact candidate rejected");
+        VZ_CHECK_MSG(vztest::read_text(file) == "if (ok) return 123;\n",
+                     "mid-line-only candidate leaves source unchanged: " + vztest::read_text(file));
+    }
+
+    // A later block can search from the beginning after an earlier edit.
+    {
+        const auto file = dir / "reverse_order.txt";
+        std::string source = "first\n";
+        for (int i = 2; i <= 60; ++i) source += "line" + std::to_string(i) + "\n";
+        vztest::write_text(file, source);
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\nline50\n=======\nchanged50\n>>>>>>> REPLACE\n"
+                                    "<<<<<<< SEARCH\nfirst\n=======\nchanged1\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "reverse-order multi-block patch applied: " + tr.text.substr(0, 250));
+        const std::string after = vztest::read_text(file);
+        VZ_CHECK_MSG(after.rfind("changed1\n", 0) == 0 &&
+                         after.find("changed50\n") != std::string::npos,
+                     "reverse-order blocks changed both targets: " + after.substr(0, 80));
+    }
+
+    // Fuzzy matching starts at the cursor and handles a late target in a large file.
+    {
+        const auto file = dir / "late_fuzzy.txt";
+        std::string source;
+        for (int i = 1; i <= 2000; ++i) source += "value" + std::to_string(i) + " = 1;\n";
+        vztest::write_text(file, source);
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\nvalue1900  =  1;\n=======\n"
+                                    "value1900 = 2;\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "late fuzzy patch applied: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file).find("value1900 = 2;") != std::string::npos,
+                     "late fuzzy target rewritten");
+    }
+
+    // Multi-line fuzzy windows may contain more candidate lines than SEARCH
+    // lines; cost accounting must stay within the SEARCH vector.
+    {
+        const auto file = dir / "fuzzy_window.txt";
+        vztest::write_text(file, "alphaa\nbeta\ngamma\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\nalpha\nbeta\n=======\n"
+                                    "changed\nbeta\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "multi-line fuzzy window applied: " + tr.text.substr(0, 250));
+        VZ_CHECK_MSG(vztest::read_text(file) == "changed\nbeta\ngamma\n",
+                     "multi-line fuzzy window preserved trailing line: " + vztest::read_text(file));
+    }
+
+    // Very long lines take the bounded fallback instead of quadratic DP.
+    {
+        const auto file = dir / "long_lines.txt";
+        std::string source;
+        for (int i = 0; i < 10; ++i) source += std::string(2000, 'a') + "\n";
+        vztest::write_text(file, source);
+        std::string search;
+        for (int i = 0; i < 10; ++i) search += std::string(2000, 'a') + "\n";
+        search.back() = 'b';
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n" + search +
+                                    "=======\nshort\n>>>>>>> REPLACE"},
+                           {"dry_run", true}};
+        vztest::Stopwatch sw;
+        bool threw = false;
+        try {
+            (void)vibezoo::tools::handle_refactor(args, ctx);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        VZ_CHECK_MSG(sw.elapsed_ms() < 500, "long-line fuzzy attempt stays under 500ms");
+        VZ_CHECK_MSG(threw || sw.elapsed_ms() < 500, "long-line fuzzy attempt terminates safely");
+    }
+
+    // Scope identity includes byte ranges, so equal method names in different
+    // classes cannot be treated as one scope.
+    {
+        const auto file = dir / "ellipsis_scope_identity.ts";
+        vztest::write_text(file,
+                           "class A {\n  render() {\n    return 1;\n  }\n}\n"
+                           "class B {\n  render() {\n    return 2;\n  }\n}\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n  render() {\n  // ...\n"
+                                    "  render() {\n=======\n  render() {\n  // ...\n"
+                                    "  render() {\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        bool threw = false;
+        std::string message;
+        try {
+            (void)vibezoo::tools::handle_refactor(args, ctx);
+        } catch (const std::exception& e) {
+            threw = true;
+            message = e.what();
+        }
+        VZ_CHECK_MSG(threw && message.find("scope boundary") != std::string::npos,
+                     "same-name methods in different scopes rejected: " + message);
+    }
+
+    // Exported functions use the declaration inside export_statement as scope.
+    {
+        const auto file = dir / "ellipsis_export_scope.ts";
+        vztest::write_text(file,
+                           "export function a() {\n  return 1;\n}\n"
+                           "export function b() {\n  return 2;\n}\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\nexport function a() {\n  // ...\n"
+                                    "export function b() {\n=======\nexport function a() {\n  // ...\n"
+                                    "export function b() {\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        bool threw = false;
+        std::string message;
+        try {
+            (void)vibezoo::tools::handle_refactor(args, ctx);
+        } catch (const std::exception& e) {
+            threw = true;
+            message = e.what();
+        }
+        VZ_CHECK_MSG(threw && message.find("scope boundary") != std::string::npos,
+                     "ellipsis across exported functions rejected: " + message);
+    }
+
+    // UTF-16 and NUL-containing inputs fail before normalization can corrupt them.
+    {
+        const auto utf16 = dir / "utf16.txt";
+        vztest::write_text(utf16, std::string("\xFF\xFE", 2) + std::string("a\0b\0c\0", 6));
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", utf16.string()},
+                           {"diff", "<<<<<<< SEARCH\nabc\n=======\ndef\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        bool threw = false;
+        std::string message;
+        try {
+            (void)vibezoo::tools::handle_refactor(args, ctx);
+        } catch (const std::exception& e) {
+            threw = true;
+            message = e.what();
+        }
+        VZ_CHECK_MSG(threw && message.find("binary or UTF-16") != std::string::npos,
+                     "UTF-16 patch rejected clearly: " + message);
+    }
+
+    // Merged edits produce one normalized preview for the final file contents.
+    {
+        const auto file = dir / "merged_preview.txt";
+        vztest::write_text(file, "one\r\ntwo\r\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"edits", json::array({
+                               {{"path", file.string()}, {"diff", "<<<<<<< SEARCH\none\n=======\nfirst\n>>>>>>> REPLACE"}},
+                               {{"path", file.string()}, {"diff", "<<<<<<< SEARCH\ntwo\n=======\nsecond\n>>>>>>> REPLACE"}}
+                           })},
+                           {"dry_run", true}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "merged preview patch validated: " + tr.text.substr(0, 250));
+        const std::size_t first = tr.text.find("--- a/");
+        const std::size_t second = first == std::string::npos ? std::string::npos
+                                                              : tr.text.find("--- a/", first + 1);
+        VZ_CHECK_MSG(first != std::string::npos && second == std::string::npos,
+                     "merged file has exactly one unified preview");
+        VZ_CHECK_MSG(tr.text.find("+first") != std::string::npos &&
+                         tr.text.find("+second") != std::string::npos &&
+                         tr.text.find('\r') == std::string::npos,
+                     "single preview contains final merged contents without CR characters");
+    }
+
+    // Mixed newline files commit using the majority line-ending style.
+    {
+        const auto file = dir / "mixed_newlines.txt";
+        vztest::write_text(file, "a\r\nb\r\nc\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\nc\n=======\nd\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "mixed-newline patch applied: " + tr.text.substr(0, 200));
+        VZ_CHECK_MSG(vztest::read_text(file) == "a\r\nb\r\nd\r\n",
+                     "majority CRLF style retained: " + vztest::read_text(file));
+    }
+
+    // Reserved keywords and non-JS dollar signs are rejected per grammar.
+    {
+        const auto py = dir / "keywords.py";
+        vztest::write_text(py, "def target():\n    return 1\n");
+        for (const std::string name : {"def", "$bad"}) {
+            const json args = {{"action", "rename_symbol"},
+                               {"target_path", dir.string()},
+                               {"symbol", "target"},
+                               {"new_name", name},
+                               {"file_patterns", "*.py"},
+                               {"dry_run", false}};
+            bool threw = false;
+            try {
+                (void)vibezoo::tools::handle_refactor(args, ctx);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            VZ_CHECK_MSG(threw, "Python rename rejects invalid name " + name);
+        }
+        const auto rs = dir / "keywords.rs";
+        vztest::write_text(rs, "fn target() { let x = 1; }\n");
+        bool rust_threw = false;
+        try {
+            (void)vibezoo::tools::handle_refactor(
+                {{"action", "rename_symbol"}, {"target_path", dir.string()}, {"symbol", "target"},
+                 {"new_name", "match"}, {"file_patterns", "*.rs"}, {"dry_run", false}}, ctx);
+        } catch (const std::exception&) {
+            rust_threw = true;
+        }
+        VZ_CHECK_MSG(rust_threw, "Rust rename rejects reserved keyword match");
+        bool ts_threw = false;
+        try {
+            (void)vibezoo::tools::handle_refactor(
+                {{"action", "rename_symbol"}, {"target_path", dir.string()}, {"symbol", "target"},
+                 {"new_name", "return"}, {"file_patterns", "*.ts"}, {"dry_run", false}}, ctx);
+        } catch (const std::exception&) {
+            ts_threw = true;
+        }
+        VZ_CHECK_MSG(ts_threw, "TypeScript rename rejects reserved keyword return");
+        const auto ts = dir / "noop.ts";
+        vztest::write_text(ts, "const target = 1;\n");
+        const json noop = {{"action", "rename_symbol"},
+                           {"target_path", dir.string()},
+                           {"symbol", "target"},
+                           {"new_name", "target"},
+                           {"file_patterns", "*.ts"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(noop, ctx);
+        VZ_CHECK_MSG(!tr.is_error && tr.text.find("same name") != std::string::npos &&
+                         tr.image_mime.empty(),
+                     "same-name rename returns clear no-op with empty MIME: " + tr.text);
+    }
+
+    // Exact-first keeps a real `// ...` source comment literal.
+    {
+        const auto file = dir / "literal_ellipsis.txt";
+        vztest::write_text(file, "// ...\nkeep\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\n// ...\n=======\n// literal\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "literal ellipsis comment patch applied: " + tr.text.substr(0, 200));
+        VZ_CHECK_MSG(vztest::read_text(file) == "// literal\nkeep\n",
+                     "literal ellipsis comment replaced without placeholder rules: " + vztest::read_text(file));
+    }
+
+    // Ambiguous ellipsis blocks fail closed.
+    {
+        const auto file = dir / "ellipsis_errors.ts";
+        vztest::write_text(file, "function f() {\n  return 1;\n}\n");
+        for (const std::string& diff : {
+                 "<<<<<<< SEARCH\nfunction f() {\n  // ...\n  // ...\n  return 1;\n=======\n"
+                 "function f() {\n  // ...\n>>>>>>> REPLACE",
+                 "<<<<<<< SEARCH\nfunction f() {\n  // ...\n  return 1;\n=======\n"
+                 "function f() {\n  return 1;\n>>>>>>> REPLACE"}) {
+            bool threw = false;
+            std::string message;
+            try {
+                (void)vibezoo::tools::handle_refactor(
+                    {{"action", "patch"}, {"target_path", dir.string()}, {"path", file.string()},
+                     {"diff", diff}, {"dry_run", false}}, ctx);
+            } catch (const std::exception& e) {
+                threw = true;
+                message = e.what();
+            }
+            VZ_CHECK_MSG(threw && (message.find("multiple ellipsis") != std::string::npos ||
+                                   message.find("matching ellipsis") != std::string::npos),
+                         "invalid ellipsis block rejected: " + message);
+        }
+    }
+
+    // Escaped-marker payloads preserve even-backslash `\\n` sequences.
+    {
+        const auto file = dir / "escape_parity.txt";
+        vztest::write_text(file, "line1\nline2\\nliteral\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff", "<<<<<<< SEARCH\\nline2\\\\nliteral\\n=======\\nchanged\\n>>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "even-backslash escaped diff applied: " + tr.text.substr(0, 200));
+        VZ_CHECK_MSG(vztest::read_text(file) == "line1\nchanged\n",
+                     "even-backslash sequence stayed literal during matching: " + vztest::read_text(file));
+    }
+
+    // A cooperating refactor lock blocks commits while another lock is held.
+    {
+        const auto file = dir / "locked.txt";
+        vztest::write_text(file, "before\n");
+        const auto lock_dir = vibezoo::platform::vibezoo_home();
+        std::filesystem::create_directories(lock_dir);
+        const auto digest = vibezoo::crypto::sha256(
+            vibezoo::platform::path_to_utf8(vibezoo::platform::canonical_or_lexical(dir)));
+        const std::string key = vibezoo::crypto::hex_encode(digest.data(), digest.size()).substr(0, 12);
+        vibezoo::platform::FileLock lock(lock_dir / ("refactor_" + key + ".lock"), 100);
+        VZ_CHECK_MSG(lock.acquired(), "test acquired refactor lock");
+        bool threw = false;
+        try {
+            (void)vibezoo::tools::handle_refactor(
+                {{"action", "patch"}, {"target_path", dir.string()}, {"path", file.string()},
+                 {"diff", "<<<<<<< SEARCH\nbefore\n=======\nafter\n>>>>>>> REPLACE"},
+                 {"dry_run", false}}, ctx);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        VZ_CHECK_MSG(threw, "commit rejected while refactor lock is held");
+        VZ_CHECK_MSG(vztest::read_text(file) == "before\n", "locked commit left file unchanged");
+    }
+
     {
         const std::filesystem::path config_home = dir / "refactor_config_home";
         const std::filesystem::path workspace = dir / "refactor_config_ws";
@@ -1266,7 +1887,7 @@ void suite_audit(const std::filesystem::path& root) {
                              no_new.text.substr(0, 500));
             vztest::write_text(repo / "creds.ts",
                                "export const oldKey = \"AKIAIOSFODNN7EXAMPLE\";\n"
-                               "export const newKey = \"AKIAIOSFODNN7EXAMPLF\";\n"
+                               "export const newKey = \"AKIAIOSFODNN7EXAMP" "LF\";\n"
                                "export function g(): number {\n"
                                "  return 2;\n"
                                "}\n");
@@ -1369,6 +1990,369 @@ void suite_audit(const std::filesystem::path& root) {
         VZ_CHECK_MSG(child.text.find("High-entropy secret candidate") == std::string::npos,
                      "entropy_threshold override suppresses a default-threshold candidate");
         VZ_CHECK_MSG(child.stderr_text.empty(), "configured audit keeps serve-stdio stderr at 0 bytes");
+    }
+
+    // ---- FIX-001/FIX-045: run_linter opt-in gate + extension dispatch ------
+    {
+        const auto linter_ws = dir / "linter_ws";
+        vztest::write_text(linter_ws / "sample.py", "def f():\n    return 1\n");
+        const json args = {{"action", "file"},
+                           {"target_path", linter_ws.string()},
+                           {"file_path", (linter_ws / "sample.py").string()},
+                           {"run_linter", true}};
+        bool blocked = false;
+        try {
+            (void)vibezoo::tools::handle_audit(args, ctx);
+        } catch (const std::exception& error) {
+            blocked = std::string(error.what()).find(
+                "run_linter is disabled by default for security; set audit.allow_linter=true") !=
+                std::string::npos;
+        }
+        VZ_CHECK_MSG(blocked, "run_linter=true without audit.allow_linter throws clear ToolError");
+
+        const std::filesystem::path linter_home = dir / "linter_home";
+        vztest::write_text(linter_home / "config.json", R"({"audit":{"allow_linter":true}})");
+        const auto enabled = call_tool_with_home(
+            linter_home, linter_ws, "vz_audit",
+            {{"action", "file"},
+             {"target_path", linter_ws.string()},
+             {"file_path", (linter_ws / "sample.py").string()},
+             {"run_linter", true}});
+        VZ_CHECK_MSG(enabled.spawned && !enabled.is_error,
+                     "allow_linter=true permits run_linter: " + enabled.text.substr(0, 300));
+        VZ_CHECK_MSG(enabled.text.find("No linter configured for extension '.py'") != std::string::npos,
+                     "non-JS extension returns graceful no-linter message: " +
+                         enabled.text.substr(0, 500));
+    }
+
+    // ---- FIX-045: file action falls back to target_path when file_path empty
+    {
+        const auto target_dir = dir / "target_dir";
+        vztest::write_text(target_dir / "notes.txt", "plain text\n");
+        const ToolResult tr = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", target_dir.string()}}, ctx);
+        VZ_CHECK_MSG(!tr.is_error && tr.text.find("Files audited: 1") != std::string::npos,
+                     "file action target_path directory audit: " + tr.text.substr(0, 300));
+    }
+
+    // ---- FIX-001/FIX-079: new audit settings load + validate ---------------
+    {
+        const auto path = dir / "audit_keys_config.json";
+        vztest::write_text(path,
+                           R"({"audit":{"allow_linter":true,"complexity_warn":7,)"
+                           R"("complexity_high":20,"max_nesting_depth":6,)"
+                           R"("complexity_spike_delta":3}})");
+        const auto loaded = vibezoo::settings::load_from_file(path);
+        VZ_CHECK_MSG(loaded.audit.allow_linter && loaded.audit.complexity_warn == 7 &&
+                         loaded.audit.complexity_high == 20 &&
+                         loaded.audit.max_nesting_depth == 6 &&
+                         loaded.audit.complexity_spike_delta == 3,
+                     "new audit settings load from config.json");
+        const auto defaults = vibezoo::settings::default_settings();
+        VZ_CHECK_MSG(!defaults.audit.allow_linter && defaults.audit.complexity_warn == 10 &&
+                         defaults.audit.complexity_high == 15 &&
+                         defaults.audit.max_nesting_depth == 4 &&
+                         defaults.audit.complexity_spike_delta == 2,
+                     "audit defaults match the spec thresholds");
+        const json bad = json::parse(R"({"audit":{"allow_linter":"yes","complexity_warn":0}})");
+        VZ_CHECK_MSG(!vibezoo::settings::validate_document(bad).valid,
+                     "invalid audit.allow_linter/complexity_warn rejected");
+    }
+
+    // ---- FIX-014/FIX-044: non-AST files in diff + directory audits,
+    // base_refs, untracked files, no duplicate reports ------------------
+    {
+        const std::filesystem::path repo = dir / "non_ast_repo";
+        std::error_code nac_ec;
+        std::filesystem::create_directories(repo, nac_ec);
+        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        if (git.empty()) {
+            vztest::logf("[unit] non-AST audit test skipped: git not on PATH\n");
+        } else {
+            const std::string fake_key = "AKIAIOSFODNN7EXAMPLE";
+            const std::string fake_key2 = "AKIAIOSFODNN7EXAMP" "LF";
+            vztest::write_text(repo / ".env", "AWS_ACCESS_KEY_ID=" + fake_key + "\n");
+            vztest::write_text(repo / "config.json",
+                               "{\"aws_access_key_id\": \"" + fake_key + "\"}\n");
+            vztest::write_text(repo / "docker-compose.yml",
+                               "environment:\n  AWS_ACCESS_KEY_ID: " + fake_key + "\n");
+            vztest::write_text(repo / "deploy.sh",
+                               "#!/bin/sh\nexport AWS_ACCESS_KEY_ID=" + fake_key + "\n");
+            vztest::run_exe(git, {L"init"}, repo, 60000);
+            vztest::run_exe(git, {L"add", L"-A"}, repo, 60000);
+            vztest::write_text(repo / "untracked.env",
+                               "AWS_ACCESS_KEY_ID=" + fake_key2 + "\n");
+            ServerContext repo_ctx;
+            const ToolResult unborn = vibezoo::tools::handle_audit(
+                {{"action", "diff"}, {"target_path", repo.string()}, {"severity", "high"}},
+                repo_ctx);
+            VZ_CHECK_MSG(!unborn.is_error,
+                         "unborn-HEAD diff audit ok: " + unborn.text.substr(0, 300));
+            VZ_CHECK_MSG(unborn.text.find("### .env") != std::string::npos &&
+                             unborn.text.find("### config.json") != std::string::npos &&
+                             unborn.text.find("### docker-compose.yml") != std::string::npos &&
+                             unborn.text.find("### deploy.sh") != std::string::npos,
+                         "diff audit scans non-AST staged files: " + unborn.text.substr(0, 900));
+            VZ_CHECK_MSG(unborn.text.find("untracked.env") != std::string::npos,
+                         "diff audit includes untracked files: " + unborn.text.substr(0, 900));
+            const ToolResult directory = vibezoo::tools::handle_audit(
+                {{"action", "file"}, {"target_path", repo.string()}, {"severity", "high"}},
+                repo_ctx);
+            VZ_CHECK_MSG(!directory.is_error &&
+                             directory.text.find("Files audited: 5") != std::string::npos,
+                         "directory audit walks non-AST files: " + directory.text.substr(0, 600));
+            VZ_CHECK_MSG(directory.text.find("### .env") != std::string::npos &&
+                             directory.text.find("### untracked.env") != std::string::npos,
+                         "directory audit flags non-AST secrets: " +
+                             directory.text.substr(0, 900));
+
+            vztest::run_exe(git,
+                            {L"-c", L"user.email=t@e", L"-c", L"user.name=t", L"commit",
+                             L"-m", L"v1"},
+                            repo, 60000);
+            // Staged + unstaged edit on one file must be reported exactly once.
+            vztest::write_text(repo / "config.json",
+                               "{\"aws_access_key_id\": \"" + fake_key + "\",\"extra\":1}\n");
+            vztest::run_exe(git, {L"add", L"config.json"}, repo, 60000);
+            vztest::write_text(repo / "config.json",
+                               "{\"aws_access_key_id\": \"" + fake_key + "\",\"extra\":2}\n");
+            const ToolResult worktree = vibezoo::tools::handle_audit(
+                {{"action", "diff"}, {"target_path", repo.string()}}, repo_ctx);
+            VZ_CHECK_MSG(!worktree.is_error,
+                         "working-tree diff audit ok: " + worktree.text.substr(0, 300));
+            const std::size_t first = worktree.text.find("### config.json");
+            VZ_CHECK_MSG(first != std::string::npos &&
+                             worktree.text.find("### config.json", first + 1) == std::string::npos,
+                         "staged+unstaged file reported once: " + worktree.text.substr(0, 700));
+            VZ_CHECK_MSG(worktree.text.find("Changed files audited: 2, findings:") !=
+                             std::string::npos,
+                         "summary counts audited files: " + worktree.text.substr(0, 700));
+            const ToolResult head_ref = vibezoo::tools::handle_audit(
+                {{"action", "diff"}, {"target_path", repo.string()}, {"base_ref", "HEAD"}},
+                repo_ctx);
+            VZ_CHECK_MSG(!head_ref.is_error && head_ref.text.find("### config.json") != std::string::npos &&
+                             head_ref.text.find("AWS access key") != std::string::npos,
+                         "base_ref=HEAD returns real findings: " + head_ref.text.substr(0, 700));
+            const std::size_t head_first = head_ref.text.find("### config.json");
+            VZ_CHECK_MSG(head_first != std::string::npos &&
+                             head_ref.text.find("### config.json", head_first + 1) ==
+                                 std::string::npos,
+                         "base_ref=HEAD has no duplicate reports: " +
+                             head_ref.text.substr(0, 700));
+
+            vztest::run_exe(git,
+                            {L"-c", L"user.email=t@e", L"-c", L"user.name=t", L"commit",
+                             L"-am", L"v2"},
+                            repo, 60000);
+            vztest::write_text(repo / "config.json",
+                               "{\"aws_access_key_id\": \"" + fake_key + "\",\"extra\":3}\n");
+            vztest::run_exe(git, {L"add", L"config.json"}, repo, 60000);
+            vztest::run_exe(git,
+                            {L"-c", L"user.email=t@e", L"-c", L"user.name=t", L"commit",
+                             L"-m", L"v3"},
+                            repo, 60000);
+            const ToolResult previous = vibezoo::tools::handle_audit(
+                {{"action", "diff"}, {"target_path", repo.string()}, {"base_ref", "HEAD~1"}},
+                repo_ctx);
+            VZ_CHECK_MSG(!previous.is_error &&
+                             previous.text.find("Changed files audited: 1, findings:") !=
+                                 std::string::npos,
+                         "base_ref=HEAD~1 accepted: " + previous.text.substr(0, 600));
+            VZ_CHECK_MSG(previous.text.find("### config.json") != std::string::npos &&
+                             previous.text.find("AWS access key") != std::string::npos &&
+                             previous.text.find("untracked.env") == std::string::npos,
+                         "HEAD~1 audits committed HEAD body only: " +
+                             previous.text.substr(0, 700));
+        }
+    }
+
+    // ---- FIX-044: added lines that look like diff headers must not hijack --
+    {
+        const std::filesystem::path repo = dir / "hijack_repo";
+        std::error_code hij_ec;
+        std::filesystem::create_directories(repo, hij_ec);
+        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        if (!git.empty()) {
+            vztest::write_text(repo / "a.txt", "keep\n");
+            vztest::run_exe(git, {L"init"}, repo, 60000);
+            vztest::run_exe(git, {L"add", L"-A"}, repo, 60000);
+            vztest::run_exe(git,
+                            {L"-c", L"user.email=t@e", L"-c", L"user.name=t", L"commit",
+                             L"-m", L"v1"},
+                            repo, 60000);
+            vztest::write_text(repo / "a.txt",
+                               "keep\n"
+                               "++ foo\n"
+                               "@@ -1,1 +1,1 @@\n"
+                               "AKIAIOSFODNN7EXAMP" "LF\n");
+            ServerContext repo_ctx;
+            const ToolResult tr = vibezoo::tools::handle_audit(
+                {{"action", "diff"}, {"target_path", repo.string()}, {"severity", "high"}},
+                repo_ctx);
+            VZ_CHECK_MSG(!tr.is_error, "hijack diff audit ok: " + tr.text.substr(0, 300));
+            VZ_CHECK_MSG(tr.text.find("AWS access key") != std::string::npos,
+                         "added '+++'/'@@' lines do not hijack later hunks: " +
+                             tr.text.substr(0, 700));
+        }
+    }
+
+    // ---- FIX-041: vendor patterns, hex calibration, false-positive removal --
+    {
+        const auto secrets_dir = dir / "secrets";
+        const std::string hex64 =
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822c" "d15d6c15b0f00a08";
+        vztest::write_text(
+            secrets_dir / "vendor.ts",
+            "export const a = \"github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuv\";\n"
+            "export const b = \"AIzaSyA1234567890abcdefghijklmnopqrstuvw\";\n"
+            "export const c = \"postgres://admin:hunter2@db.example.com/app\";\n"
+            "export const d = \"-----BEGIN ENCRYPTED PRIVATE KEY-----\";\n"
+            "export const api_key = \"" + hex64 + "\";\n");
+        const ToolResult vendor = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", dir.string()},
+             {"file_path", (secrets_dir / "vendor.ts").string()}, {"severity", "high"}},
+            ctx);
+        VZ_CHECK_MSG(!vendor.is_error, "vendor secret audit ok");
+        VZ_CHECK_MSG(vendor.text.find("Secret detected: GitHub fine-grained token") != std::string::npos &&
+                         vendor.text.find("Secret detected: Google API key") != std::string::npos &&
+                         vendor.text.find("Secret detected: Database URI with credentials") !=
+                             std::string::npos &&
+                         vendor.text.find("Secret detected: PEM private key") != std::string::npos,
+                     "vendor secret patterns detected: " + vendor.text.substr(0, 900));
+        VZ_CHECK_MSG(vendor.text.find("High-entropy secret candidate (H=") != std::string::npos,
+                     "64-char hex key in credential context detected: " +
+                         vendor.text.substr(0, 900));
+
+        vztest::write_text(
+            secrets_dir / "falsepos.ts",
+            "const token = undefined;\n"
+            "const secret = get_secret();\n"
+            "const password = PasswordField;\n"
+            "import { x } from \"components/AuthenticationProvider/index\";\n"
+            "const digest = sha256:\"" + hex64 + "\";\n");
+        const ToolResult clean = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", dir.string()},
+             {"file_path", (secrets_dir / "falsepos.ts").string()}, {"severity", "high"}},
+            ctx);
+        VZ_CHECK_MSG(!clean.is_error &&
+                         clean.text.find("No findings at severity `high`") != std::string::npos,
+                     "credential/path false positives removed: " + clean.text.substr(0, 700));
+
+        const std::string other_hex =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        vztest::write_text(
+            secrets_dir / "mixed.ts",
+            "export const x = { sha256: \"" + hex64 + "\", api_key: \"" + other_hex + "\" };\n");
+        const ToolResult mixed = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", dir.string()},
+             {"file_path", (secrets_dir / "mixed.ts").string()}, {"severity", "high"}},
+            ctx);
+        VZ_CHECK_MSG(!mixed.is_error &&
+                         mixed.text.find("High-entropy secret candidate") != std::string::npos,
+                     "sha256 label exempts only its adjacent token: " + mixed.text.substr(0, 600));
+
+        std::string huge(1024 * 1024, 'a');
+        huge += " AKIAIOSFODNN7EXAMPLE";
+        vztest::write_text(secrets_dir / "huge.txt", huge);
+        const auto started = std::chrono::steady_clock::now();
+        const ToolResult big = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", dir.string()},
+             {"file_path", (secrets_dir / "huge.txt").string()}, {"severity", "high"}},
+            ctx);
+        const long long big_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+        VZ_CHECK_MSG(!big.is_error && big.text.find("AWS access key") != std::string::npos,
+                     "1 MiB single line scanned without error: " + big.text.substr(0, 400));
+        vztest::logf("[unit] audit 1 MiB single-line scan: %lld ms\n", big_ms);
+        VZ_CHECK_MSG(big_ms < 2000, "1 MiB single line scan bounded (" +
+                                         std::to_string(big_ms) + " ms)");
+    }
+
+    // ---- FIX-079: marker word boundaries + CRLF line accuracy --------------
+    {
+        const auto marker_file = dir / "markers.ts";
+        std::string content;
+        for (int i = 1; i < 45; ++i) {
+            content += "const line" + std::to_string(i) + " = " + std::to_string(i) + ";\r\n";
+        }
+        content += "// TODO: fix this\r\n";
+        content += "// DEBUG mode\r\n";
+        content += "// BUGFIX note\r\n";
+        vztest::write_text(marker_file, content);
+        const ToolResult tr = vibezoo::tools::handle_audit(
+            {{"action", "file"}, {"target_path", dir.string()},
+             {"file_path", marker_file.string()}},
+            ctx);
+        VZ_CHECK_MSG(!tr.is_error, "CRLF marker audit ok");
+        VZ_CHECK_MSG(tr.text.find("L45: Maintenance marker TODO/FIXME/HACK/BUG") !=
+                         std::string::npos,
+                     "CRLF L45 TODO detected at exactly L45: " + tr.text.substr(0, 500));
+        VZ_CHECK_MSG(tr.text.find("L46: Maintenance") == std::string::npos &&
+                         tr.text.find("L47: Maintenance") == std::string::npos,
+                     "DEBUG/BUGFIX do not fire the marker rule: " + tr.text.substr(0, 500));
+    }
+
+    // ---- FIX-079: thresholds come from settings ----------------------------
+    {
+        const auto threshold_home = dir / "threshold_home";
+        const auto threshold_ws = dir / "threshold_ws";
+        vztest::write_text(
+            threshold_home / "config.json",
+            R"({"audit":{"complexity_warn":2,"complexity_high":3,"max_nesting_depth":2}})");
+        vztest::write_text(threshold_ws / "branchy.ts",
+                           "export function branchy(v: number): number {\n"
+                           "  if (v > 1) {\n"
+                           "    if (v > 2) {\n"
+                           "      if (v > 3) {\n"
+                           "        return 1;\n"
+                           "      }\n"
+                           "    }\n"
+                           "  }\n"
+                           "  return 0;\n"
+                           "}\n");
+        const auto child = call_tool_with_home(
+            threshold_home, threshold_ws, "vz_audit",
+            {{"action", "file"}, {"target_path", threshold_ws.string()},
+             {"file_path", (threshold_ws / "branchy.ts").string()}, {"severity", "medium"}});
+        VZ_CHECK_MSG(child.spawned && !child.is_error,
+                     "threshold audit run ok: " + child.text.substr(0, 200));
+        VZ_CHECK_MSG(child.text.find("**high** L1: Function `branchy` cyclomatic complexity 4") !=
+                         std::string::npos,
+                     "complexity_high=3 promotes complexity 4 to high: " +
+                         child.text.substr(0, 600));
+        VZ_CHECK_MSG(child.text.find("nesting penalty 1 above depth 2") != std::string::npos,
+                     "max_nesting_depth=2 drives the nesting penalty: " +
+                         child.text.substr(0, 600));
+    }
+
+    // ---- FIX-079: diff findings total is counted after severity filtering ---
+    {
+        const std::filesystem::path repo = dir / "severity_repo";
+        std::error_code sev_ec;
+        std::filesystem::create_directories(repo, sev_ec);
+        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        if (!git.empty()) {
+            vztest::write_text(repo / "main.ts",
+                               "export function a(): number {\n  return 1;\n}\n");
+            vztest::run_exe(git, {L"init"}, repo, 60000);
+            vztest::run_exe(git, {L"add", L"-A"}, repo, 60000);
+            vztest::run_exe(git,
+                            {L"-c", L"user.email=t@e", L"-c", L"user.name=t", L"commit",
+                             L"-m", L"v1"},
+                            repo, 60000);
+            vztest::write_text(repo / "main.ts",
+                               "export function a(): number {\n  return 2;\n}\n");
+            ServerContext repo_ctx;
+            const ToolResult tr = vibezoo::tools::handle_audit(
+                {{"action", "diff"}, {"target_path", repo.string()}, {"severity", "high"}},
+                repo_ctx);
+            VZ_CHECK_MSG(!tr.is_error &&
+                             tr.text.find("Changed files audited: 1, findings: 0") !=
+                                 std::string::npos,
+                         "severity-filtered diff summary reports findings: 0: " +
+                             tr.text.substr(0, 600));
+        }
     }
 }
 
@@ -1780,7 +2764,7 @@ void suite_http_ssrf(const std::filesystem::path& root) {
         error.clear();
         const bool ok = vibezoo::tools::prepare_json_api_request(
             engine, "hello world", 7, request, error);
-        VZ_CHECK_MSG(ok && request.url == "https://example.com/search?q=hello+world&n=7" &&
+        VZ_CHECK_MSG(ok && request.url == "https://example.com/search?q=hello%20world&n=7" &&
                          request.body.find("hello world") != std::string::npos,
                      "json_api expands query/max_results placeholders");
     }

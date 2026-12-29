@@ -290,6 +290,25 @@ Settings load_from_file(const std::filesystem::path& path) {
             out.audit.god_class_methods = static_cast<std::size_t>(
                 std::clamp<std::int64_t>(*methods, 5, 100));
         }
+        if (const auto allow = bool_value(*audit, "allow_linter")) {
+            out.audit.allow_linter = *allow;
+        }
+        if (const auto warn = integer_value(*audit, "complexity_warn")) {
+            out.audit.complexity_warn = static_cast<std::size_t>(
+                std::clamp<std::int64_t>(*warn, 1, 500));
+        }
+        if (const auto high = integer_value(*audit, "complexity_high")) {
+            out.audit.complexity_high = static_cast<std::size_t>(
+                std::clamp<std::int64_t>(*high, 1, 1000));
+        }
+        if (const auto depth = integer_value(*audit, "max_nesting_depth")) {
+            out.audit.max_nesting_depth = static_cast<std::size_t>(
+                std::clamp<std::int64_t>(*depth, 1, 64));
+        }
+        if (const auto delta = integer_value(*audit, "complexity_spike_delta")) {
+            out.audit.complexity_spike_delta = static_cast<std::size_t>(
+                std::clamp<std::int64_t>(*delta, 1, 100));
+        }
     }
 
     if (const auto graph = root.find("code_graph");
@@ -351,6 +370,11 @@ json default_config_json() {
     audit["entropy_threshold"] = defaults.audit.entropy_threshold;
     audit["oversized_function_lines"] = defaults.audit.oversized_function_lines;
     audit["god_class_methods"] = defaults.audit.god_class_methods;
+    audit["allow_linter"] = defaults.audit.allow_linter;
+    audit["complexity_warn"] = defaults.audit.complexity_warn;
+    audit["complexity_high"] = defaults.audit.complexity_high;
+    audit["max_nesting_depth"] = defaults.audit.max_nesting_depth;
+    audit["complexity_spike_delta"] = defaults.audit.complexity_spike_delta;
 
     json graph = json::object();
     graph["exclude"] = defaults.code_graph.exclude;
@@ -550,6 +574,33 @@ ValidationResult validate_document(const json& document) {
                 } else if (const auto value = integer_value(*audit, "god_class_methods");
                            value && (*value < 5 || *value > 100)) {
                     add_range_error(result.errors, "audit.god_class_methods", "between 5 and 100");
+                }
+            }
+            if (const auto allow = audit->find("allow_linter"); allow != audit->end()) {
+                if (!allow->is_boolean()) {
+                    add_type_error(result.errors, "audit.allow_linter", "a boolean");
+                }
+            }
+            struct IntegerBound {
+                const char* key;
+                std::int64_t minimum;
+                std::int64_t maximum;
+                const char* range;
+            };
+            for (const auto& bound : {
+                     IntegerBound{"complexity_warn", 1, 500, "between 1 and 500"},
+                     IntegerBound{"complexity_high", 1, 1000, "between 1 and 1000"},
+                     IntegerBound{"max_nesting_depth", 1, 64, "between 1 and 64"},
+                     IntegerBound{"complexity_spike_delta", 1, 100, "between 1 and 100"},
+                 }) {
+                const auto entry = audit->find(bound.key);
+                if (entry == audit->end()) continue;
+                const std::string path = std::string("audit.") + bound.key;
+                if (!entry->is_number_integer()) {
+                    add_type_error(result.errors, path, "an integer");
+                } else if (const auto value = integer_value(*audit, bound.key);
+                           value && (*value < bound.minimum || *value > bound.maximum)) {
+                    add_range_error(result.errors, path, bound.range);
                 }
             }
         }
