@@ -27,13 +27,21 @@ import { ErrorDashboard } from './ErrorDashboard';
 // ── 상수 ──────────────────────────────────────────────────
 // Whiteboard IPC is scoped per workspace: <VIBEZOO_HOME>/workspaces/<key>/
 // where <key> = sha256(normalized root) first 16 hex chars. The normalization
-// (lowercase, backslashes, no trailing separator) MUST match the native
-// workspace_key() in native/src/storage/ipc_state.cpp.
+// MUST match the native workspace_key() in native/src/storage/ipc_state.cpp:
+// ASCII-only lowercase, backslashes, no trailing separator, realpath'd root.
+const asciiLower = (s: string): string =>
+  s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 const workspaceKey = (root: string): string => {
-  const norm = root.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  let real = root;
+  try { real = fs.realpathSync.native(root); } catch { /* keep lexical root */ }
+  const norm = asciiLower(real).replace(/\//g, '\\').replace(/\\+$/, '');
   return crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
 };
-const vibezooHome = (): string => process.env.VIBEZOO_HOME || os.homedir();
+// Native vibezoo_home() defaults to ~/.vibezoo; mirror it so the extension
+// resolves the same workspaces dir even when VIBEZOO_HOME is not in the
+// VS Code host environment (it is only injected into the spawned server).
+const vibezooHome = (): string =>
+  process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo');
 const workspaceRoot = (): string | undefined =>
   vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 const WB_FILE = (): string => {
@@ -938,8 +946,9 @@ export class VisualVibePanels {
   canvas.on('object:modified', notifyCanvasChange);
   canvas.on('object:removed', notifyCanvasChange);
 
-  // ── 공통 이미지 추가 함수 ──
+  // ── 공통 이미지 추가 함수 (data: URL만 허용 — 외부 https URL은 SSRF 경로가 됨) ──
   function addImageToCanvas(url) {
+    if (!url || url.indexOf('data:image/') !== 0) return;
     fabric.Image.fromURL(url, function(img) {
       img.set({ left: 50, top: 50 });
       img.scaleToWidth(Math.min(canvas.width * ${IMAGE_SCALE_FACTOR}, ${IMAGE_MAX_WIDTH}));

@@ -347,14 +347,18 @@ export class SelfChecker {
     };
 
     try {
-      // Workspace-scoped like VisualVibePanels; legacy home file as fallback.
+      // Workspace-scoped like VisualVibePanels (ASCII fold + realpath + ~/.vibezoo
+      // default); legacy home file as fallback.
       const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       let wbFile: string;
       if (ws) {
-        const norm = ws.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+        let real = ws;
+        try { real = fs.realpathSync.native(ws); } catch { /* keep lexical root */ }
+        const norm = real.replace(/[A-Z]/g, (c) => c.toLowerCase())
+          .replace(/\//g, '\\').replace(/\\+$/, '');
         const key = crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
-        wbFile = path.join(process.env.VIBEZOO_HOME || os.homedir(), 'workspaces', key,
-          'whiteboard.json');
+        wbFile = path.join(process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo'),
+          'workspaces', key, 'whiteboard.json');
       } else {
         wbFile = path.join(os.homedir(), '.vibezoo-whiteboard.json');
       }

@@ -259,6 +259,20 @@ mcp::ToolResult handle_draw(const json& args, const std::string& workspace_root)
         }
         std::string error;
         if (!validate_props(props, i, error)) return error_result(error);
+        if (type == "image") {
+            // Images load in the VS Code webview; an external URL would turn a
+            // draw command into a server-side fetch (SSRF read-oracle through
+            // the raster readout). Only inline data URIs are allowed.
+            const std::string url = string_field(item, &props, "url");
+            const std::string src = string_field(item, &props, "src");
+            const std::string& image_uri = !url.empty() ? url : src;
+            if (image_uri.rfind("data:image/", 0) != 0) {
+                return error_result(format_str(
+                    "vz_whiteboard(draw): command %zu image url/src must be a "
+                    "data:image/ URI (external URLs are not fetched)",
+                    i));
+            }
+        }
         storage::ipc::DrawCommand command;
         command.type = type;
         command.props = std::move(props);

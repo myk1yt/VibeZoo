@@ -1419,6 +1419,17 @@ void suite_whiteboard(const std::filesystem::path& root) {
                      bad_props.text.find("must be a number") != std::string::npos,
                  "bad props rejected: " + bad_props.text);
 
+    // External image URLs are refused (SSRF read-oracle via the raster readout).
+    const ToolResult bad_img = vibezoo::tools::handle_whiteboard(
+        {{"action", "draw"},
+         {"commands", "[{\"type\":\"image\",\"props\":{\"url\":"
+                      "\"https://internal.example/x.png\"}}]"}},
+        ctx);
+    VZ_CHECK_MSG(bad_img.is_error &&
+                     bad_img.text.find("data:image/") != std::string::npos,
+                 "external image URL rejected: " + bad_img.text);
+    // data:image/ URIs stay accepted (existing 9-type draw covers src).
+
     // JSON nested inside the commands STRING must be depth-capped before the
     // recursive parse/copy/dump can exhaust the stack.
     {
