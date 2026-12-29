@@ -106,7 +106,7 @@ export class GitStashManager {
       await this.git(['stash', 'push', '-m', this.stashName, '--include-untracked']);
 
       NotificationThrottle.showInfo(
-        `VibeZoo: YOLO 모드 시작 — 현재 상태가 stash에 저장되었습니다.`
+        vscode.l10n.t('VibeZoo: YOLO mode started — current state saved to stash.')
       );
       return true;
     } catch (err: any) {
@@ -125,20 +125,23 @@ export class GitStashManager {
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         await this.git(['commit', '-m', `vibezoo-yolo-complete-${timestamp}`, '--no-verify']);
         NotificationThrottle.showInfo(
-          'VibeZoo: YOLO 완료 — 변경사항이 커밋되었습니다.'
+          vscode.l10n.t('VibeZoo: YOLO complete — changes committed.')
         );
       } catch (err: any) {
         console.warn('[VibeZoo] Git 커밋 실패:', err.message);
       }
     } else {
       // YOLO 실패: 사용자에게 되돌릴지 묻기
+      // 버튼 라벨은 로컬라이즈되므로 선택 비교에는 같은 변수를 사용한다
+      const instantRewind = vscode.l10n.t('Instant Rewind');
+      const handleManually = vscode.l10n.t('Handle manually');
       const choice = await NotificationThrottle.showWarning(
-        'YOLO가 실패했습니다. 이전 상태로 되돌리시겠습니까?',
-        'Instant Rewind',
-        '수동으로 처리'
+        vscode.l10n.t('YOLO failed. Roll back to the previous state?'),
+        instantRewind,
+        handleManually
       );
 
-      if (choice === 'Instant Rewind') {
+      if (choice === instantRewind) {
         vscode.commands.executeCommand('vibezoo.instantRewind');
       }
 

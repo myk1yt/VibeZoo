@@ -301,46 +301,57 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const currentAutoOpen = config.get<string>('errorCollection.autoOpenDashboard', 'never');
       const currentNotify = config.get<boolean>('errorCollection.notifyOnCritical', true);
 
-      const items: vscode.QuickPickItem[] = [
+      // labels are localized, so selection is matched by `key`, never by label text
+      type DashboardItem = vscode.QuickPickItem & { key: 'never' | 'onCritical' | 'always' | 'notifyToggle' };
+      const items: DashboardItem[] = [
         {
-          label: '$(circle-slash) Never (기본값)',
-          description: '에러 대시보드 webview를 자동으로 열지 않음 (Status Bar만 표기)',
+          key: 'never',
+          label: vscode.l10n.t('$(circle-slash) Never (Default)'),
+          description: vscode.l10n.t('Do not auto-open the error dashboard webview (Status Bar only)'),
           picked: currentAutoOpen === 'never'
         },
         {
-          label: '$(flame) On New Critical Error',
-          description: '새로운 Critical 에러 발생 시에만 대시보드 webview 자동 열기',
+          key: 'onCritical',
+          label: vscode.l10n.t('$(flame) On New Critical Error'),
+          description: vscode.l10n.t('Auto-open the dashboard webview only when a new critical error occurs'),
           picked: currentAutoOpen === 'onCritical'
         },
         {
-          label: '$(pinned) Always',
-          description: 'Critical 에러 존재 시 창을 켤 때마다 항상 대시보드 webview 자동 열기',
+          key: 'always',
+          label: vscode.l10n.t('$(pinned) Always'),
+          description: vscode.l10n.t('Always auto-open the dashboard webview whenever critical errors exist'),
           picked: currentAutoOpen === 'always'
         },
         {
-          label: currentNotify ? '$(bell-dot) Critical 에러 알림 팝업: 활성화됨' : '$(bell-slash) Critical 에러 알림 팝업: 비활성화됨',
-          description: currentNotify ? '클릭 시 Critical 에러 감지 팝업을 비활성화합니다' : '클릭 시 Critical 에러 감지 팝업을 활성화합니다'
+          key: 'notifyToggle',
+          label: currentNotify
+            ? vscode.l10n.t('$(bell-dot) Critical Error Notification Popup: Enabled')
+            : vscode.l10n.t('$(bell-slash) Critical Error Notification Popup: Disabled'),
+          description: currentNotify
+            ? vscode.l10n.t('Click to disable the critical error detection popup')
+            : vscode.l10n.t('Click to enable the critical error detection popup')
         }
       ];
 
       const selected = await vscode.window.showQuickPick(items, {
-        placeHolder: 'VibeZoo Error Dashboard 자동 열기 동작 선택'
+        placeHolder: vscode.l10n.t('Select VibeZoo Error Dashboard auto-open behavior')
       });
 
       if (!selected) return;
 
-      if (selected.label.includes('Never')) {
+      if (selected.key === 'never') {
         await config.update('errorCollection.autoOpenDashboard', 'never', vscode.ConfigurationTarget.Global);
-        vscode.window.showInformationMessage('✅ VibeZoo: Error Dashboard 자동 열기가 비활성화되었습니다 (Never).');
-      } else if (selected.label.includes('On New Critical Error')) {
+        vscode.window.showInformationMessage(vscode.l10n.t('✅ VibeZoo: Error Dashboard auto-open disabled (Never).'));
+      } else if (selected.key === 'onCritical') {
         await config.update('errorCollection.autoOpenDashboard', 'onCritical', vscode.ConfigurationTarget.Global);
-        vscode.window.showInformationMessage('✅ VibeZoo: 새로운 Critical 에러 발생 시에만 Error Dashboard가 자동으로 열립니다.');
-      } else if (selected.label.includes('Always')) {
+        vscode.window.showInformationMessage(vscode.l10n.t('✅ VibeZoo: Error Dashboard will auto-open only when a new critical error occurs.'));
+      } else if (selected.key === 'always') {
         await config.update('errorCollection.autoOpenDashboard', 'always', vscode.ConfigurationTarget.Global);
-        vscode.window.showInformationMessage('✅ VibeZoo: Critical 에러 존재 시 항상 Error Dashboard가 자동으로 열립니다.');
-      } else if (selected.label.includes('Critical 에러 알림 팝업')) {
+        vscode.window.showInformationMessage(vscode.l10n.t('✅ VibeZoo: Error Dashboard will always auto-open while critical errors exist.'));
+      } else if (selected.key === 'notifyToggle') {
         await config.update('errorCollection.notifyOnCritical', !currentNotify, vscode.ConfigurationTarget.Global);
-        vscode.window.showInformationMessage(`✅ VibeZoo: Critical 에러 알림 팝업이 ${!currentNotify ? '활성화' : '비활성화'}되었습니다.`);
+        const stateLabel = !currentNotify ? vscode.l10n.t('enabled') : vscode.l10n.t('disabled');
+        vscode.window.showInformationMessage(vscode.l10n.t('✅ VibeZoo: Critical error notification popup {0}.', stateLabel));
       }
     })
   );
@@ -362,14 +373,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.commands.registerCommand('vibezoo.showHelp', async () => {
       const help = [
-        `# 🚀 VibeZoo v${version}`,
+        vscode.l10n.t('# 🚀 VibeZoo v{0}', version),
         '',
         vscode.l10n.t('## Shortcuts'),
         vscode.l10n.t('| Key | Function |'),
         '|:---|:---|',
         vscode.l10n.t('| **Ctrl+Shift+Z** | Instant Rewind |'),
         vscode.l10n.t('| **Ctrl+Shift+R** | Session Resume |'),
-        '| **Ctrl+Shift+B** | Open Whiteboard |',
+        vscode.l10n.t('| **Ctrl+Shift+B** | Open Whiteboard |'),
         '',
         vscode.l10n.t('## Commands (`Ctrl+Shift+P`)'),
         vscode.l10n.t('| Command | Function |'),
@@ -391,7 +402,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         '',
         vscode.l10n.t('## Auto Features'),
         vscode.l10n.t('- 📸 yocto Backup (Real-time save of file changes)'),
-        '- 🛡️ Guard.git (.git directory ACL protection)',
+        vscode.l10n.t('- 🛡️ Guard.git (.git directory ACL protection)'),
         vscode.l10n.t('- 🐞 Error Collection (registry.json polling)'),
       ].join('\n');
       const doc = await vscode.workspace.openTextDocument({ content: help, language: 'markdown' });

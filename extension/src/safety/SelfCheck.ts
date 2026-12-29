@@ -146,7 +146,7 @@ export class SelfChecker {
         checks.push({
           name: 'Unknown Check',
           status: 'failed',
-          message: `체크 중 예외 발생: ${result.reason}`,
+          message: vscode.l10n.t('Check failed with exception: {0}', String(result.reason)),
         });
       }
     }
@@ -174,13 +174,13 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Native Binary',
       status: 'passed',
-      message: 'vibezoo.exe 정상',
+      message: vscode.l10n.t('vibezoo.exe OK'),
     };
 
     const mgr = this.nativeBinary ?? _nativeBinaryManager;
     if (!mgr) {
       base.status = 'failed';
-      base.message = 'NativeBinaryManager가 초기화되지 않음';
+      base.message = vscode.l10n.t('NativeBinaryManager not initialized');
       base.autoRecoverable = true;
       return base;
     }
@@ -189,7 +189,7 @@ export class SelfChecker {
       const doctor = await mgr.runDoctor(true); // 캐시 강제 갱신
       if (!doctor) {
         base.status = 'failed';
-        base.message = 'vibezoo.exe 바이너리를 찾을 수 없음 (install 필요)';
+        base.message = vscode.l10n.t('vibezoo.exe binary not found (install required)');
         base.autoRecoverable = true;
         return base;
       }
@@ -197,8 +197,8 @@ export class SelfChecker {
       const failedChecks = (doctor.checks ?? []).filter(c => c.status === 'fail');
       if (doctor.overall === 'critical' || failedChecks.length > 0) {
         base.status = 'failed';
-        base.message = `doctor overall=${doctor.overall}, 실패 체크 ${failedChecks.length}개` +
-          (failedChecks[0] ? `: ${failedChecks[0].id} — ${failedChecks[0].message}` : '');
+        base.message = vscode.l10n.t('doctor overall={0}, failed checks: {1}', doctor.overall, failedChecks.length) +
+          (failedChecks[0] ? vscode.l10n.t(': {0} — {1}', failedChecks[0].id, failedChecks[0].message) : '');
         base.autoRecoverable = true;
         return base;
       }
@@ -206,12 +206,12 @@ export class SelfChecker {
       base.detail = `binary=${doctor.binary_path}, tools=${doctor.tool_count}, overall=${doctor.overall}`;
       if (doctor.overall === 'degraded') {
         base.status = 'warning';
-        base.message = 'vibezoo.exe 동작 중 (일부 경고)';
+        base.message = vscode.l10n.t('vibezoo.exe running (with warnings)');
       }
       return base;
     } catch (err: any) {
       base.status = 'failed';
-      base.message = `doctor 실행 실패: ${err.message}`;
+      base.message = vscode.l10n.t('doctor execution failed: {0}', err.message);
       base.autoRecoverable = true;
       return base;
     }
@@ -222,7 +222,7 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Crow Memory Companion',
       status: 'passed',
-      message: 'Standalone Crow Memory 감지됨 (Zoo Code가 독립 관리)',
+      message: vscode.l10n.t('Standalone Crow Memory detected (managed independently by Zoo Code)'),
     };
 
     try {
@@ -236,16 +236,16 @@ export class SelfChecker {
 
       if (!binExists) {
         base.status = 'passed';
-        base.message = 'Crow Memory 미설치 (선택 사항 — VibeZoo 동작에 영향 없음)';
+        base.message = vscode.l10n.t('Crow Memory not installed (optional — does not affect VibeZoo)');
         base.detail = `expected: ${binPath}`;
         return base;
       }
 
-      base.detail = `bin=${binPath} (${fs.existsSync(dbPath) ? 'crow.db 존재' : 'crow.db 없음'})`;
+      base.detail = `bin=${binPath} (${fs.existsSync(dbPath) ? vscode.l10n.t('crow.db exists') : vscode.l10n.t('crow.db missing')})`;
       return base;
     } catch (err: any) {
       base.status = 'warning';
-      base.message = `Crow Memory 감지 중 오류: ${err.message}`;
+      base.message = vscode.l10n.t('Error detecting Crow Memory: {0}', err.message);
       return base;
     }
   }
@@ -255,7 +255,7 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'MCP Configuration',
       status: 'passed',
-      message: 'Global MCP 설정 정상 (stdio · 6 tools)',
+      message: vscode.l10n.t('Global MCP config OK (stdio · 6 tools)'),
     };
 
     const LEGACY_KEYS = ['url', 'type', 'headers', 'oauth', 'transport', 'global', 'autoStart', 'autoStartCommand', 'autoApprove'];
@@ -266,14 +266,14 @@ export class SelfChecker {
 
       if (!config) {
         base.status = 'warning';
-        base.message = '글로벌 MCP 설정 파일을 읽을 수 없음';
+        base.message = vscode.l10n.t('Cannot read global MCP config file');
         base.autoRecoverable = true;
         return base;
       }
 
       if (!config.mcpServers) {
         base.status = 'failed';
-        base.message = '글로벌 설정에 mcpServers 키가 없음';
+        base.message = vscode.l10n.t('Global config missing mcpServers key');
         base.autoRecoverable = true;
         return base;
       }
@@ -281,7 +281,7 @@ export class SelfChecker {
       const vibezooConfig: any = config.mcpServers.vibezoo;
       if (!vibezooConfig) {
         base.status = 'failed';
-        base.message = '글로벌 설정에 vibezoo 서버 정의가 없음';
+        base.message = vscode.l10n.t('Global config missing vibezoo server definition');
         base.autoRecoverable = true;
         return base;
       }
@@ -289,14 +289,14 @@ export class SelfChecker {
       // stdio 엔트리 검증
       if (typeof vibezooConfig.command !== 'string' || !vibezooConfig.command) {
         base.status = 'failed';
-        base.message = 'vibezoo 엔트리에 command가 없음 (stdio 필수)';
+        base.message = vscode.l10n.t('vibezoo entry missing command (stdio required)');
         base.autoRecoverable = true;
         return base;
       }
 
       if (!Array.isArray(vibezooConfig.args) || !vibezooConfig.args.includes('serve-stdio')) {
         base.status = 'failed';
-        base.message = 'vibezoo 엔트리 args가 ["serve-stdio"]가 아님';
+        base.message = vscode.l10n.t('vibezoo entry args is not ["serve-stdio"]');
         base.autoRecoverable = true;
         return base;
       }
@@ -305,7 +305,7 @@ export class SelfChecker {
       const legacyPresent = LEGACY_KEYS.filter(k => k in vibezooConfig);
       if (legacyPresent.length > 0) {
         base.status = 'failed';
-        base.message = `vibezoo 엔트리에 레거시 키 존재: ${legacyPresent.join(', ')}`;
+        base.message = vscode.l10n.t('vibezoo entry contains legacy keys: {0}', legacyPresent.join(', '));
         base.autoRecoverable = true;
         return base;
       }
@@ -315,7 +315,7 @@ export class SelfChecker {
       const missing = VZ_CANONICAL_TOOLS.filter(t => !Array.isArray(allow) || !allow.includes(t));
       if (missing.length > 0) {
         base.status = 'failed';
-        base.message = `alwaysAllow에 누락된 도구: ${missing.join(', ')}`;
+        base.message = vscode.l10n.t('Tools missing from alwaysAllow: {0}', missing.join(', '));
         base.autoRecoverable = true;
         return base;
       }
@@ -324,15 +324,15 @@ export class SelfChecker {
       const serverKeys = Object.keys(config.mcpServers);
       if (serverKeys.filter(k => k === 'vibezoo').length > 1) {
         base.status = 'warning';
-        base.message = 'vibezoo 서버가 중복 정의됨';
+        base.message = vscode.l10n.t('vibezoo server defined more than once');
         return base;
       }
 
-      base.detail = `서버: ${serverKeys.join(', ')}`;
+      base.detail = vscode.l10n.t('Servers: {0}', serverKeys.join(', '));
       return base;
     } catch (err: any) {
       base.status = 'failed';
-      base.message = `mcp_settings.json 파싱 오류: ${err.message}`;
+      base.message = vscode.l10n.t('mcp_settings.json parse error: {0}', err.message);
       base.autoRecoverable = true;
       return base;
     }
@@ -343,7 +343,7 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Whiteboard Files',
       status: 'passed',
-      message: '화이트보드 파일 정상',
+      message: vscode.l10n.t('Whiteboard files OK'),
     };
 
     try {
@@ -364,7 +364,7 @@ export class SelfChecker {
       }
       if (!fs.existsSync(wbFile)) {
         base.status = 'passed';
-        base.message = '화이트보드 파일 없음 (신규 상태)';
+        base.message = vscode.l10n.t('No whiteboard file (fresh state)');
         return base;
       }
 
@@ -373,7 +373,7 @@ export class SelfChecker {
       return base;
     } catch (err: any) {
       base.status = 'warning';
-      base.message = `화이트보드 JSON 파싱 오류: ${err.message}`;
+      base.message = vscode.l10n.t('Whiteboard JSON parse error: {0}', err.message);
       return base;
     }
   }
@@ -383,14 +383,14 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Yocto Backup Directory',
       status: 'passed',
-      message: '백업 디렉토리 정상',
+      message: vscode.l10n.t('Backup directory OK'),
     };
 
     try {
       const yoctoDir = path.join(os.homedir(), '.zoo-code', 'yocto');
       if (!fs.existsSync(yoctoDir)) {
         base.status = 'warning';
-        base.message = 'yocto 디렉토리가 존재하지 않음 (생성 필요)';
+        base.message = vscode.l10n.t('yocto directory does not exist (needs to be created)');
         base.autoRecoverable = true;
         return base;
       }
@@ -413,15 +413,15 @@ export class SelfChecker {
 
       if (freeBytes < 104_857_600) { // 100MB 미만
         base.status = 'warning';
-        base.message = `디스크 공간 부족: ${(freeBytes / 1024 / 1024).toFixed(0)}MB`;
+        base.message = vscode.l10n.t('Low disk space: {0}MB', (freeBytes / 1024 / 1024).toFixed(0));
         return base;
       }
 
-      base.detail = `디렉토리: ${yoctoDir}`;
+      base.detail = vscode.l10n.t('Directory: {0}', yoctoDir);
       return base;
     } catch (err: any) {
       base.status = 'failed';
-      base.message = `yocto 디렉토리 확인 실패: ${err.message}`;
+      base.message = vscode.l10n.t('yocto directory check failed: {0}', err.message);
       return base;
     }
   }
@@ -431,23 +431,23 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Zoo Code Compatibility',
       status: 'passed',
-      message: 'Zoo Code 확장 호환성 정상',
+      message: vscode.l10n.t('Zoo Code extension compatibility OK'),
     };
 
     try {
       const zooExt = vscode.extensions.getExtension('zoocodeorganization.zoo-code');
       if (!zooExt) {
         base.status = 'warning';
-        base.message = 'Zoo Code 확장이 설치되어 있지 않음 (선택 사항)';
+        base.message = vscode.l10n.t('Zoo Code extension not installed (optional)');
         return base;
       }
 
       const version = zooExt.packageJSON?.version || 'unknown';
-      base.detail = `버전: ${version}`;
+      base.detail = vscode.l10n.t('Version: {0}', version);
       return base;
     } catch (err: any) {
       base.status = 'warning';
-      base.message = `Zoo Code 확인 중 오류: ${err.message}`;
+      base.message = vscode.l10n.t('Error checking Zoo Code: {0}', err.message);
       return base;
     }
   }
@@ -457,7 +457,7 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Notification Health',
       status: 'passed',
-      message: '알람 시스템 정상',
+      message: vscode.l10n.t('Alarm system OK'),
     };
 
     try {
@@ -466,21 +466,21 @@ export class SelfChecker {
 
       if (isThrottled) {
         base.status = 'warning';
-        base.message = `알람이 throttle 중입니다 (최근 ${recentCount}회/분)`;
+        base.message = vscode.l10n.t('Alarms being throttled (recent {0}/min)', recentCount);
         return base;
       }
 
       if (recentCount > 20) {
         base.status = 'warning';
-        base.message = `알람 빈도 높음: 최근 ${recentCount}회`;
+        base.message = vscode.l10n.t('High alarm frequency: {0} recent alarms', recentCount);
         return base;
       }
 
-      base.detail = `최근 알람: ${recentCount}회 (limit: 30/분)`;
+      base.detail = vscode.l10n.t('Recent alarms: {0} (limit: 30/min)', recentCount);
       return base;
     } catch (err: any) {
       base.status = 'failed';
-      base.message = `알람 시스템 확인 실패: ${err.message}`;
+      base.message = vscode.l10n.t('Alarm system check failed: {0}', err.message);
       return base;
     }
   }
@@ -549,39 +549,39 @@ export class SelfChecker {
   /** 자가진단 결과를 마크다운으로 포맷팅 */
   formatReport(report: SelfCheckReport): string {
     const lines: string[] = [];
-    lines.push(`# 🔍 VibeZoo Self Check Report`);
-    lines.push(`> Version: ${report.version} | Timestamp: ${new Date(report.timestamp).toISOString()}`);
+    lines.push(vscode.l10n.t('# 🔍 VibeZoo Self Check Report'));
+    lines.push(vscode.l10n.t('> Version: {0} | Timestamp: {1}', report.version, new Date(report.timestamp).toISOString()));
     lines.push('');
 
     const overallIcon = report.overall === 'healthy' ? '✅' : report.overall === 'degraded' ? '⚠️' : '❌';
-    lines.push(`## Overall Status: ${overallIcon} ${report.overall.toUpperCase()}`);
+    lines.push(vscode.l10n.t('## Overall Status: {0} {1}', overallIcon, report.overall.toUpperCase()));
     lines.push('');
 
-    lines.push('## Checks');
+    lines.push(vscode.l10n.t('## Checks'));
     lines.push('');
 
     for (const check of report.checks) {
       const icon = check.status === 'passed' ? '✅' : check.status === 'warning' ? '⚠️' : '❌';
-      lines.push(`### ${icon} ${check.name}`);
-      lines.push(`**Status**: ${check.status}`);
-      lines.push(`**Message**: ${check.message}`);
-      if (check.detail) lines.push(`**Detail**: ${check.detail}`);
-      if (check.autoRecoverable) lines.push(`**Auto-Recoverable**: Yes`);
+      lines.push(vscode.l10n.t('### {0} {1}', icon, check.name));
+      lines.push(vscode.l10n.t('**Status**: {0}', check.status));
+      lines.push(vscode.l10n.t('**Message**: {0}', check.message));
+      if (check.detail) lines.push(vscode.l10n.t('**Detail**: {0}', check.detail));
+      if (check.autoRecoverable) lines.push(vscode.l10n.t('**Auto-Recoverable**: Yes'));
       lines.push('');
     }
 
     const failed = report.checks.filter(c => c.status === 'failed').length;
     const warnings = report.checks.filter(c => c.status === 'warning').length;
     if (failed > 0 || warnings > 0) {
-      lines.push('## Recommendations');
+      lines.push(vscode.l10n.t('## Recommendations'));
       lines.push('');
-      if (failed > 0) lines.push(`- ❌ ${failed}개 실패 항목 — 자동 복구 가능한 항목은 "VibeZoo: Self Check" 명령어로 재시도`);
-      if (warnings > 0) lines.push(`- ⚠️ ${warnings}개 경고 — 필요 시 수동 확인`);
+      if (failed > 0) lines.push(vscode.l10n.t('- ❌ {0} failed item(s) — retry auto-recoverable items with the "VibeZoo: Self Check" command', failed));
+      if (warnings > 0) lines.push(vscode.l10n.t('- ⚠️ {0} warning(s) — check manually if needed', warnings));
       lines.push('');
     }
 
     lines.push('---');
-    lines.push(`*Report generated by VibeZoo SelfChecker v${report.version}*`);
+    lines.push(vscode.l10n.t('*Report generated by VibeZoo SelfChecker v{0}*', report.version));
     return lines.join('\n');
   }
 }

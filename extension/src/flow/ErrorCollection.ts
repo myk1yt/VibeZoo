@@ -123,9 +123,9 @@ export function resetErrorRegistry(statusBar?: StatusBarManager): void {
     if (statusBar) {
       statusBar.setErrorCount(0, 0);
     }
-    vscode.window.showInformationMessage('✅ VibeZoo: 에러 레지스트리가 리셋되었습니다.');
+    vscode.window.showInformationMessage(vscode.l10n.t('✅ VibeZoo: Error registry has been reset.'));
   } catch (e) {
-    vscode.window.showErrorMessage(`❌ VibeZoo: 에러 레지스트리 리셋 실패: ${e}`);
+    vscode.window.showErrorMessage(vscode.l10n.t('❌ VibeZoo: Error registry reset failed: {0}', String(e)));
   }
 }
 
@@ -178,18 +178,22 @@ function pollRegistry(statusBar: StatusBarManager): void {
 
       // 2. 알림 팝업 처리 (notifyOnCritical이 true일 경우)
       if (notifyOnCritical && hasNewCritical) {
+        // 버튼 라벨은 로컬라이즈되므로 선택 비교에는 같은 변수를 사용한다
+        const openDashboard = vscode.l10n.t('Open Dashboard');
+        const resetErrors = vscode.l10n.t('Reset Errors');
+        const configureAutoOpen = vscode.l10n.t('Configure Auto-Open');
         NotificationThrottle.showError(
-          `🐞 VibeZoo: ${criticalSigCount}개 Critical 에러 감지! Error Dashboard를 확인하세요.`,
-          'Open Dashboard',
-          'Reset Errors',
-          'Configure Auto-Open'
+          vscode.l10n.t('🐞 VibeZoo: {0} critical errors detected! Check the Error Dashboard.', criticalSigCount),
+          openDashboard,
+          resetErrors,
+          configureAutoOpen
         ).then(choice => {
-          if (choice === 'Open Dashboard') {
+          if (choice === openDashboard) {
             vscode.commands.executeCommand('vibezoo.openErrorDashboard');
             markErrorsAsSeen(maxTimestamp, criticalSigCount);
-          } else if (choice === 'Reset Errors') {
+          } else if (choice === resetErrors) {
             resetErrorRegistry(statusBar);
-          } else if (choice === 'Configure Auto-Open') {
+          } else if (choice === configureAutoOpen) {
             vscode.commands.executeCommand('vibezoo.configureErrorDashboard');
           }
         });

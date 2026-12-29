@@ -31,7 +31,7 @@ export class ActiveSubagentsProvider implements vscode.TreeDataProvider<NativeTr
 
   private nodes: Map<string, NativeStatusNode> = new Map();
   private _nativeOk: boolean = false;
-  private _nativeLabel: string = 'VibeZoo Native (stdio · 6 tools)';
+  private _nativeLabel: string = vscode.l10n.t('VibeZoo Native (stdio · 6 tools)');
   private _healthCheckInterval: NodeJS.Timeout | null = null;
   private nativeBinary: NativeBinaryManager | null = null;
 
@@ -75,7 +75,7 @@ export class ActiveSubagentsProvider implements vscode.TreeDataProvider<NativeTr
   private applyDoctorReport(doctor: DoctorReport | null, tools: { tools?: NativeToolSummary[]; tool_count?: number } | null): void {
     const toolCount = doctor?.tool_count ?? tools?.tool_count ?? tools?.tools?.length ?? 0;
     this._nativeOk = !!doctor && doctor.overall !== 'critical';
-    this._nativeLabel = `VibeZoo Native (stdio · ${toolCount || '?'} tools)`;
+    this._nativeLabel = vscode.l10n.t('VibeZoo Native (stdio · {0} tools)', toolCount || '?');
 
     this.nodes.set('_native', {
       id: '_native',
@@ -84,7 +84,7 @@ export class ActiveSubagentsProvider implements vscode.TreeDataProvider<NativeTr
       status: this._nativeOk ? 'running' : 'error',
       detail: doctor
         ? `overall: ${doctor.overall}`
-        : 'vibezoo binary not found — run "VibeZoo: Install Native Binary"',
+        : vscode.l10n.t('vibezoo binary not found — run "VibeZoo: Install Native Binary"'),
     });
 
     // 개별 vz_* 도구 노드 (listTools 기반)
@@ -155,15 +155,15 @@ class NativeTreeItem extends vscode.TreeItem {
         running ? 'check' : 'error',
         running ? new vscode.ThemeColor('testing.iconPassed') : new vscode.ThemeColor('testing.iconFailed')
       );
-      const statusText = running ? 'Connected' : 'Disconnected';
+      const statusText = running ? vscode.l10n.t('Connected') : vscode.l10n.t('Disconnected');
       this.description = statusText;
       this.tooltip = new vscode.MarkdownString(
-        `**VibeZoo Native (C++20)**\n\nTransport: stdio (zero ports)\nStatus: ${statusText}\nTools: 6 core vz_* tools\n\nClick to run foundation diagnostics.`
+        vscode.l10n.t('**VibeZoo Native (C++20)**\n\nTransport: stdio (zero ports)\nStatus: {0}\nTools: 6 core vz_* tools\n\nClick to run foundation diagnostics.', statusText)
       );
       this.contextValue = this.node.status === 'running' ? 'connected' : 'disconnected';
       this.command = {
         command: 'vibezoo.verifyFoundation',
-        title: 'Check Foundation',
+        title: vscode.l10n.t('Check Foundation'),
       };
       return;
     }
@@ -180,11 +180,11 @@ class NativeTreeItem extends vscode.TreeItem {
       : (node.detail || '');
 
     const actionsLine = node.actions && node.actions.length > 0
-      ? `\nActions: ${node.actions.join(', ')}`
+      ? '\n' + vscode.l10n.t('Actions: {0}', node.actions.join(', '))
       : '';
     const summaryLine = node.detail ? `\n\n${node.detail}` : '';
     this.tooltip = new vscode.MarkdownString(
-      `**${node.name}**${summaryLine}\n${actionsLine}\n\nTransport: stdio`
+      vscode.l10n.t('**{0}**{1}\n{2}\n\nTransport: stdio', node.name, summaryLine, actionsLine)
     );
 
     this.contextValue = 'nativeTool';

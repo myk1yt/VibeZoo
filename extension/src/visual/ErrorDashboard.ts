@@ -24,6 +24,13 @@ export function escapeHtml(str: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+// vscode.l10n은 호스트 전용이라 웹뷰 스크립트는 번역 사전을 VZ_STRINGS로 주입받는다.
+const webviewLang = (): string => vscode.env.language || 'en';
+const webviewDir = (): 'rtl' | 'ltr' =>
+  ['ar', 'he'].includes(webviewLang().split('-')[0]) ? 'rtl' : 'ltr';
+const webviewStringsScript = (strings: Record<string, string>): string =>
+  `<script>const VZ_STRINGS = ${JSON.stringify(strings).replace(/<\//g, '<\\/')};</script>`;
+
 export class ErrorDashboard {
   private panel: vscode.WebviewPanel | null = null;
   private _watching = false;
@@ -39,7 +46,7 @@ export class ErrorDashboard {
 
     this.panel = vscode.window.createWebviewPanel(
       'vibezoo-error-dashboard',
-      '🐞 VibeZoo Error Dashboard',
+      vscode.l10n.t('🐞 VibeZoo Error Dashboard'),
       vscode.ViewColumn.Two,
       { enableScripts: true, retainContextWhenHidden: true }
     );
@@ -98,8 +105,28 @@ export class ErrorDashboard {
   }
 
   private getHtml(): string {
+    const s = {
+      heading: vscode.l10n.t('🐞 Error Dashboard'),
+      summary: vscode.l10n.t('📊 Summary'),
+      topFreq: vscode.l10n.t('🔥 Top 5 by Frequency'),
+      recent: vscode.l10n.t('📋 Recent Errors (Last 20)'),
+      autoRefresh: vscode.l10n.t('🔄 Auto-refresh via FileSystemWatcher'),
+      noErrors: vscode.l10n.t('✅ No errors recorded'),
+      totalErrors: vscode.l10n.t('Total Errors'),
+      uniqueTypes: vscode.l10n.t('Unique Types'),
+      autoFixRate: vscode.l10n.t('Auto-Fix Rate'),
+      autoFixTotal: vscode.l10n.t('Auto-Fix Total'),
+      signature: vscode.l10n.t('Signature'),
+      count: vscode.l10n.t('Count'),
+      status: vscode.l10n.t('Status'),
+      critical: vscode.l10n.t('⚠️ CRITICAL'),
+      time: vscode.l10n.t('Time'),
+      tool: vscode.l10n.t('Tool'),
+      exception: vscode.l10n.t('Exception'),
+      file: vscode.l10n.t('File'),
+    };
     return `<!DOCTYPE html>
-<html><head>
+<html dir="${webviewDir()}" lang="${escapeHtml(webviewLang())}"><head>
 <meta charset="utf-8">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -115,7 +142,7 @@ export class ErrorDashboard {
   .stat .value.warning { color: #ffd700; }
   .stat .value.error { color: #f44747; }
   table { width: 100%; border-collapse: collapse; font-size: 0.85em; }
-  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #333; }
+  th, td { padding: 8px 12px; text-align: start; border-bottom: 1px solid #333; }
   th { color: #888; font-weight: normal; }
   .critical { color: #f44747; font-weight: bold; }
   .error-row:hover { background: #2a2a2a; }
@@ -123,7 +150,7 @@ export class ErrorDashboard {
   .badge.critical { background: #f44747; color: #fff; }
   .badge.warning { background: #ffd700; color: #000; }
   .empty { color: #888; text-align: center; padding: 40px; }
-  .auto-refresh { font-size: 0.7em; color: #666; margin-top: 20px; text-align: right; }
+  .auto-refresh { font-size: 0.7em; color: #666; margin-top: 20px; text-align: end; }
   .bar-chart { display: flex; gap: 8px; align-items: flex-end; height: 100px; padding: 8px 0; }
   .bar-item { display: flex; flex-direction: column; align-items: center; flex: 1; }
   .bar { width: 100%; min-height: 4px; border-radius: 4px 4px 0 0; transition: height 0.3s; position: relative; }
@@ -131,26 +158,27 @@ export class ErrorDashboard {
   .bar-label { font-size: 0.65em; color: #888; margin-top: 4px; text-align: center; word-break: break-all; max-width: 120px; }
 </style>
 </head><body>
-<h1>🐞 Error Dashboard</h1>
+<h1>${escapeHtml(s.heading)}</h1>
 
 <div class="section">
-  <h2>📊 요약</h2>
+  <h2>${escapeHtml(s.summary)}</h2>
   <div class="stat-row" id="summary"></div>
 </div>
 
 <div class="section">
-  <h2>🔥 빈도 Top 5</h2>
+  <h2>${escapeHtml(s.topFreq)}</h2>
   <div class="bar-chart" id="top-freq-bars"></div>
   <div id="top-freq-table"></div>
 </div>
 
 <div class="section">
-  <h2>📋 최근 에러 (20개)</h2>
+  <h2>${escapeHtml(s.recent)}</h2>
   <div id="recent-errors"></div>
 </div>
 
-<div class="auto-refresh">🔄 auto-refresh via FileSystemWatcher</div>
+<div class="auto-refresh">${escapeHtml(s.autoRefresh)}</div>
 
+${webviewStringsScript(s)}
 <script>
   const vscode = acquireVsCodeApi();
 
@@ -166,8 +194,8 @@ export class ErrorDashboard {
 
   function render(data) {
     if (!data || data.length === 0) {
-      document.getElementById('recent-errors').innerHTML = '<div class="empty">✅ No errors recorded</div>';
-      document.getElementById('summary').innerHTML = '<div class="stat"><div class="label">Total Errors</div><div class="value success">0</div></div>';
+      document.getElementById('recent-errors').innerHTML = '<div class="empty">' + escapeHtml(VZ_STRINGS.noErrors) + '</div>';
+      document.getElementById('summary').innerHTML = '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.totalErrors) + '</div><div class="value success">0</div></div>';
       document.getElementById('top-freq-bars').innerHTML = '';
       document.getElementById('top-freq-table').innerHTML = '';
       return;
@@ -204,11 +232,11 @@ export class ErrorDashboard {
 
     // Top 5 테이블
     const topHtml = sorted.length > 0
-      ? '<table><tr><th>Signature</th><th>Count</th><th>Status</th></tr>' +
+      ? '<table><tr><th>' + escapeHtml(VZ_STRINGS.signature) + '</th><th>' + escapeHtml(VZ_STRINGS.count) + '</th><th>' + escapeHtml(VZ_STRINGS.status) + '</th></tr>' +
         sorted.map(function(_a) {
           var sig = _a[0], cnt = _a[1];
           var isCrit = cnt >= 5;
-          return '<tr class="' + (isCrit ? 'critical' : '') + '"><td>' + escapeHtml(sig) + '</td><td>' + cnt + '</td><td>' + (isCrit ? '<span class="badge critical">⚠️ CRITICAL</span>' : '<span class="badge warning">⚠️</span>') + '</td></tr>';
+          return '<tr class="' + (isCrit ? 'critical' : '') + '"><td>' + escapeHtml(sig) + '</td><td>' + cnt + '</td><td>' + (isCrit ? '<span class="badge critical">' + escapeHtml(VZ_STRINGS.critical) + '</span>' : '<span class="badge warning">⚠️</span>') + '</td></tr>';
         }).join('') + '</table>'
       : '<div class="empty">-</div>';
     document.getElementById('top-freq-table').innerHTML = topHtml;
@@ -216,15 +244,15 @@ export class ErrorDashboard {
     // 요약
     const successRate = autoFixTotal > 0 ? Math.round(autoFixSuccess / autoFixTotal * 100) : 0;
     document.getElementById('summary').innerHTML =
-      '<div class="stat"><div class="label">Total Errors</div><div class="value error">' + data.length + '</div></div>' +
-      '<div class="stat"><div class="label">Unique Types</div><div class="value warning">' + Object.keys(freq).length + '</div></div>' +
-      '<div class="stat"><div class="label">Auto-Fix Rate</div><div class="value ' + (successRate >= 50 ? 'success' : 'warning') + '">' + successRate + '%</div></div>' +
-      '<div class="stat"><div class="label">Auto-Fix Total</div><div class="value">' + autoFixTotal + '</div></div>';
+      '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.totalErrors) + '</div><div class="value error">' + data.length + '</div></div>' +
+      '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.uniqueTypes) + '</div><div class="value warning">' + Object.keys(freq).length + '</div></div>' +
+      '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.autoFixRate) + '</div><div class="value ' + (successRate >= 50 ? 'success' : 'warning') + '">' + successRate + '%</div></div>' +
+      '<div class="stat"><div class="label">' + escapeHtml(VZ_STRINGS.autoFixTotal) + '</div><div class="value">' + autoFixTotal + '</div></div>';
 
     // 최근 에러
     const recent = data.slice(0, 20);
     const recentHtml = recent.length > 0
-      ? '<table><tr><th>Time</th><th>Tool</th><th>Exception</th><th>File</th></tr>' +
+      ? '<table><tr><th>' + escapeHtml(VZ_STRINGS.time) + '</th><th>' + escapeHtml(VZ_STRINGS.tool) + '</th><th>' + escapeHtml(VZ_STRINGS.exception) + '</th><th>' + escapeHtml(VZ_STRINGS.file) + '</th></tr>' +
         recent.map(function(e) {
           var time = e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '?';
           var sig = (e.tool || '?') + ':' + (e.exception_type || '?');

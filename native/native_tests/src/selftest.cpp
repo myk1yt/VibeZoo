@@ -23,6 +23,42 @@ const char* const kExpectedActions[6] = {
     "outline,references,call_graph,dependencies,impact", "patch,rename_symbol",
     "file,diff", "draw,read,capture", "list_uploads,analyze", "search,fetch"};
 
+// Minimal UTF-8 validator: rejects orphaned continuation bytes, overlong
+// leading bytes (0xC0/0xC1/0xF5+), and truncated multibyte sequences.
+bool valid_utf8(const std::string& s) {
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        int cont = 0;
+        if (c >= 0xC2 && c <= 0xDF) {
+            cont = 1;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            cont = 2;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            cont = 3;
+        } else {
+            return false;
+        }
+        if (i + static_cast<std::size_t>(cont) >= s.size()) return false;
+        for (int k = 1; k <= cont; ++k) {
+            if ((static_cast<unsigned char>(s[i + static_cast<std::size_t>(k)]) & 0xC0) != 0x80) {
+                return false;
+            }
+        }
+        i += static_cast<std::size_t>(cont) + 1;
+    }
+    return true;
+}
+
+bool has_non_ascii(const std::string& s) {
+    return std::any_of(s.begin(), s.end(), [](char c) {
+        return static_cast<unsigned char>(c) >= 0x80;
+    });
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +202,70 @@ int main() {
         VZ_CHECK_MSG(korean_phrases >= 3, "VIBEZOO_LANG=ko --help has >= 3 Korean phrases");
         VZ_CHECK_MSG(r.out.find("Usage:") == std::string::npos,
                      "VIBEZOO_LANG=ko --help is localized");
+    }
+    // ---- i18n registry: every registered locale renders valid UTF-8 --------
+    {
+        // Extend this list as new catalogs land in the kRegistry. Each tag
+        // must render the top-level help and the install page without
+        // throwing, with structurally valid UTF-8 on stdout/stderr.
+        const char* const kRegisteredTags[] = {
+            "en", "ar", "bg", "cs", "de", "es", "fr", "he", "hu", "it",
+            "ja", "ko", "pl", "pt-BR", "ru", "th", "tr", "vi", "zh-CN", "zh-TW"};
+        for (const char* tag : kRegisteredTags) {
+            const std::wstring wtag(tag, tag + std::char_traits<char>::length(tag));
+            SetEnvironmentVariableW(L"VIBEZOO_LANG", wtag.c_str());
+            const vztest::RunResult main_help = vztest::run_exe(exe, {L"--help"}, td.path());
+            const vztest::RunResult install_help =
+                vztest::run_exe(exe, {L"install", L"--help"}, td.path());
+            SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+            VZ_CHECK_MSG(main_help.exit_code == 0 && main_help.err.empty(),
+                         std::string("VIBEZOO_LANG=") + tag + " --help exit 0, clean stderr");
+            VZ_CHECK_MSG(!main_help.out.empty(),
+                         std::string("VIBEZOO_LANG=") + tag + " --help writes stdout");
+            VZ_CHECK_MSG(install_help.exit_code == 0 && install_help.err.empty(),
+                         std::string("VIBEZOO_LANG=") + tag + " install --help exit 0");
+            VZ_CHECK_MSG(valid_utf8(main_help.out) && valid_utf8(main_help.err),
+                         std::string("VIBEZOO_LANG=") + tag + " --help is valid UTF-8");
+            VZ_CHECK_MSG(valid_utf8(install_help.out) && valid_utf8(install_help.err),
+                         std::string("VIBEZOO_LANG=") + tag + " install --help is valid UTF-8");
+            if (std::string(tag) != "en") {
+                VZ_CHECK_MSG(has_non_ascii(main_help.out),
+                             std::string("VIBEZOO_LANG=") + tag + " --help is localized");
+            }
+        }
+    }
+    // ---- i18n fallback: unknown tag renders byte-identical to en -----------
+    {
+        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"en");
+        const vztest::RunResult en_main = vztest::run_exe(exe, {L"--help"}, td.path());
+        const vztest::RunResult en_install =
+            vztest::run_exe(exe, {L"install", L"--help"}, td.path());
+        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"xx-Unknown");
+        const vztest::RunResult xx_main = vztest::run_exe(exe, {L"--help"}, td.path());
+        const vztest::RunResult xx_install =
+            vztest::run_exe(exe, {L"install", L"--help"}, td.path());
+        SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+        VZ_CHECK_MSG(xx_main.exit_code == 0 && xx_install.exit_code == 0,
+                     "VIBEZOO_LANG=xx-Unknown renders help exit 0");
+        VZ_CHECK_MSG(xx_main.out == en_main.out,
+                     "VIBEZOO_LANG=xx-Unknown --help is byte-identical to en");
+        VZ_CHECK_MSG(xx_install.out == en_install.out,
+                     "VIBEZOO_LANG=xx-Unknown install --help is byte-identical to en");
+    }
+    // ---- i18n resolution: case/region variants select Korean ---------------
+    {
+        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"en");
+        const vztest::RunResult en_main = vztest::run_exe(exe, {L"--help"}, td.path());
+        for (const wchar_t* variant : {L"KO", L"ko-KR"}) {
+            SetEnvironmentVariableW(L"VIBEZOO_LANG", variant);
+            const vztest::RunResult r = vztest::run_exe(exe, {L"--help"}, td.path());
+            SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+            VZ_CHECK_MSG(r.exit_code == 0 && r.err.empty(),
+                         "VIBEZOO_LANG variant --help exit 0, clean stderr");
+            VZ_CHECK_MSG(r.out != en_main.out,
+                         "VIBEZOO_LANG variant --help differs from en");
+            VZ_CHECK_MSG(has_non_ascii(r.out), "VIBEZOO_LANG variant --help contains non-ASCII");
+        }
     }
     {
         const vztest::RunResult usage = vztest::run_exe(exe, {}, td.path());

@@ -16,7 +16,8 @@ enum class Msg {
 
 // Active language resolved from VIBEZOO_LANG.
 bool is_korean();
-std::string_view language_tag();  // "ko" or "en"
+std::string_view language_tag();  // resolved tag ("en", "ko", ... once added)
+std::string_view active_tag();    // resolved BCP-47 tag, "en" when unmatched
 
 std::string_view tr(Msg id);
 

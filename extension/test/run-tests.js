@@ -443,6 +443,31 @@ async function main() {
     }
   });
 
+  await test('VisualVibePanels: RTL dir/lang emitted for ar/he, LTR otherwise', () => {
+    const panels = new VisualVibePanels();
+    const saved = vscodeMock.env.language;
+    try {
+      for (const [lang, dir] of [['ar', 'rtl'], ['he', 'rtl'], ['ar-EG', 'rtl'], ['de', 'ltr'], ['en', 'ltr']]) {
+        vscodeMock.env.language = lang;
+        const wb = panels.whiteboardHtml();
+        assert.ok(wb.includes(`dir="${dir}"`), `whiteboard dir=${dir} for ${lang}`);
+        assert.ok(wb.includes(`lang="${lang}"`), `whiteboard lang attr for ${lang}`);
+      }
+    } finally {
+      vscodeMock.env.language = saved;
+    }
+  });
+
+  await test('VisualVibePanels: VZ_STRINGS script cannot break out of its script block', () => {
+    const panels = new VisualVibePanels();
+    const html = panels.dropzoneHtml();
+    const m = html.match(/<script>const VZ_STRINGS = ([\s\S]*?)<\/script>/);
+    assert.ok(m, 'VZ_STRINGS script block present in dropzone html');
+    assert.ok(!/<\/script/i.test(m[1]), 'no premature </script> inside the JSON payload');
+    // fmt() substitutes {0} exactly once: a value containing {0} is inserted literally.
+    assert.ok(html.includes("split('{0}')"), 'single-pass fmt template present');
+  });
+
   await test('VisualVibePanels: canvasRaster writes screenshot-shaped state atomically; canvasState no longer writes', () => {
     const wbPath = path.join(SANDBOX, '.vibezoo-whiteboard.json');
     if (fs.existsSync(wbPath)) fs.unlinkSync(wbPath);

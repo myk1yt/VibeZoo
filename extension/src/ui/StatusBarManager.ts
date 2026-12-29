@@ -143,26 +143,26 @@ export class StatusBarManager {
       tooltip += vscode.l10n.t(' | Crow: Disconnected');
     }
     if (this._cimActive) {
-      tooltip += ' | CIM: ON';
+      tooltip += vscode.l10n.t(' | CIM: ON');
     }
     if (this._yoloActive) {
-      tooltip += ' | YOLO: ON';
+      tooltip += vscode.l10n.t(' | YOLO: ON');
     }
     // ★ Task 6: 마지막 에러가 있으면 tooltip에 표시
     if (this._lastError) {
-      tooltip += `\n❌ Last Error: ${this._lastError}`;
+      tooltip += vscode.l10n.t('\n❌ Last Error: {0}', this._lastError);
     }
     return tooltip;
   }
 
   /** 상태바 텍스트 구성 (네이티브 stdio — 포트 없음) */
   private _composeText(): string {
-    let text = '🐾 VibeZoo';
+    let text = vscode.l10n.t('🐾 VibeZoo');
     if (this._cimActive) {
-      text = '$(eye) VibeZoo';
+      text = vscode.l10n.t('$(eye) VibeZoo');
     }
     if (this._yoloActive) {
-      text = '$(flame) VibeZoo YOLO';
+      text = vscode.l10n.t('$(flame) VibeZoo YOLO');
     }
     return text;
   }
@@ -180,7 +180,7 @@ export class StatusBarManager {
     this.item.text = text;
     let tooltip = this._composeTooltip();
     if (this._errorCount > 0) {
-      tooltip += ` | Errors: ${this._errorCount} (Critical: ${this._criticalErrorCount})`;
+      tooltip += vscode.l10n.t(' | Errors: {0} (Critical: {1})', this._errorCount, this._criticalErrorCount);
     }
     this.item.tooltip = tooltip;
     this.item.show();
@@ -223,7 +223,7 @@ export class StatusBarManager {
     this._cimActive = active;
     if (active) {
       // CIM 활성화 시 반짝이는 효과
-      this.item.text = '$(eye) VibeZoo CIM';
+      this.item.text = vscode.l10n.t('$(eye) VibeZoo CIM');
     } else {
       this._refreshDisplay();
     }

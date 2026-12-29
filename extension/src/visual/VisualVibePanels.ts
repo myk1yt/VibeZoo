@@ -22,7 +22,7 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { writeJsonAtomicSync, readJsonSafeSync, DEFAULT_MAX_JSON_BYTES } from '../platform/AtomicFs';
-import { ErrorDashboard } from './ErrorDashboard';
+import { ErrorDashboard, escapeHtml } from './ErrorDashboard';
 
 // ── 상수 ──────────────────────────────────────────────────
 // Whiteboard IPC is scoped per workspace: <VIBEZOO_HOME>/workspaces/<key>/
@@ -119,6 +119,16 @@ const IMAGE_SCALE_FACTOR = 0.8;
 const log = (msg: string, ...args: any[]) => {
   if (process.env.VIBEZOO_DEBUG) console.log(`[VibeZoo::Visual] ${msg}`, ...args);
 };
+
+// ── 웹뷰 언어 / 방향 ──────────────────────────────────────
+// vscode.l10n은 호스트 전용이라 웹뷰 스크립트는 번역된 사전을 VZ_STRINGS로 주입받는다.
+const webviewLang = (): string => vscode.env.language || 'en';
+const webviewDir = (): 'rtl' | 'ltr' =>
+  ['ar', 'he'].includes(webviewLang().split('-')[0]) ? 'rtl' : 'ltr';
+const webviewRootAttrs = (): string =>
+  `dir="${webviewDir()}" lang="${escapeHtml(webviewLang())}"`;
+const webviewStringsScript = (strings: Record<string, string>): string =>
+  `<script>const VZ_STRINGS = ${JSON.stringify(strings).replace(/<\//g, '<\\/')};</script>`;
 
 // ── 타입 정의 ──────────────────────────────────────────────
 interface Point2D { x: number; y: number; }
@@ -397,7 +407,7 @@ export class VisualVibePanels {
 
     this.whiteboardPanel = vscode.window.createWebviewPanel(
       'vibezoo-whiteboard',
-      '🎨 VibeZoo Whiteboard',
+      vscode.l10n.t('🎨 VibeZoo Whiteboard'),
       vscode.ViewColumn.Two,
       { enableScripts: true, retainContextWhenHidden: true },
     );
@@ -530,7 +540,7 @@ export class VisualVibePanels {
 
     this.uiPreviewPanel = vscode.window.createWebviewPanel(
       'vibezoo-ui-preview',
-      '🖼️ VibeZoo UI Preview',
+      vscode.l10n.t('🖼️ VibeZoo UI Preview'),
       vscode.ViewColumn.Two,
       { enableScripts: true, retainContextWhenHidden: true },
     );
@@ -571,7 +581,7 @@ export class VisualVibePanels {
 
     this.diagramPanel = vscode.window.createWebviewPanel(
       'vibezoo-diagram',
-      '📊 VibeZoo Diagram',
+      vscode.l10n.t('📊 VibeZoo Diagram'),
       vscode.ViewColumn.Two,
       { enableScripts: true, retainContextWhenHidden: true },
     );
@@ -599,7 +609,7 @@ export class VisualVibePanels {
 
     this.dropzonePanel = vscode.window.createWebviewPanel(
       'vibezoo-dropzone',
-      '📸 VibeZoo Drop Zone',
+      vscode.l10n.t('📸 VibeZoo Drop Zone'),
       vscode.ViewColumn.Two,
       { enableScripts: true, retainContextWhenHidden: true },
     );
@@ -643,9 +653,13 @@ export class VisualVibePanels {
 
       // 2. LLM(에이전트)에게 제어권 넘기기: 클립보드에 경로 복사 후 알림
       const isImage = /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(fileName);
-      const fileTypeLabel = isImage ? "이미지 파일" : "문서 파일";
-      
-      const llmPrompt = `[Drop Zone 업로드 알림]\n제가 방금 ${fileTypeLabel}을(를) 업로드했습니다.\n파일 경로: ${destPath}\n\n이 파일을 읽고 무엇을 도와드릴까요? (원하시는 분석이나 코딩을 지시해 주세요)`;
+      // Localized label for the user-facing toast; the LLM prompt below stays
+      // fully English (it is pasted into an AI chat for the LLM to read).
+      const fileTypeLabel = isImage ? vscode.l10n.t('Image File') : vscode.l10n.t('Document File');
+      const fileTypeLabelEn = isImage ? 'image file' : 'document file';
+
+      // LLM prompt stays in English: it is pasted into an AI chat for the LLM to read.
+      const llmPrompt = `[Drop Zone upload notification]\nI just uploaded the ${fileTypeLabelEn}.\nFile path: ${destPath}\n\nPlease read this file and tell me what you would like me to do with it. (Ask for any analysis or coding you want.)`;
       await vscode.env.clipboard.writeText(llmPrompt);
       
       vscode.window.showInformationMessage(vscode.l10n.t('✅ {0} uploaded. (Path copied to clipboard. Paste it in chat to instruct the LLM!)', fileTypeLabel));
@@ -700,9 +714,13 @@ export class VisualVibePanels {
 
       // 2. LLM(에이전트)에게 제어권 넘기기: 클립보드에 경로 복사 후 알림
       const isImage = /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(fileName);
-      const fileTypeLabel = isImage ? "이미지 파일" : "문서 파일";
-      
-      const llmPrompt = `[Drop Zone 업로드 알림]\n제가 방금 ${fileTypeLabel}을(를) 업로드했습니다.\n파일 경로: ${destPath}\n\n이 파일을 읽고 무엇을 도와드릴까요? (원하시는 분석이나 코딩을 지시해 주세요)`;
+      // Localized label for the user-facing toast; the LLM prompt below stays
+      // fully English (it is pasted into an AI chat for the LLM to read).
+      const fileTypeLabel = isImage ? vscode.l10n.t('Image File') : vscode.l10n.t('Document File');
+      const fileTypeLabelEn = isImage ? 'image file' : 'document file';
+
+      // LLM prompt stays in English: it is pasted into an AI chat for the LLM to read.
+      const llmPrompt = `[Drop Zone upload notification]\nI just uploaded the ${fileTypeLabelEn}.\nFile path: ${destPath}\n\nPlease read this file and tell me what you would like me to do with it. (Ask for any analysis or coding you want.)`;
       await vscode.env.clipboard.writeText(llmPrompt);
       
       vscode.window.showInformationMessage(vscode.l10n.t('✅ {0} uploaded. (Path copied to clipboard. Paste it in chat to instruct the LLM!)', fileTypeLabel));
@@ -752,7 +770,8 @@ export class VisualVibePanels {
 
       this.recordUpload(destPath, 'dropped_image.png', stat.size, 'image/png');
 
-      const llmPrompt = `[Drop Zone 업로드 알림]\n제가 방금 이미지 파일을(를) 업로드했습니다.\n파일 경로: ${destPath}\n\n이 파일을 읽고 무엇을 도와드릴까요? (원하시는 분석이나 코딩을 지시해 주세요)`;
+      // LLM prompt stays in English: it is pasted into an AI chat for the LLM to read.
+      const llmPrompt = `[Drop Zone upload notification]\nI just uploaded the image file.\nFile path: ${destPath}\n\nPlease read this file and tell me what you would like me to do with it. (Ask for any analysis or coding you want.)`;
       await vscode.env.clipboard.writeText(llmPrompt);
       vscode.window.showInformationMessage(vscode.l10n.t('✅ Image saved: {0}', destPath));
     } catch (e: any) {
@@ -808,13 +827,13 @@ export class VisualVibePanels {
 
   private whiteboardHtml(): string {
     return `<!DOCTYPE html>
-<html><head>
+<html ${webviewRootAttrs()}><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { overflow: hidden; background: #1e1e1e; }
-  #toolbar { position: fixed; top: 10px; left: 10px; z-index: 10; display: flex; gap: 6px; }
+  #toolbar { position: fixed; top: 10px; inset-inline-start: 10px; z-index: 10; display: flex; gap: 6px; }
   #toolbar button { padding: 6px 12px; background: #3c3c3c; color: #ccc; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
   #toolbar button:hover { background: #505050; }
   #error-overlay { display: none; position: fixed; inset: 0; z-index: 100; background: #1e1e1e; color: #f44747; justify-content: center; align-items: center; flex-direction: column; gap: 12px; font-family: sans-serif; }
@@ -1026,7 +1045,7 @@ export class VisualVibePanels {
           break;
         }
         case 'text': {
-          canvas.add(new fabric.Textbox(props.text || '${vscode.l10n.t('Text')}', {
+          canvas.add(new fabric.Textbox(props.text || ${JSON.stringify(vscode.l10n.t('Text'))}, {
             left: props.left || 100,
             top: props.top || 100,
             width: props.width || 300,
@@ -1157,7 +1176,7 @@ export class VisualVibePanels {
   }
 
   function addText() {
-    canvas.add(new fabric.Textbox('${vscode.l10n.t("Enter text")}', { left: 100, top: 100, width: 300, fontSize: 20, fill: '#ffffff', fontFamily: 'sans-serif' }));
+    canvas.add(new fabric.Textbox(${JSON.stringify(vscode.l10n.t('Enter text'))}, { left: 100, top: 100, width: 300, fontSize: 20, fill: '#ffffff', fontFamily: 'sans-serif' }));
   }
 
   function deleteSelected() {
@@ -1194,7 +1213,7 @@ export class VisualVibePanels {
 
   private uiPreviewHtml(): string {
     return `<!DOCTYPE html>
-<html><head>
+<html ${webviewRootAttrs()}><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <style>
@@ -1206,8 +1225,8 @@ export class VisualVibePanels {
 </style>
 </head><body>
 <div class="placeholder">
-  <h2>🖼️ VibeZoo UI Preview</h2>
-  <p>${vscode.l10n.t('When AI generates React/Vue component code, it will be rendered here in real-time.')}</p>
+  <h2>${escapeHtml(vscode.l10n.t('🖼️ VibeZoo UI Preview'))}</h2>
+  <p>${escapeHtml(vscode.l10n.t('When AI generates React/Vue component code, it will be rendered here in real-time.'))}</p>
 </div>
 <script>
   var vscode = typeof acquireVsCodeApi !== 'undefined' ? acquireVsCodeApi() : null;
@@ -1229,8 +1248,9 @@ export class VisualVibePanels {
   }
 
   private diagramHtml(diagramType?: string): string {
+    const diagramTitle = escapeHtml(vscode.l10n.t('📊 VibeZoo Diagram')) + (diagramType ? ': ' + escapeHtml(diagramType) : '');
     return `<!DOCTYPE html>
-<html><head>
+<html ${webviewRootAttrs()}><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <style>
@@ -1241,7 +1261,7 @@ export class VisualVibePanels {
 <script src="${MERMAID_CDN}"></script>
 </head><body>
 <div class="placeholder">
-  <h2>📊 VibeZoo Diagram${diagramType ? ': ' + diagramType : ''}</h2>
+  <h2>${diagramTitle}</h2>
   <div id="diagram"></div>
 </div>
 <script>
@@ -1259,7 +1279,7 @@ export class VisualVibePanels {
         container.innerHTML = '';
         var errorEl = document.createElement('p');
         errorEl.style.color = '#f44747';
-        errorEl.innerText = '${vscode.l10n.t('Mermaid render error')}: ' + (err.message || String(err));
+        errorEl.innerText = ${JSON.stringify(vscode.l10n.t('Mermaid render error'))} + ': ' + (err.message || String(err));
         container.appendChild(errorEl);
       }
     }
@@ -1270,12 +1290,23 @@ export class VisualVibePanels {
 
 
   private dropzoneHtml(): string {
+    const dzStrings = {
+      title: vscode.l10n.t('VibeZoo Drop Zone'),
+      dropHere: vscode.l10n.t('Drag & drop any file here'),
+      browseHint: vscode.l10n.t('or click to browse files'),
+      browse: vscode.l10n.t('📂 Browse'),
+      clear: vscode.l10n.t('🗑️ Clear'),
+      uploadingLocal: vscode.l10n.t('Uploading local file...'),
+      uploading: vscode.l10n.t('Uploading...'),
+      uploadedPath: vscode.l10n.t('✅ Uploaded! Path: {0}'),
+      uploadFailed: vscode.l10n.t('❌ Upload failed: {0}'),
+    };
     return `<!DOCTYPE html>
-<html><head>
+<html ${webviewRootAttrs()}><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>VibeZoo Drop Zone</title>
+<title>${escapeHtml(dzStrings.title)}</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #1e1e1e; color: #ccc; font-family: -apple-system, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; flex-direction: column; padding: 20px; }
@@ -1307,21 +1338,27 @@ export class VisualVibePanels {
 <div id="dropzone">
   <div class="icon">📷</div>
   <div class="placeholder">
-    <h2>VibeZoo Drop Zone</h2>
-    <p>Drag & drop any file here</p>
-    <p class="hint">or click to browse files</p>
+    <h2>${escapeHtml(dzStrings.title)}</h2>
+    <p>${escapeHtml(dzStrings.dropHere)}</p>
+    <p class="hint">${escapeHtml(dzStrings.browseHint)}</p>
   </div>
   <img id="preview">
 </div>
 <div class="status" id="status"></div>
 <div class="file-info" id="fileInfo"></div>
 <div class="actions">
-  <button onclick="document.getElementById('fileInput').click()" class="primary">📂 Browse</button>
-  <button onclick="clearDropzone()">🗑️ Clear</button>
+  <button onclick="document.getElementById('fileInput').click()" class="primary">${escapeHtml(dzStrings.browse)}</button>
+  <button onclick="clearDropzone()">${escapeHtml(dzStrings.clear)}</button>
 </div>
 <input type="file" id="fileInput" onchange="handleFiles(this.files)">
+${webviewStringsScript(dzStrings)}
 <script>
   var vscode = typeof acquireVsCodeApi !== 'undefined' ? acquireVsCodeApi() : null;
+
+  // {0} 자리표시자를 런타임 값으로 치환
+  function fmt(template, value) {
+    return String(template).split('{0}').join(value === null || value === undefined ? '' : String(value));
+  }
 
   function handleFiles(files) {
     if (!files || files.length === 0) return;
@@ -1329,7 +1366,7 @@ export class VisualVibePanels {
     
     // VS Code 꼼수: file.path가 존재하면 (로컬 드래그 앤 드롭)
     if (file.path) {
-      setStatus('Uploading local file...', 'info');
+      setStatus(VZ_STRINGS.uploadingLocal, 'info');
       if (vscode) {
         vscode.postMessage({
           type: 'uploadLocalFile',
@@ -1354,7 +1391,7 @@ export class VisualVibePanels {
         img.style.display = 'block';
         document.getElementById('dropzone').classList.add('has-image');
       }
-      setStatus('Uploading...', 'info');
+      setStatus(VZ_STRINGS.uploading, 'info');
       if (vscode) {
         vscode.postMessage({
           type: 'uploadFile',
@@ -1397,7 +1434,7 @@ export class VisualVibePanels {
     if (!msg) return;
     switch (msg.type) {
       case 'uploadComplete':
-        setStatus('✅ Uploaded! Path: ' + msg.path, 'success');
+        setStatus(fmt(VZ_STRINGS.uploadedPath, msg.path), 'success');
         if (msg.fileName) {
           document.getElementById('fileInfo').textContent = msg.fileName + ' (' + formatSize(msg.size) + ')';
         }
@@ -1409,7 +1446,7 @@ export class VisualVibePanels {
         }
         break;
       case 'uploadError':
-        setStatus('❌ Upload failed: ' + msg.error, 'error');
+        setStatus(fmt(VZ_STRINGS.uploadFailed, msg.error), 'error');
         break;
     }
   });
