@@ -14,7 +14,11 @@ const exe = path.resolve(process.argv[2] || 'native/build/vibezoo.exe');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vz-wb-smoke-'));
 const ws = path.join(home, 'ws');
 fs.mkdirSync(ws, { recursive: true });
-const norm = ws.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+// The server hashes its cwd, which Windows reports in long-name form, while
+// os.tmpdir() may carry an 8.3 short-name spelling (C:\Users\RUNNER~1\...) on
+// CI runners — resolve the real path so both sides derive the same key.
+const wsReal = fs.realpathSync.native(ws);
+const norm = wsReal.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 const key = crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 16);
 // 1x1 red PNG
 const pngB64 =

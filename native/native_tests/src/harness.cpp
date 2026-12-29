@@ -122,11 +122,19 @@ int report(const char* suite) {
 // TempDir / env isolation
 // ---------------------------------------------------------------------------
 TempDir::TempDir(std::string_view name) {
-    const std::filesystem::path root = std::filesystem::temp_directory_path();
-    path_ = root / "vibezoo_native_tests" / std::string(name);
     std::error_code ec;
+    std::filesystem::path root = std::filesystem::temp_directory_path(ec);
+    if (ec) root = ".";
+    path_ = root / "vibezoo_native_tests" / std::string(name);
     std::filesystem::remove_all(path_, ec);
+    ec.clear();
     std::filesystem::create_directories(path_, ec);
+    // CI runners expose %TEMP% in 8.3 short-name form (C:\Users\RUNNER~1\...)
+    // while the code under test canonicalizes paths to long names; normalize
+    // the sandbox root so literal path comparisons and workspace-key
+    // derivation agree on every machine.
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(path_, ec);
+    if (!ec && !canon.empty()) path_ = canon;
 }
 
 std::filesystem::path TempDir::sub(std::string_view rel) const {
