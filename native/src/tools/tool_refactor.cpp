@@ -370,6 +370,15 @@ struct Block {
     std::vector<std::string> replacement;
 };
 
+// A Roo-style header separator: three or more '-' and nothing else.
+bool is_dash_separator(const std::string& line) {
+    if (line.size() < 3) return false;
+    for (const char c : line) {
+        if (c != '-') return false;
+    }
+    return true;
+}
+
 std::string prepare_diff(std::string diff) {
     diff = normalize_newlines(std::move(diff));
     if (diff.find('\n') == std::string::npos) {
@@ -396,6 +405,19 @@ std::vector<Block> parse_blocks(const std::string& diff) {
             lines[i].find("SEARCH") != std::string::npos) {
             Block block;
             ++i;
+            // Roo Code-style location header: optional :start_line:N /
+            // :end_line:N lines followed by a ------- separator. The header
+            // locates the block but is not part of the search text; without
+            // stripping it the match scores 0.000000 against the real file.
+            std::size_t probe = i;
+            while (probe < lines.size() &&
+                   (lines[probe].rfind(":start_line:", 0) == 0 ||
+                    lines[probe].rfind(":end_line:", 0) == 0)) {
+                ++probe;
+            }
+            if (probe > i && probe < lines.size() && is_dash_separator(lines[probe])) {
+                i = probe + 1;
+            }
             while (i < lines.size() && lines[i].find("=======") == std::string::npos) {
                 block.search.push_back(lines[i++]);
             }

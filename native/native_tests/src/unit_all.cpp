@@ -754,6 +754,54 @@ void suite_refactor(const std::filesystem::path& root) {
                      "line deleted with its newline: " + vztest::read_text(file));
     }
 
+    // Roo Code-style location header (:start_line:N + -------) must be
+    // stripped from the search text, not matched against the file.
+    {
+        const auto file = dir / "roo_header.txt";
+        vztest::write_text(file, "# myownsettings — Zoo Code Research Pipeline Settings\n");
+        const json args = {{"action", "patch"},
+                           {"target_path", dir.string()},
+                           {"path", file.string()},
+                           {"diff",
+                            "<<<<<<< SEARCH\n:start_line:1\n-------\n"
+                            "# myownsettings — Zoo Code Research Pipeline Settings\n"
+                            "=======\n"
+                            "# myownsettings — Zoo Code Research Pipeline Settings (test)\n"
+                            ">>>>>>> REPLACE"},
+                           {"dry_run", false}};
+        const ToolResult tr = vibezoo::tools::handle_refactor(args, ctx);
+        VZ_CHECK_MSG(!tr.is_error, "roo-header patch applied: " + tr.text.substr(0, 300));
+        VZ_CHECK_MSG(vztest::read_text(file).find("(test)") != std::string::npos,
+                     "roo-header patch rewrote the line: " + vztest::read_text(file));
+        // :start_line: + :end_line: variant.
+        const json args2 = {{"action", "patch"},
+                            {"target_path", dir.string()},
+                            {"path", file.string()},
+                            {"diff",
+                             "<<<<<<< SEARCH\n:start_line:1\n:end_line:1\n-------\n"
+                             "# myownsettings — Zoo Code Research Pipeline Settings (test)\n"
+                             "=======\n"
+                             "# myownsettings — Zoo Code Research Pipeline Settings (done)\n"
+                             ">>>>>>> REPLACE"},
+                            {"dry_run", false}};
+        const ToolResult tr2 = vibezoo::tools::handle_refactor(args2, ctx);
+        VZ_CHECK_MSG(!tr2.is_error, "start+end header patch applied: " + tr2.text.substr(0, 300));
+        VZ_CHECK_MSG(vztest::read_text(file).find("(done)") != std::string::npos,
+                     "start+end header patch rewrote the line: " + vztest::read_text(file));
+        // A ':'-prefixed line NOT followed by a dash separator stays content.
+        const auto file2 = dir / "roo_header2.txt";
+        vztest::write_text(file2, ":start_line:1\ntail\n");
+        const json args3 = {{"action", "patch"},
+                            {"target_path", dir.string()},
+                            {"path", file2.string()},
+                            {"diff",
+                             "<<<<<<< SEARCH\n:start_line:1\ntail\n=======\nhead\n"
+                             ">>>>>>> REPLACE"},
+                            {"dry_run", false}};
+        const ToolResult tr3 = vibezoo::tools::handle_refactor(args3, ctx);
+        VZ_CHECK_MSG(!tr3.is_error, "colon line without separator is content: " + tr3.text.substr(0, 200));
+    }
+
     // Single-line diff with literal \n escapes (no real newlines in payload).
     {
         const auto file = dir / "lit.txt";
