@@ -649,6 +649,15 @@ std::vector<std::filesystem::path> walk_workspace(const std::filesystem::path& r
         std::vector<std::vector<fs::path>> slots(workers);
         std::atomic<std::size_t> cursor{0};
         std::vector<std::thread> threads;
+        struct ThreadJoinGuard {
+            std::vector<std::thread>& threads;
+            ~ThreadJoinGuard() {
+                for (std::thread& thread : threads) {
+                    if (thread.joinable()) thread.join();
+                }
+            }
+        };
+        ThreadJoinGuard join_guard{threads};
         threads.reserve(workers);
         for (std::size_t w = 0; w < workers; ++w) {
             threads.emplace_back([&, w] {
@@ -665,7 +674,9 @@ std::vector<std::filesystem::path> walk_workspace(const std::filesystem::path& r
                 }
             });
         }
-        for (std::thread& thread : threads) thread.join();
+        for (std::thread& thread : threads) {
+            if (thread.joinable()) thread.join();
+        }
         for (std::vector<fs::path>& slot : slots) {
             valid_files.insert(valid_files.end(), std::make_move_iterator(slot.begin()),
                                std::make_move_iterator(slot.end()));

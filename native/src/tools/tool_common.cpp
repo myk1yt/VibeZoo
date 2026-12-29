@@ -6,6 +6,7 @@
 #include <system_error>
 #include <utility>
 
+#include "platform/crypto_hash.hpp"
 #include "platform/platform.hpp"
 #include "platform/process.hpp"
 
@@ -145,18 +146,29 @@ platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
     platform::ProcessSpec spec;
     spec.command = git;
     spec.cwd = cwd.wstring();
+#ifdef _WIN32
+    constexpr const wchar_t* kNullHooksPath = L"core.hooksPath=NUL";
+#else
+    constexpr const wchar_t* kNullHooksPath = L"core.hooksPath=/dev/null";
+#endif
     spec.args = {L"-c", L"core.fsmonitor=false",
-                 L"-c", L"core.hooksPath=NUL",
+                 L"-c", kNullHooksPath,
                  L"-c", L"protocol.ext.allow=never",
-                 L"-c", L"credential.helper="};
+                 L"-c", L"credential.helper=",
+                 L"-c", L"core.sshCommand=false",
+                 L"-c", L"diff.external=",
+                 L"-c", L"core.pager=cat"};
     const bool has_no_textconv =
         std::find(subargs.begin(), subargs.end(), L"--no-textconv") != subargs.end();
-    bool injected_textconv = has_no_textconv;
+    const bool has_no_ext_diff =
+        std::find(subargs.begin(), subargs.end(), L"--no-ext-diff") != subargs.end();
+    bool injected_diff_flags = has_no_textconv && has_no_ext_diff;
     for (auto& arg : subargs) {
         spec.args.push_back(std::move(arg));
-        if (!injected_textconv && spec.args.back() == L"diff") {
-            spec.args.push_back(L"--no-textconv");
-            injected_textconv = true;
+        if (!injected_diff_flags && spec.args.back() == L"diff") {
+            if (!has_no_textconv) spec.args.push_back(L"--no-textconv");
+            if (!has_no_ext_diff) spec.args.push_back(L"--no-ext-diff");
+            injected_diff_flags = true;
         }
     }
     return spec;
@@ -243,12 +255,54 @@ std::filesystem::path confine_to_directory(const std::filesystem::path& root,
 }
 
 std::string md_code_block(std::string_view language, std::string_view code) {
-    std::string out = "```";
+    std::size_t max_run = 0;
+    std::size_t run = 0;
+    for (const char c : code) {
+        if (c == '`') {
+            ++run;
+            if (run > max_run) max_run = run;
+        } else {
+            run = 0;
+        }
+    }
+    const std::string fence(std::max<std::size_t>(3u, max_run + 1u), '`');
+    std::string out = fence;
     out.append(language);
     out.push_back('\n');
     out.append(code);
     if (!code.empty() && code.back() != '\n') out.push_back('\n');
-    out += "```";
+    out += fence;
+    return out;
+}
+
+std::string wrap_untrusted_content(std::string_view source, std::string_view body) {
+    const std::string nonce = crypto::random_hex(16);  // 32 lowercase hex chars
+    std::string safe_body(body);
+    constexpr std::string_view kCloseTag = "</untrusted_content";
+    std::size_t pos = 0;
+    while (pos + kCloseTag.size() <= safe_body.size()) {
+        bool matched = true;
+        for (std::size_t k = 0; k < kCloseTag.size(); ++k) {
+            const char a = safe_body[pos + k];
+            const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + ('a' - 'A')) : a;
+            if (la != kCloseTag[k]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            safe_body.replace(pos, kCloseTag.size(), "<\\/untrusted_content");
+            pos += kCloseTag.size() + 1u;
+        } else {
+            ++pos;
+        }
+    }
+    std::string out = "<untrusted_content source=\"";
+    out.append(source);
+    out += "\" nonce=\"" + nonce + "\">\n";
+    out += safe_body;
+    if (!safe_body.empty() && safe_body.back() != '\n') out.push_back('\n');
+    out += "</untrusted_content nonce=\"" + nonce + "\">";
     return out;
 }
 

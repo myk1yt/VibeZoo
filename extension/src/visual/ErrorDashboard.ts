@@ -4,18 +4,16 @@
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 import * as crypto from 'crypto';
 import { readJsonSafeSync } from '../platform/AtomicFs';
+import { vibezooErrorsRegistryPath } from '../platform/VscodePaths';
 
 /**
- * registry.json 경로 해석 단일 규칙 (native `ErrorRegistry::registry_path()`과 동일).
- * `VIBEZOO_HOME`이 설정되면 그 밑의 `.vibezoo-errors`, 아니면 홈 디렉토리 밑.
+ * Canonical registry.json path resolution (matches native `ErrorRegistry::registry_path()`):
+ * `<vibezooHome>/.vibezoo-errors/registry.json`.
  */
 export function resolveRegistryPath(): string {
-  const baseDir = process.env.VIBEZOO_HOME?.trim() || os.homedir();
-  return path.join(baseDir, '.vibezoo-errors', 'registry.json');
+  return vibezooErrorsRegistryPath();
 }
 
 /**

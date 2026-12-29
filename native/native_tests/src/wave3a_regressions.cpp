@@ -1102,7 +1102,10 @@ void test_web_transport_hardening() {
         req.headers = {{"Authorization", "Bearer secret-token"},
                        {"Cookie", "sid=abc"},
                        {"x-api-key", "key-123"},
-                       {"X-Keep", "yes"}};
+                       {"X-Subscription-Token", "sub-secret"},
+                       {"Ocp-Apim-Subscription-Key", "apim-secret"},
+                       {"X-Keep", "yes"},
+                       {"Accept-Language", "ko-KR"}};
         const HttpResponse resp = http_request(req, options);
         origin.finish();
         target.finish();
@@ -1117,8 +1120,14 @@ void test_web_transport_hardening() {
                      "Cookie stripped on cross-origin redirect");
         VZ_CHECK_MSG(target_lower.find("x-api-key") == std::string::npos,
                      "x-api-key stripped on cross-origin redirect");
-        VZ_CHECK_MSG(target_lower.find("x-keep: yes") != std::string::npos,
-                     "non-sensitive header kept on cross-origin redirect");
+        VZ_CHECK_MSG(target_lower.find("x-subscription-token") == std::string::npos,
+                     "X-Subscription-Token stripped on cross-origin redirect");
+        VZ_CHECK_MSG(target_lower.find("ocp-apim-subscription-key") == std::string::npos,
+                     "Ocp-Apim-Subscription-Key stripped on cross-origin redirect");
+        VZ_CHECK_MSG(target_lower.find("x-keep:") == std::string::npos,
+                     "non-allowlisted custom header stripped on cross-origin redirect (FUP-026)");
+        VZ_CHECK_MSG(target_lower.find("accept-language: ko-kr") != std::string::npos,
+                     "allowlisted header Accept-Language kept on cross-origin redirect (FUP-026)");
 
         // Same-origin redirect keeps the credential header across both hops.
         MockHttpServer same;

@@ -69,6 +69,17 @@ bool is_ipv6_denied(const std::uint8_t ip[16]);
 // default-deny private/loopback/link-local IP filter over every result.
 UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local_network = false);
 
+// True when a proxy transport is configured (via VIBEZOO_WEB_PROXY or options.use_proxy).
+bool proxy_transport_active(const HttpClientOptions& options);
+
+// True when the given URL will actually be routed through a proxy (for
+// VIBEZOO_WEB_PROXY=auto, checks system proxy / PAC and returns false on DIRECT).
+bool proxy_applies_to_url(std::string_view url, const HttpClientOptions& options);
+
+// Validates a URL for an upcoming request, skipping local DNS lookup only when
+// the target URL actually routes through a proxy.
+UrlValidation validate_url_for_request(std::string_view url, const HttpClientOptions& options);
+
 // Validates the initial URL and every manual redirect hop, up to max_redirects.
 HttpResponse http_request(const HttpRequest& request, const HttpClientOptions& options);
 HttpResponse http_get(std::string_view url, const HttpClientOptions& options = {});

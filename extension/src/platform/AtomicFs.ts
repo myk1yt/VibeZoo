@@ -1,6 +1,7 @@
 // VibeZoo: Cross-platform atomic JSON file writes.
 // Sibling temp file + rename with OneDrive-aware backoff (§8.2 contract).
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -9,11 +10,9 @@ const BACKOFF_MS = [20, 40, 80, 160, 320];
 
 const RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-let seq = 0;
-
-function tempPathFor(target: string): string {
-  seq += 1;
-  return `${target}.tmp.${process.pid}.${seq}`;
+/** Generate an unpredictable sibling temp path to prevent symlink pre-creation (TOCTOU). */
+export function tempPathFor(target: string): string {
+  return `${target}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`;
 }
 
 function isRetryable(err: NodeJS.ErrnoException): boolean {
@@ -57,20 +56,20 @@ async function renameWithBackoff(tempPath: string, target: string): Promise<void
 function writeTempSync(target: string, text: string): string {
   const tempPath = tempPathFor(target);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(tempPath, text, 'utf-8');
+  fs.writeFileSync(tempPath, text, { encoding: 'utf-8', flag: 'wx' });
   return tempPath;
 }
 
 async function writeTemp(target: string, text: string): Promise<string> {
   const tempPath = tempPathFor(target);
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
-  await fs.promises.writeFile(tempPath, text, 'utf-8');
+  await fs.promises.writeFile(tempPath, text, { encoding: 'utf-8', flag: 'wx' });
   return tempPath;
 }
 
 /**
- * Atomic JSON write (sync). Serializes `data`, writes to a sibling
- * `.tmp.<pid>.<seq>` file, then renames over the target.
+ * Atomic JSON write (sync). Serializes `data`, writes exclusively (`wx`) to a
+ * sibling `.tmp.<pid>.<rand>` file, then renames over the target.
  */
 export function writeJsonAtomicSync(target: string, data: unknown): void {
   const text = JSON.stringify(data, null, 2);

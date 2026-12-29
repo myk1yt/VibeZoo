@@ -233,10 +233,15 @@ std::filesystem::path resolve_inspect_path(const std::string& raw, const mcp::Se
     if (raw.size() >= 2 && raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\')) {
         candidate = platform::home_dir() / platform::path_from_utf8(raw.substr(2));
     }
-    // Resolve the workspace boundary BEFORE joining relative candidates: the
-    // workspace root can differ from the process cwd (VIBEZOO_WORKSPACE_ROOT).
+    // Resolve the workspace boundary BEFORE joining relative candidates: when
+    // VIBEZOO_WORKSPACE_ROOT is set, avoid passing ctx.workspace_root (which may
+    // be an external cwd) as a target_path hint.
+    const std::optional<std::string> env_ws = platform::getenv_utf8("VIBEZOO_WORKSPACE_ROOT");
     const std::optional<std::string> ws_hint =
-        ctx.workspace_root.empty() ? std::nullopt : std::optional<std::string>(ctx.workspace_root);
+        (env_ws && !env_ws->empty())
+            ? std::optional<std::string>(std::nullopt)
+            : (ctx.workspace_root.empty() ? std::nullopt
+                                          : std::optional<std::string>(ctx.workspace_root));
     const std::filesystem::path workspace = resolve_workspace_root(ws_hint);
     if (candidate.is_relative()) candidate = workspace / candidate;
     const std::vector<std::filesystem::path> roots = {
@@ -434,10 +439,12 @@ mcp::ToolResult analyze_image(const std::filesystem::path& path, const std::stri
             if (arg_bool(args, "include_image", true)) {
                 const std::string encoded =
                     crypto::base64_encode(bytes->data(), bytes->size());
-                if (encoded.size() + 1024 <= mcp::kMaxResponseBytes) {
+                if (msg.size() + encoded.size() + 1024 <= mcp::kMaxResponseBytes) {
+                    msg += "\n- Note: SSA/OCR unavailable for WebP; attached inline original WebP\n";
                     msg += format_str(
-                        "\n- Inline image: attached original WebP (%zu bytes, image/webp)\n",
+                        "- Inline image: attached original WebP (%zu bytes, image/webp)\n",
                         bytes->size());
+                    result.is_error = false;
                     result.image_base64 = encoded;
                     result.image_mime = "image/webp";
                 } else {
@@ -485,7 +492,9 @@ mcp::ToolResult analyze_image(const std::filesystem::path& path, const std::stri
                 md += "- Engine: tesseract\n";
                 md += "- Language: " + ocr.language + "\n";
                 md += format_str("- Words: %d\n- Lines: %d\n\n", ocr.word_count, ocr.line_count);
-                md += md_code_block("text", truncate_utf8(ocr.text, 4000)) + "\n";
+                md += wrap_untrusted_content(
+                          "ocr", md_code_block("text", truncate_utf8(ocr.text, 4000))) +
+                      "\n";
             } else if (ocr.ok) {
                 md += "- No text detected in image.\n";
             } else {
@@ -582,7 +591,9 @@ mcp::ToolResult analyze_file(const json& args, mcp::ServerContext& ctx) {
         if (doc.text.empty()) {
             md += "- No text content found in word/document.xml\n";
         } else {
-            md += md_code_block("text", truncate_to_tokens(doc.text, 6000)) + "\n";
+            md += wrap_untrusted_content(
+                      "docx", md_code_block("text", truncate_to_tokens(doc.text, 6000))) +
+                  "\n";
         }
         return text_result(md);
     }
@@ -599,7 +610,10 @@ mcp::ToolResult analyze_file(const json& args, mcp::ServerContext& ctx) {
         if (doc.text.empty()) {
             md += "- No extractable text (scanned PDF or empty document)\n";
         } else {
-            md += "\n" + md_code_block("text", truncate_to_tokens(doc.text, 6000)) + "\n";
+            md += "\n" +
+                  wrap_untrusted_content(
+                      "pdf", md_code_block("text", truncate_to_tokens(doc.text, 6000))) +
+                  "\n";
         }
         return text_result(md);
     }
@@ -618,7 +632,9 @@ mcp::ToolResult analyze_file(const json& args, mcp::ServerContext& ctx) {
         const std::string lang = ext.empty() ? std::string() : ext.substr(1);
         md += "- Encoding: " + decoded.encoding + "\n";
         md += format_str("- Tokens (est.): %zu\n\n", estimate_tokens(decoded.text));
-        md += md_code_block(lang, truncate_to_tokens(decoded.text, 4000)) + "\n";
+        md += wrap_untrusted_content(
+                  "file_text", md_code_block(lang, truncate_to_tokens(decoded.text, 4000))) +
+              "\n";
         return text_result(md);
     }
     const auto bytes = platform::read_file_bytes(path, 4096);

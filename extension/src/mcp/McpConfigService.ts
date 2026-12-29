@@ -6,10 +6,9 @@
 //   모든 최상위 키/타 서버/사용자 alwaysAllow(비-retired) 보존, command는 실제 해석된 바이너리 경로
 
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { readJsonSafeSync, writeJsonAtomicSync } from '../platform/AtomicFs';
-import { getGlobalMcpSettingsPath } from '../platform/VscodePaths';
+import { getGlobalMcpSettingsPath, vibezooHome } from '../platform/VscodePaths';
 import type { McpSettings, StdioMcpServerDefinition } from '../types';
 
 /** Canonical 6 vz_* 도구 (SelfCheck 검증 목록, §7.3) */
@@ -58,11 +57,34 @@ const RETIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'find_bugs', 'list_subagents', 'use_subagent',
 ]);
 
+const VZ_CANONICAL_SET: ReadonlySet<string> = new Set(VZ_CANONICAL_TOOLS);
+
+/**
+ * Detect whether `existing` is exactly the pre-Wave1 default 6-tool set
+ * (order-independent). Such legacy defaults are downgraded to least-privilege
+ * `["vz_code_graph"]`, whereas custom user subsets are preserved.
+ */
+function isExactPreWave1AlwaysAllow(existing: unknown): boolean {
+  if (!Array.isArray(existing) || existing.length !== VZ_CANONICAL_TOOLS.length) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of existing) {
+    if (typeof item !== 'string') return false;
+    const tool = item.trim();
+    if (!tool || !VZ_CANONICAL_SET.has(tool) || seen.has(tool)) return false;
+    seen.add(tool);
+  }
+  return seen.size === VZ_CANONICAL_TOOLS.length;
+}
+
 /**
  * alwaysAllow 병합: 신규 기본값을 먼저 두고 기존 사용자 항목 중 비-retired 항목을 보존한다.
+ * 기존 값이 정확히 pre-Wave1 기본 6종 세트면 최소 권한 기본값으로 다운그레이드한다.
  * vz_code_graph는 항상 포함된다.
  */
 export function mergeAlwaysAllow(existing: unknown, base: readonly string[] = VZ_DEFAULT_ALWAYS_ALLOW): string[] {
+  const effectiveExisting = isExactPreWave1AlwaysAllow(existing) ? [] : existing;
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (name: unknown) => {
@@ -73,8 +95,8 @@ export function mergeAlwaysAllow(existing: unknown, base: readonly string[] = VZ
     out.push(tool);
   };
   for (const name of base) push(name);
-  if (Array.isArray(existing)) {
-    for (const name of existing) push(name);
+  if (Array.isArray(effectiveExisting)) {
+    for (const name of effectiveExisting) push(name);
   }
   if (!seen.has('vz_code_graph')) {
     out.unshift('vz_code_graph');
@@ -357,13 +379,24 @@ export class McpConfigService {
    * FIX-070: command는 NativeBinaryManager.getBinaryPath()로 해석된 실제 경로를 사용한다.
    */
   private buildDefaultDefinition(): StdioMcpServerDefinition {
-    const home = process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo');
+    const home = vibezooHome();
     const exeName = process.platform === 'win32' ? 'vibezoo.exe' : 'vibezoo';
     let command = path.join(home, 'bin', exeName);
     try {
       const resolved = binaryPathResolver?.();
-      if (typeof resolved === 'string' && resolved.trim().length > 0) {
-        command = resolved;
+      if (typeof resolved === 'string') {
+        const trimmed = resolved.trim();
+        if (
+          trimmed.length > 0 &&
+          !trimmed.includes('\0') &&
+          path.isAbsolute(trimmed) &&
+          !trimmed.startsWith('\\\\') &&
+          !trimmed.startsWith('//')
+        ) {
+          command = trimmed;
+        } else if (trimmed.length > 0) {
+          console.warn(`[McpConfigService] Ignoring unsafe resolved binary path: ${trimmed}`);
+        }
       }
     } catch {
       // 리졸버 실패 시 기본 경로 사용

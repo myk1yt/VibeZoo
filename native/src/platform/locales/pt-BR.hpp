@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsPtBR[] = {
     {"serve-stdio", "Executa o servidor MCP stdio (o Zoo Code se conecta aqui)"},
     {"install", "Instala ou atualiza o binário, a entrada MCP do Zoo Code e os modos personalizados"},
     {"uninstall", "Remove a entrada MCP do vibezoo e os modos personalizados do VibeZoo"},
-    {"doctor", "Verificação de integridade somente leitura (8 verificações; --json, --workspace <dir>)"},
+    {"doctor", "Verificação de integridade somente leitura (9 verificações; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Lista as 6 ferramentas MCP vz_* (--json)"},
     {"config default", "Imprime o config.json padrão embutido"},
     {"config validate", "Valida %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsPtBR[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsPtBR[] = {
-    {"--tools <target>", "Deve ser zoo-code (obrigatório)"},
+    {"--tools <target>",
+     "Destino(s): all|zoo-code|antigravity|claude-code|cursor|cline (obrigatório)"},
     {"--zoo-settings <path>",
      "Caminho explícito do mcp_settings.json do Zoo Code (ou seu diretório)"},
     {"--json", "Imprime o relatório JSON legível por máquina"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsPtBR[] = {
     {"--json", "Imprime o relatório JSON legível por máquina"},
     {"--workspace <dir>",
      "Diretório do workspace a inspecionar (padrão: diretório atual)"},
+    {"--zoo-settings <path>",
+     "Caminho explícito do mcp_settings.json do Zoo Code (ou seu diretório)"},
     {"-h, --help", "Mostra esta ajuda"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesPtBR[] = {
     {
         /* command */ "doctor",
         /* usage */ "Uso: vibezoo doctor [flags]",
-        /* summary */ "Verificação de integridade somente leitura: executa 8 verificações e reporta\n"
+        /* summary */ "Verificação de integridade somente leitura: executa 9 verificações e reporta\n"
                       "healthy|degraded|critical. Nunca grava em disco.",
         /* rows_label */ "Opções",
         /* rows */ kDoctorFlagsPtBR,

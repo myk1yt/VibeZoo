@@ -1,5 +1,5 @@
 // VibeZoo: Tree View Providers
-// Native 상태, YOLO History, Session Resume 트리 뷰 제공
+// Provides the VibeZoo Native status and tool tree view.
 // Active Subagents → Native 상태 뷰로 전환 (§8.1C):
 //   - HTTP /health 대신 nativeBinaryManager.runDoctor() (30s TTL)
 //   - HTTP /tools/list_subagents 대신 nativeBinaryManager.listTools()

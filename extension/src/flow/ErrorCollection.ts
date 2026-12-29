@@ -9,12 +9,10 @@
 // - vibezoo.errorCollection.notifyOnCritical 설정 연동
 
 import * as vscode from 'vscode';
-import * as path from 'path';
-import * as os from 'os';
 import { readJsonSafeSync, writeJsonAtomicSync } from '../platform/AtomicFs';
+import { vibezooErrorsRegistryPath } from '../platform/VscodePaths';
 import { StatusBarManager, NotificationThrottle } from '../ui/StatusBarManager';
 
-const REGISTRY_PATH = path.join(os.homedir(), '.vibezoo-errors', 'registry.json');
 const POLL_INTERVAL_MS = 5000; // 5초마다 registry.json 확인
 
 /**
@@ -111,7 +109,7 @@ export function markErrorsAsSeen(maxTimestamp?: number, criticalCount?: number):
  */
 export function resetErrorRegistry(statusBar?: StatusBarManager): void {
   try {
-    writeJsonAtomicSync(REGISTRY_PATH, []);
+    writeJsonAtomicSync(vibezooErrorsRegistryPath(), []);
     _lastCriticalCount = 0;
     _lastSeenTimestamp = 0;
     if (_extensionContext) {
@@ -134,7 +132,7 @@ export function resetErrorRegistry(statusBar?: StatusBarManager): void {
  */
 function pollRegistry(statusBar: StatusBarManager): void {
   try {
-    const errors = readJsonSafeSync<any[]>(REGISTRY_PATH);
+    const errors = readJsonSafeSync<any[]>(vibezooErrorsRegistryPath());
     if (!Array.isArray(errors) || errors.length === 0) {
       statusBar.setErrorCount(0, 0);
       return;

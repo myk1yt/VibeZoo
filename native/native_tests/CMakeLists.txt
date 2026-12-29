@@ -26,7 +26,7 @@ target_link_libraries(vibezoo_lib PUBLIC
   vibezoo_miniz)
 if(WIN32)
   target_link_libraries(vibezoo_lib PUBLIC
-    winhttp ws2_32 advapi32 shell32 gdi32 user32 crypt32)
+    winhttp ws2_32 advapi32 shell32 gdi32 user32 crypt32 bcrypt)
 elseif(APPLE)
   find_library(_vz_curl_lib curl REQUIRED)
   target_link_libraries(vibezoo_lib PUBLIC ${_vz_curl_lib}
@@ -87,7 +87,7 @@ set(_vz_test_names
   tier0_selftest tier1_functional tier2_boundaries tier3_cross tier4_stress wave3a_regressions
   unit_platform unit_error_registry unit_ast unit_code_graph unit_refactor
   unit_audit unit_whiteboard unit_ssa unit_html_markdown unit_http_ssrf
-  unit_installer unit_doctor)
+  unit_installer unit_doctor unit_doc_extractor)
 
 set(_vz_tier_exes
   tier0_selftest tier1_functional tier2_boundaries tier3_cross tier4_stress wave3a_regressions)
@@ -98,7 +98,7 @@ endforeach()
 
 set(_vz_unit_suites
   platform error_registry ast code_graph refactor audit whiteboard ssa
-  html_markdown http_ssrf installer doctor)
+  html_markdown http_ssrf installer doctor doc_extractor)
 foreach(_vz_s IN LISTS _vz_unit_suites)
   add_test(NAME unit_${_vz_s} COMMAND unit_all ${_vz_s})
 endforeach()
@@ -109,3 +109,19 @@ foreach(_vz_name IN LISTS _vz_test_names)
     ENVIRONMENT "VIBEZOO_HOME=${_vz_home}"
     TIMEOUT 180)
 endforeach()
+
+find_program(VIBEZOO_NODE_EXE node)
+if(VIBEZOO_NODE_EXE)
+  add_test(NAME gate3_stdio
+    COMMAND "${VIBEZOO_NODE_EXE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gate3_stdio.js"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/..")
+  add_test(NAME smoke_whiteboard_file
+    COMMAND "${VIBEZOO_NODE_EXE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/smoke_whiteboard_file.js"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/..")
+  foreach(_vz_nt IN ITEMS gate3_stdio smoke_whiteboard_file)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_BINARY_DIR}/test_home/${_vz_nt}" _vz_home)
+    set_tests_properties(${_vz_nt} PROPERTIES
+      ENVIRONMENT "VIBEZOO_HOME=${_vz_home}"
+      TIMEOUT 60)
+  endforeach()
+endif()

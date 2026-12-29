@@ -181,7 +181,7 @@ Example: `{id: S1, intent: FIND_PRIMARY_SOURCE, tool: vz_web, query: "exact titl
 
 ### vibezoo `vz_web` Usage
 
-- Unified search/fetch tool. Legacy `web_search` / `fetch_page` names are accepted during vibezoo's transition.
+- Unified search/fetch tool (`vz_web` only; retired `web_search` / `fetch_page` names are not accepted).
 - Search: `vz_web(action: "search", query: ..., engine: "auto"|"exa"|"ddg", max_results: 10)`
 - Fetch: `vz_web(action: "fetch", url: ..., max_length: 50000)`
 - `engine` is vibezoo's own internal routing (not an added Exa MCP server).

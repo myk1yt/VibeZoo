@@ -511,8 +511,7 @@ export class SelfChecker {
         }
 
         case 'MCP Configuration': {
-          await this.autoConfigureMCP();
-          return true;
+          return await this.autoConfigureMCP();
         }
 
         case 'Yocto Backup Directory': {
@@ -530,8 +529,8 @@ export class SelfChecker {
     }
   }
 
-  /** MCP 설정 자동 복구 — McpConfigService 위임 */
-  private async autoConfigureMCP(): Promise<void> {
+  /** MCP 설정 자동 복구 — McpConfigService 위임. 성공 시 true, 실패 시 false. */
+  private async autoConfigureMCP(): Promise<boolean> {
     try {
       const folders = vscode.workspace.workspaceFolders;
       const service = new McpConfigService();
@@ -549,8 +548,10 @@ export class SelfChecker {
       }
 
       console.log('[SelfCheck:Recovery] ✅ MCP 설정 복구 완료 (McpConfigService)');
+      return true;
     } catch (err: any) {
       console.error(`[SelfCheck:Recovery] MCP 설정 복구 실패: ${err.message}`);
+      return false;
     }
   }
 

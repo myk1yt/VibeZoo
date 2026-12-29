@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsTr[] = {
     {"serve-stdio", "MCP stdio sunucusunu çalıştır (Zoo Code buraya bağlanır)"},
     {"install", "İkili dosyayı, Zoo Code MCP girdisini, özel modları kur veya yükselt"},
     {"uninstall", "vibezoo MCP girdisini ve VibeZoo özel modlarını kaldır"},
-    {"doctor", "Salt okunur sağlık kontrolü (8 kontrol; --json, --workspace <dir>)"},
+    {"doctor", "Salt okunur sağlık kontrolü (9 kontrol; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "6 vz_* MCP aracını listele (--json)"},
     {"config default", "Yerleşik varsayılan config.json dosyasını yazdır"},
     {"config validate", "%VIBEZOO_HOME%\\config.json dosyasını doğrula"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsTr[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsTr[] = {
-    {"--tools <target>", "zoo-code olmalı (zorunlu)"},
+    {"--tools <target>",
+     "Hedef(ler): all|zoo-code|antigravity|claude-code|cursor|cline (zorunlu)"},
     {"--zoo-settings <path>",
      "Zoo Code mcp_settings.json dosyasının açık yolu (veya dizini)"},
     {"--json", "Makine okunabilir JSON raporunu yazdır"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsTr[] = {
     {"--json", "Makine okunabilir JSON raporunu yazdır"},
     {"--workspace <dir>",
      "İncelenecek çalışma alanı dizini (varsayılan: geçerli dizin)"},
+    {"--zoo-settings <path>",
+     "Zoo Code mcp_settings.json dosyasının açık yolu (veya dizini)"},
     {"-h, --help", "Bu yardımı göster"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesTr[] = {
     {
         /* command */ "doctor",
         /* usage */ "Kullanım: vibezoo doctor [flags]",
-        /* summary */ "Salt okunur sağlık kontrolü: 8 kontrol çalıştırır ve "
+        /* summary */ "Salt okunur sağlık kontrolü: 9 kontrol çalıştırır ve "
                       "healthy|degraded|critical\nbildirir. Diske asla yazmaz.",
         /* rows_label */ "Bayraklar",
         /* rows */ kDoctorFlagsTr,

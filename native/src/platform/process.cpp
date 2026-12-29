@@ -357,6 +357,11 @@ std::wstring resolve_executable(const std::wstring& name) {
     if (name.empty()) return {};
     // Already absolute (callers pass a known absolute path): keep as-is.
     if (is_absolute_path(name)) return name;
+    // Reject relative path separators (e.g. "..\evil.exe", "sub/tool") so
+    // they can never be appended to PATH directories.
+    if (name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) {
+        return {};
+    }
 
     std::wstring file_name = name;
     if (file_name.find(L'.') == std::wstring::npos) file_name += L".exe";
@@ -642,11 +647,12 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
     thread_handle.reset();
 
     ProcessResult result;
-    // The stdin write end is owned by the writer thread once it starts: the
-    // thread closes it as soon as the payload is flushed (so a child reading
-    // stdin to EOF sees EOF immediately). The atomic slot lets the main thread
-    // force-close it exactly once if that thread is stuck in WriteFile.
-    auto stdin_write_slot = std::make_shared<std::atomic<HANDLE>>(nullptr);
+    // The stdin write end is owned exclusively by the writer thread once it
+    // starts: the thread closes it immediately after flushing the payload (so
+    // a child reading stdin to EOF sees EOF promptly) or upon cancellation.
+    // The main thread never closes that HANDLE while stdin_writer is running,
+    // avoiding Win32 handle-reuse use-after-close races.
+    auto cancel_stdin = std::make_shared<std::atomic<bool>>(false);
     ThreadGuard out_reader;
     ThreadGuard err_reader;
     ThreadGuard stdin_writer;
@@ -656,12 +662,13 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
         err_reader.start(drain_thread, err_pipe.read.get(), spec.max_output_bytes,
                          std::ref(result.stderr_text));
         if (spec.stdin_data.has_value()) {
-            const std::string data = *spec.stdin_data;
-            const HANDLE write_end = stdin_write.release();
-            stdin_write_slot->store(write_end);
-            stdin_writer.start([write_end, slot = stdin_write_slot, data] {
+            std::string data = *spec.stdin_data;
+            const HANDLE write_end = stdin_write.get();
+            stdin_writer.start([write_end, cancel = cancel_stdin,
+                                data = std::move(data)] {
                 std::size_t written = 0;
-                while (written < data.size()) {
+                while (written < data.size() &&
+                       !cancel->load(std::memory_order_relaxed)) {
                     const std::size_t remaining = data.size() - written;
                     const DWORD want =
                         static_cast<DWORD>(std::min<std::size_t>(remaining, 64 * 1024));
@@ -672,22 +679,26 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
                     }
                     written += chunk;
                 }
-                HANDLE expected = write_end;
-                if (slot->compare_exchange_strong(expected, static_cast<HANDLE>(nullptr))) {
-                    ::CloseHandle(write_end);
-                }
+                ::CloseHandle(write_end);
             });
+            // Transfer ownership only after thread creation succeeded.
+            (void)stdin_write.release();
         }
     } catch (...) {
+        // Terminate the child tree first so blocked pipe I/O completes with
+        // EOF / ERROR_BROKEN_PIPE, then cancel and join ALL worker threads
+        // BEFORE closing any pipe HANDLE.
+        ::TerminateJobObject(job.get(), 1);
+        cancel_stdin->store(true, std::memory_order_relaxed);
         out_reader.cancel_synchronous();
         err_reader.cancel_synchronous();
         stdin_writer.cancel_synchronous();
-        out_pipe.read.reset();
-        err_pipe.read.reset();
-        if (HANDLE h = stdin_write_slot->exchange(nullptr)) ::CloseHandle(h);
         out_reader.join();
         err_reader.join();
         stdin_writer.join();
+        out_pipe.read.reset();
+        err_pipe.read.reset();
+        stdin_write.reset();  // no-op if stdin_writer took ownership
         throw;
     }
 
@@ -716,24 +727,25 @@ ProcessResult ProcessRunner::run(const ProcessSpec& spec) {
     err_pipe.read.reset();
 
     // stdin_writer can be blocked in WriteFile on a full pipe whose read end a
-    // lingering grandchild still owns. CancelSynchronousIo aborts that write;
-    // if it somehow survives, closing the parent write end forces the loop
-    // out. Either way join() is bounded.
+    // lingering grandchild still owns. Set cancel_stdin + CancelSynchronousIo;
+    // if it still survives, terminate the job to close the child read end so
+    // WriteFile fails with ERROR_BROKEN_PIPE. Never close write_end from the
+    // main thread while stdin_writer is still alive.
     if (stdin_writer.joinable()) {
         if (::WaitForSingleObject(stdin_writer.native_handle(), 250) != WAIT_OBJECT_0) {
+            cancel_stdin->store(true, std::memory_order_relaxed);
             const HANDLE th = stdin_writer.native_handle();
             for (int attempt = 0; attempt < 20; ++attempt) {
                 if (::WaitForSingleObject(th, 0) == WAIT_OBJECT_0) break;
                 ::CancelSynchronousIo(th);
-                if (attempt == 4) {  // last resort: close the parent write end
-                    if (HANDLE h = stdin_write_slot->exchange(nullptr)) ::CloseHandle(h);
+                if (attempt == 4) {
+                    ::TerminateJobObject(job.get(), 1);
                 }
                 ::WaitForSingleObject(th, 50);
             }
         }
         stdin_writer.join();
     }
-    if (HANDLE h = stdin_write_slot->exchange(nullptr)) ::CloseHandle(h);
     stdin_write.reset();  // no-op when the writer took ownership
 
     DWORD code = 0;

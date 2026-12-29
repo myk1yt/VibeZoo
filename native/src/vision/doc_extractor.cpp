@@ -261,23 +261,23 @@ std::string extract_word_xml_text(std::string_view xml, DocxStats& stats) {
                     }
                 }
             } else if (tag == "w:tbl") {
-                if (!closing) {
+                if (!closing && !self_closing) {
                     ++tbl_depth;
                     if (tbl_depth == 1) {
                         ++stats.tables;
                         emit_char('\n');
                     }
-                } else if (tbl_depth > 0) {
+                } else if (closing && tbl_depth > 0) {
                     if (tbl_depth == 1) emit_char('\n');
                     --tbl_depth;
                 }
             } else if (tag == "w:tr") {
                 if (tbl_depth == 1) {
-                    if (!closing) {
+                    if (!closing && !self_closing) {
                         in_row = true;
                         in_cell = false;
                         row_buf.clear();
-                    } else if (in_row) {
+                    } else if (closing && in_row) {
                         in_cell = false;
                         out += row_buf;
                         out += "|\n";
@@ -380,11 +380,19 @@ bool looks_like_cp949(const std::uint8_t* data, std::size_t size, bool& has_hang
         if (b <= 0xA0) {
             valid_trail = (t >= 0x41 && t <= 0x5A) || (t >= 0x61 && t <= 0x7A) ||
                           (t >= 0x81 && t <= 0xFE);
+            if (valid_trail) has_hangul = true;  // UHC 0x81..0xA0 extended Hangul
+        } else if (b <= 0xC6) {
+            valid_trail = (t >= 0x41 && t <= 0x5A) || (t >= 0x61 && t <= 0x7A) ||
+                          (t >= 0x81 && t <= 0xFE);
+            if (b == 0xC6 && t > 0x52 && t < 0xA1) valid_trail = false;
+            if (valid_trail && ((t < 0xA1) || (b >= 0xB0 && b <= 0xC8 && t >= 0xA1))) {
+                has_hangul = true;
+            }
         } else {
             valid_trail = t >= 0xA1 && t <= 0xFE;
+            if (valid_trail && b >= 0xB0 && b <= 0xC8) has_hangul = true;
         }
         if (!valid_trail) return false;
-        if (b >= 0xB0 && b <= 0xC8 && t >= 0xA1 && t <= 0xFE) has_hangul = true;
         i += 2;
     }
     return true;
@@ -535,6 +543,23 @@ TextDecodeResult decode_text_raw(const std::uint8_t* data, std::size_t size) {
     }
     if (size >= 2 && data[0] == 0xFE && data[1] == 0xFF) {
         return decode_utf16(data + 2, size - 2, true);
+    }
+    // BOM-less UTF-16: ASCII characters concentrate NUL bytes on one parity
+    // (odd for LE, even for BE). Check before is_valid_utf8(), which otherwise
+    // accepts NUL bytes as valid ASCII.
+    if (size >= 4 && (size & 1u) == 0) {
+        const std::size_t sample = std::min<std::size_t>(size, 4096);
+        std::size_t nul_even = 0;
+        std::size_t nul_odd = 0;
+        for (std::size_t i = 0; i < sample; ++i) {
+            if (data[i] != 0) continue;
+            if ((i & 1u) == 0) ++nul_even;
+            else ++nul_odd;
+        }
+        if (nul_even + nul_odd >= 4) {
+            if (nul_even == 0 && nul_odd > 0) return decode_utf16(data, size, false);
+            if (nul_odd == 0 && nul_even > 0) return decode_utf16(data, size, true);
+        }
     }
     if (is_valid_utf8(data, size)) {
         result.text.assign(reinterpret_cast<const char*>(data), size);

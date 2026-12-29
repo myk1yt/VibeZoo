@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsFr[] = {
     {"serve-stdio", "Lance le serveur MCP stdio (Zoo Code s'y connecte)"},
     {"install", "Installe ou met à jour le binaire, l'entrée MCP Zoo Code et les modes personnalisés"},
     {"uninstall", "Supprime l'entrée MCP vibezoo et les modes personnalisés VibeZoo"},
-    {"doctor", "Diagnostic en lecture seule (8 vérifications ; --json, --workspace <dir>)"},
+    {"doctor", "Diagnostic en lecture seule (9 vérifications ; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Liste les 6 outils MCP vz_* (--json)"},
     {"config default", "Affiche le config.json par défaut intégré"},
     {"config validate", "Valide %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsFr[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsFr[] = {
-    {"--tools <target>", "Doit être zoo-code (obligatoire)"},
+    {"--tools <target>",
+     "Cible(s) : all|zoo-code|antigravity|claude-code|cursor|cline (obligatoire)"},
     {"--zoo-settings <path>",
      "Chemin explicite du mcp_settings.json de Zoo Code (ou son répertoire)"},
     {"--json", "Affiche le rapport JSON lisible par machine"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsFr[] = {
     {"--json", "Affiche le rapport JSON lisible par machine"},
     {"--workspace <dir>",
      "Répertoire du workspace à inspecter (par défaut : répertoire courant)"},
+    {"--zoo-settings <path>",
+     "Chemin explicite du mcp_settings.json de Zoo Code (ou son répertoire)"},
     {"-h, --help", "Affiche cette aide"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesFr[] = {
     {
         /* command */ "doctor",
         /* usage */ "Utilisation : vibezoo doctor [flags]",
-        /* summary */ "Diagnostic en lecture seule : exécute 8 vérifications et rapporte\n"
+        /* summary */ "Diagnostic en lecture seule : exécute 9 vérifications et rapporte\n"
                       "healthy|degraded|critical. N'écrit jamais sur le disque.",
         /* rows_label */ "Options",
         /* rows */ kDoctorFlagsFr,

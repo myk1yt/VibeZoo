@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsPl[] = {
     {"serve-stdio", "Uruchamia serwer MCP stdio (Zoo Code łączy się tutaj)"},
     {"install", "Instaluje lub aktualizuje plik binarny, wpis MCP Zoo Code i tryby niestandardowe"},
     {"uninstall", "Usuwa wpis MCP vibezoo i tryby niestandardowe VibeZoo"},
-    {"doctor", "Kontrola stanu tylko do odczytu (8 sprawdzeń; --json, --workspace <dir>)"},
+    {"doctor", "Kontrola stanu tylko do odczytu (9 sprawdzeń; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Wyświetla 6 narzędzi MCP vz_* (--json)"},
     {"config default", "Wypisuje wbudowany domyślny config.json"},
     {"config validate", "Sprawdza %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsPl[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsPl[] = {
-    {"--tools <target>", "Musi być zoo-code (wymagane)"},
+    {"--tools <target>",
+     "Cel(e): all|zoo-code|antigravity|claude-code|cursor|cline (wymagane)"},
     {"--zoo-settings <path>",
      "Jawna ścieżka do mcp_settings.json Zoo Code (lub jego katalog)"},
     {"--json", "Wypisuje raport JSON czytelny maszynowo"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsPl[] = {
     {"--json", "Wypisuje raport JSON czytelny maszynowo"},
     {"--workspace <dir>",
      "Katalog workspace do sprawdzenia (domyślnie: bieżący katalog)"},
+    {"--zoo-settings <path>",
+     "Jawna ścieżka do mcp_settings.json Zoo Code (lub jego katalog)"},
     {"-h, --help", "Pokazuje tę pomoc"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesPl[] = {
     {
         /* command */ "doctor",
         /* usage */ "Użycie: vibezoo doctor [flags]",
-        /* summary */ "Kontrola stanu tylko do odczytu: wykonuje 8 sprawdzeń i raportuje\n"
+        /* summary */ "Kontrola stanu tylko do odczytu: wykonuje 9 sprawdzeń i raportuje\n"
                       "healthy|degraded|critical. Nigdy nie zapisuje na dysku.",
         /* rows_label */ "Opcje",
         /* rows */ kDoctorFlagsPl,

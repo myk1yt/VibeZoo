@@ -8,11 +8,10 @@
 
 import { execFile } from 'child_process';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ConfigService } from '../config/ConfigService';
-import { getGlobalMcpSettingsPath } from '../platform/VscodePaths';
+import { getGlobalMcpSettingsPath, vibezooHome } from '../platform/VscodePaths';
 import type { DoctorReport, ToolListResponse } from '../types';
 
 const EXE_NAME = process.platform === 'win32' ? 'vibezoo.exe' : 'vibezoo';
@@ -41,6 +40,18 @@ export interface InstallSourceCandidates {
   bundled?: string | null;
   devBuild?: string | null;
   installed?: string | null;
+}
+
+/**
+ * Validate a user-configured vibezoo binary path: must be non-empty, contain no NUL byte,
+ * be absolute, and must not be a UNC or Win32 device path (`\\server\share`, `//server/share`, `\\?\`, `\\.\`).
+ */
+export function isSafeConfiguredBinaryPath(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) return false;
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) return false;
+  return path.isAbsolute(trimmed);
 }
 
 /**
@@ -82,8 +93,14 @@ export class NativeBinaryManager {
    */
   resolveBinary(): string | null {
     const configured = ConfigService.getBinaryPath().trim();
-    if (configured && this.isExecutable(configured)) {
-      return configured;
+    if (configured) {
+      if (isSafeConfiguredBinaryPath(configured)) {
+        if (this.isExecutable(configured)) {
+          return configured;
+        }
+      } else {
+        console.warn(`[NativeBinaryManager] Ignoring unsafe configured binary path: ${configured}`);
+      }
     }
 
     if (this.context.extensionMode === vscode.ExtensionMode.Development) {
@@ -93,7 +110,7 @@ export class NativeBinaryManager {
       }
     }
 
-    const home = process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo');
+    const home = vibezooHome();
     const installed = path.join(home, 'bin', EXE_NAME);
     if (this.isExecutable(installed)) {
       return installed;
@@ -113,10 +130,18 @@ export class NativeBinaryManager {
    * VSIX 업그레이드 시 새 번들이 구버전 설치본을 덮어쓸 수 있도록 번들을 먼저 선택한다.
    */
   resolveInstallSourceBinary(): string | null {
-    const configured = ConfigService.getBinaryPath().trim();
-    const home = process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo');
+    const configuredRaw = ConfigService.getBinaryPath().trim();
+    let configured: string | null = null;
+    if (configuredRaw) {
+      if (isSafeConfiguredBinaryPath(configuredRaw)) {
+        configured = configuredRaw;
+      } else {
+        console.warn(`[NativeBinaryManager] Ignoring unsafe configured install source path: ${configuredRaw}`);
+      }
+    }
+    const home = vibezooHome();
     const candidates: InstallSourceCandidates = {
-      configured: configured || null,
+      configured,
       bundled: path.join(this.context.extensionPath, 'bin', EXE_NAME),
       devBuild: path.resolve(this.context.extensionPath, '..', 'native', 'build', EXE_NAME),
       installed: path.join(home, 'bin', EXE_NAME),
@@ -127,7 +152,8 @@ export class NativeBinaryManager {
   /** 탐색 결과를 캐시한다. 설정/환경이 바뀌지 않으면 재탐색하지 않음. */
   getBinaryPath(): string | null {
     const configured = ConfigService.getBinaryPath().trim();
-    const cacheKey = `${this.context.extensionPath}|${this.context.extensionMode}|${configured}|${process.env.VIBEZOO_HOME ?? ''}`;
+    const safeConfigured = isSafeConfiguredBinaryPath(configured) ? configured : '';
+    const cacheKey = `${this.context.extensionPath}|${this.context.extensionMode}|${safeConfigured}|${vibezooHome()}`;
     if (this._resolvedPath !== null && this._resolvedFor === cacheKey) {
       return this._resolvedPath;
     }
@@ -266,7 +292,7 @@ export class NativeBinaryManager {
           timeout: timeoutMs,
           windowsHide: true,
           maxBuffer: MAX_BUFFER_BYTES,
-          env: { ...process.env, VIBEZOO_LANG: vscode.env.language },
+          env: { ...process.env, VIBEZOO_HOME: vibezooHome(), VIBEZOO_LANG: vscode.env.language },
         },
         (err, stdout, stderr) => {
           const rawCode = (err as any)?.code;

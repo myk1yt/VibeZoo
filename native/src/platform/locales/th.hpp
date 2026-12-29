@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsTh[] = {
     {"serve-stdio", "รันเซิร์ฟเวอร์ MCP แบบ stdio (Zoo Code เชื่อมต่อที่นี่)"},
     {"install", "ติดตั้งหรืออัปเกรดไบนารี, รายการ MCP ของ Zoo Code และ custom modes"},
     {"uninstall", "ลบรายการ MCP ของ vibezoo และ custom modes ของ VibeZoo"},
-    {"doctor", "ตรวจสุขภาพแบบอ่านอย่างเดียว (8 รายการตรวจ; --json, --workspace <dir>)"},
+    {"doctor", "ตรวจสุขภาพแบบอ่านอย่างเดียว (9 รายการตรวจ; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "แสดงรายการเครื่องมือ MCP vz_* ทั้ง 6 ตัว (--json)"},
     {"config default", "พิมพ์ config.json ค่าเริ่มต้นที่ฝังมาในโปรแกรม"},
     {"config validate", "ตรวจสอบ %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsTh[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsTh[] = {
-    {"--tools <target>", "ต้องเป็น zoo-code (จำเป็น)"},
+    {"--tools <target>",
+     "เป้าหมาย: all|zoo-code|antigravity|claude-code|cursor|cline (จำเป็น)"},
     {"--zoo-settings <path>",
      "ระบุพาธของ mcp_settings.json ของ Zoo Code อย่างชัดเจน (หรือไดเรกทอรีที่ไฟล์อยู่)"},
     {"--json", "พิมพ์รายงาน JSON ในรูปแบบที่เครื่องอ่านได้"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsTh[] = {
     {"--json", "พิมพ์รายงาน JSON ในรูปแบบที่เครื่องอ่านได้"},
     {"--workspace <dir>",
      "ไดเรกทอรีเวิร์กสเปซที่จะตรวจ (ค่าเริ่มต้น: ไดเรกทอรีปัจจุบัน)"},
+    {"--zoo-settings <path>",
+     "ระบุพาธของ mcp_settings.json ของ Zoo Code อย่างชัดเจน (หรือไดเรกทอรีที่ไฟล์อยู่)"},
     {"-h, --help", "แสดงความช่วยเหลือนี้"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesTh[] = {
     {
         /* command */ "doctor",
         /* usage */ "การใช้งาน: vibezoo doctor [flags]",
-        /* summary */ "ตรวจสุขภาพแบบอ่านอย่างเดียว: รันการตรวจ 8 รายการและรายงาน "
+        /* summary */ "ตรวจสุขภาพแบบอ่านอย่างเดียว: รันการตรวจ 9 รายการและรายงาน "
                      "healthy|degraded|critical.\nไม่เขียนลงดิสก์",
         /* rows_label */ "แฟล็ก",
         /* rows */ kDoctorFlagsTh,

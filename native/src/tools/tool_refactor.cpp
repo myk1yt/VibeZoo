@@ -30,14 +30,10 @@ namespace {
 using mcp::ToolError;
 namespace fs = std::filesystem;
 
-// Single VIBEZOO_HOME path rule (FIX-025): backups live under VIBEZOO_HOME
-// when set (sandbox isolation), else the user profile.
+// Single VIBEZOO_HOME path rule (FUP-020): backups always live under
+// platform::vibezoo_home() / ".vibezoo-backup".
 fs::path backup_root_dir() {
-    const fs::path base = [] {
-        const auto env = platform::getenv_utf8("VIBEZOO_HOME");
-        return (env && !env->empty()) ? platform::path_from_utf8(*env) : platform::home_dir();
-    }();
-    return base / ".vibezoo-backup";
+    return platform::vibezoo_home() / ".vibezoo-backup";
 }
 
 struct PendingEdit {
@@ -354,23 +350,49 @@ Match fuzzy_match(const std::string& text, const std::vector<std::string>& searc
                                                    index.lines.begin() + static_cast<std::ptrdiff_t>(start + count));
                 const double score = line_set_similarity(search, candidate);
                 if (score < threshold) continue;
-                // Reject prefix collisions: if every non-empty search line is
-                // just the beginning of a longer candidate line with extra
-                // non-whitespace content, this is a different statement
-                // (e.g. "return 1" inside "return 123;"), not a fuzzy match.
+                // Reject prefix collisions: if every non-empty compared line is
+                // either exact or a strict prefix of the candidate line with
+                // extra non-whitespace content (e.g. "return 1" vs
+                // "    return 123;"), this is a different statement, not a
+                // fuzzy match.
                 {
-                    bool all_prefix = true;
+                    auto trim_ws = [](std::string_view sv) {
+                        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+                            sv.remove_prefix(1);
+                        }
+                        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+                            sv.remove_suffix(1);
+                        }
+                        return sv;
+                    };
+                    std::size_t non_empty_compared = 0;
+                    std::size_t prefix_mismatches = 0;
+                    std::size_t exact_matches = 0;
                     for (std::size_t k = 0; k < search.size() && k < candidate.size(); ++k) {
-                        const std::string& s = search[k];
+                        const std::string_view s = trim_ws(search[k]);
                         if (s.empty()) continue;
-                        const std::string& c = candidate[k];
-                        if (c.size() <= s.size() || c.compare(0, s.size(), s) != 0 ||
-                            c.find_first_not_of(" \t", s.size()) == std::string::npos) {
-                            all_prefix = false;
-                            break;
+                        ++non_empty_compared;
+                        const std::string_view c = trim_ws(candidate[k]);
+                        if (c == s) {
+                            ++exact_matches;
+                            continue;
+                        }
+                        if (c.size() > s.size() && c.compare(0, s.size(), s) == 0) {
+                            const std::string_view extra = trim_ws(c.substr(s.size()));
+                            const bool numeric_extension =
+                                !s.empty() && !extra.empty() &&
+                                std::isdigit(static_cast<unsigned char>(s.back())) &&
+                                std::isdigit(static_cast<unsigned char>(extra.front()));
+                            if (!extra.empty() && extra != ";" &&
+                                (numeric_extension || extra.size() > 1)) {
+                                ++prefix_mismatches;
+                            }
                         }
                     }
-                    if (all_prefix) continue;
+                    if (non_empty_compared > 0 && prefix_mismatches > 0 &&
+                        exact_matches + prefix_mismatches == non_empty_compared) {
+                        continue;
+                    }
                 }
                 const std::size_t begin = index.offsets[start];
                 const std::size_t end = begin + join_lines(candidate).size();
@@ -427,10 +449,10 @@ bool is_scope_node(TSNode node) {
     const std::string_view type = ts_node_type(node);
     static const std::set<std::string_view> types = {
         "function_declaration", "function_definition", "function_item", "method_definition",
-        "method_declaration", "method_invocation", "arrow_function", "generator_function",
-        "generator_function_declaration", "class_declaration", "class_definition",
-        "class_specifier", "interface_declaration", "trait_item", "impl_item",
-        "namespace_definition", "module"
+        "method_declaration", "method_invocation", "arrow_function", "function_expression",
+        "function", "generator_function", "generator_function_declaration",
+        "class_declaration", "class_definition", "class_specifier", "interface_declaration",
+        "trait_item", "impl_item", "namespace_definition", "module"
     };
     return types.contains(type);
 }
@@ -456,11 +478,35 @@ std::string scope_name(TSNode node, std::string_view source) {
     return std::string(source.substr(start, end - start));
 }
 
+TSNode unwrap_declaration_scope(TSNode decl) {
+    TSNode found{};
+    std::size_t count_found = 0;
+    const std::uint32_t count = ts_node_named_child_count(decl);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const TSNode child = ts_node_named_child(decl, i);
+        if (std::string_view(ts_node_type(child)) != "variable_declarator") continue;
+        const TSNode value = ts_node_child_by_field_name(child, "value", 5);
+        if (ts_node_is_null(value)) continue;
+        const std::string_view vt = ts_node_type(value);
+        if (vt == "arrow_function" || vt == "function_expression" ||
+            vt == "function" || vt == "generator_function") {
+            found = value;
+            ++count_found;
+        }
+    }
+    return count_found == 1 ? found : TSNode{};
+}
+
 TSNode wrapped_scope_declaration(TSNode wrapper) {
     const std::uint32_t count = ts_node_named_child_count(wrapper);
     for (std::uint32_t i = 0; i < count; ++i) {
         TSNode child = ts_node_named_child(wrapper, i);
         if (is_scope_node(child)) return child;
+        const std::string_view ct = ts_node_type(child);
+        if (ct == "lexical_declaration" || ct == "variable_declaration") {
+            TSNode unwrapped = unwrap_declaration_scope(child);
+            if (!ts_node_is_null(unwrapped)) return unwrapped;
+        }
     }
     return {};
 }
@@ -491,6 +537,13 @@ ScopeIdentity enclosing_scope_identity(const fs::path& path, const std::string& 
             if (!ts_node_is_null(declaration)) {
                 return {ts_node_start_byte(declaration), ts_node_end_byte(declaration),
                         scope_name(declaration, *snap.text), true};
+            }
+        }
+        if (type == "lexical_declaration" || type == "variable_declaration") {
+            TSNode unwrapped = unwrap_declaration_scope(node);
+            if (!ts_node_is_null(unwrapped)) {
+                return {ts_node_start_byte(unwrapped), ts_node_end_byte(unwrapped),
+                        scope_name(unwrapped, *snap.text), true};
             }
         }
         if (is_scope_node(node)) {
@@ -659,12 +712,14 @@ std::vector<Block> parse_blocks(const std::string& diff) {
                     ++i;
                     continue;
                 }
-                if (!lines[i].empty() && lines[i].front() != ' ' &&
-                    lines[i].front() != '+' && lines[i].front() != '-') {
+                if (lines[i].empty() ||
+                    (lines[i].front() != ' ' && lines[i].front() != '+' &&
+                     lines[i].front() != '-')) {
                     ++i;
                     continue;
                 }
                 Block block;
+                std::size_t trailing_empty = 0;
                 while (i < lines.size()) {
                     const std::string hunk_line = trim_line(lines[i]);
                     if (hunk_line.starts_with("*** ") || hunk_line == "<<<<<<< SEARCH" ||
@@ -678,14 +733,22 @@ std::vector<Block> parse_blocks(const std::string& diff) {
                     if (lines[i].empty()) {
                         block.search.emplace_back();
                         block.replacement.emplace_back();
+                        ++trailing_empty;
                     } else {
                         const char prefix = lines[i].front();
                         if (prefix != ' ' && prefix != '+' && prefix != '-') break;
                         const std::string body = lines[i].substr(1);
                         if (prefix == ' ' || prefix == '-') block.search.push_back(body);
                         if (prefix == ' ' || prefix == '+') block.replacement.push_back(body);
+                        trailing_empty = 0;
                     }
                     ++i;
+                }
+                while (trailing_empty > 0 && !block.search.empty() && !block.replacement.empty() &&
+                       block.search.back().empty() && block.replacement.back().empty()) {
+                    block.search.pop_back();
+                    block.replacement.pop_back();
+                    --trailing_empty;
                 }
                 if (!block.search.empty() || !block.replacement.empty()) blocks.push_back(std::move(block));
             }
@@ -945,9 +1008,9 @@ mcp::ToolResult patch_action(const mcp::json& args, const fs::path& root, bool d
         if (path.empty() || diff.empty()) throw ToolError("patch requires path+diff or edits[]");
         raw.emplace_back(platform::path_from_utf8(path), diff);
     }
-    // Keyed by the canonical WIDE path string (native()): narrow string()
-    // would fold case and lose non-ASCII characters on Windows.
-    std::map<std::wstring, PendingEdit> merged;
+    // Keyed by fs::path::string_type (wide on Windows, UTF-8 string on POSIX)
+    // to preserve case and non-ASCII characters without platform-specific types.
+    std::map<fs::path::string_type, PendingEdit> merged;
     std::string preview = "## Patch preview\n";
     for (const auto& [raw_path, raw_diff] : raw) {
         const fs::path path = confine_to_directory(root, raw_path);
@@ -1001,10 +1064,25 @@ mcp::ToolResult patch_action(const mcp::json& args, const fs::path& root, bool d
                 match.end < current.size() && current[match.end] == '\n') {
                 ++match.end;
             }
+            const std::size_t old_match_end = match.end;
             const std::string replaced =
                 replace_range(current, match.start, match.end, blocks[i].replacement,
                               match.ellipsis ? std::optional<Match>(match) : std::nullopt);
-            const std::size_t inserted = replaced.size() - (current.size() - (match.end - match.start));
+            const std::ptrdiff_t delta =
+                static_cast<std::ptrdiff_t>(replaced.size()) -
+                static_cast<std::ptrdiff_t>(current.size());
+            if (delta != 0) {
+                for (auto& span : modified) {
+                    if (span.first >= old_match_end) {
+                        span.first = static_cast<std::size_t>(
+                            static_cast<std::ptrdiff_t>(span.first) + delta);
+                        span.second = static_cast<std::size_t>(
+                            static_cast<std::ptrdiff_t>(span.second) + delta);
+                    }
+                }
+            }
+            const std::size_t inserted =
+                replaced.size() - (current.size() - (old_match_end - match.start));
             const std::size_t new_end = std::min(replaced.size(), match.start + inserted);
             modified.emplace_back(match.start, std::max(new_end, match.start + 1));
             cursor = new_end;
@@ -1268,7 +1346,7 @@ ImportBinding classify_import_binding(const ast::AstEngine::Snapshot& snap,
                 // module; only the final segment is the imported binding that
                 // `as` can alias.
                 const auto end = ts_node_end_byte(ancestor);
-                if (end < snap.text->size() && hit.end_byte <= end) {
+                if (end <= snap.text->size() && hit.end_byte <= end) {
                     std::string_view tail(snap.text->data() + hit.end_byte,
                                           end - hit.end_byte);
                     const auto next = tail.find_first_not_of(" \t\r\n");
@@ -1312,7 +1390,7 @@ mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool 
     if (symbol == new_name) {
         return {"Rename requested with the same name; no changes.\n", std::nullopt, "", false};
     }
-    if (!valid_new_name(new_name, ast::Grammar::kJavascript)) {
+    if (!valid_new_name(new_name, ast::Grammar::kNone)) {
         throw ToolError("rename_symbol requires symbol and a valid new_name");
     }
     const auto patterns = arg_string(args, "file_patterns");
@@ -1324,10 +1402,10 @@ mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool 
     RenameCounts counts;
     for (const auto& path : files) {
         const fs::path confined = confine_to_directory(root, path);
-        const auto grammar = ast::grammar_for_extension(platform::path_to_utf8(confined.extension()));
-        if (!valid_new_name(new_name, grammar)) {
-            throw ToolError("rename_symbol requires symbol and a valid new_name");
-        }
+        std::string ext = platform::path_to_utf8(confined.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto grammar = ast::grammar_for_extension(ext);
         const auto before_opt = read_raw_bytes(confined);
         if (!before_opt) continue;
         const std::string before_raw = *before_opt;
@@ -1339,6 +1417,9 @@ mcp::ToolResult rename_action(const mcp::json& args, const fs::path& root, bool 
         // was just read once, so hit offsets and replaced text cannot diverge.
         const auto hits = engine.find_identifier_nodes(confined, after, symbol);
         if (hits.empty()) continue;
+        if (!valid_new_name(new_name, grammar)) {
+            throw ToolError("rename_symbol requires symbol and a valid new_name");
+        }
         const bool can_alias = grammar == ast::Grammar::kTypescript ||
                                grammar == ast::Grammar::kTsx ||
                                grammar == ast::Grammar::kJavascript;

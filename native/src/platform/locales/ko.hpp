@@ -61,6 +61,8 @@ inline constexpr HelpRowL kDoctorFlagsKo[] = {
     {"--json", "기계 판독용 JSON 보고서 출력"},
     {"--workspace <dir>",
      "검사할 워크스페이스 디렉터리 (기본값: 현재 디렉터리)"},
+    {"--zoo-settings <path>",
+     "Zoo Code mcp_settings.json 경로 지정 (파일 또는 디렉터리)"},
     {"-h, --help", "이 도움말 표시"},
 };
 

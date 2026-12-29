@@ -73,11 +73,46 @@ std::string strip_jsonc(std::string_view in) {
     return out;
 }
 
+// Strips trailing commas outside string literals (e.g. `{"a": 1,}`).
+std::string strip_json_trailing_commas(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    bool in_string = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const char c = in[i];
+        if (in_string) {
+            out.push_back(c);
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            out.push_back(c);
+            continue;
+        }
+        if (c == ',') {
+            std::size_t j = i + 1;
+            while (j < in.size() &&
+                   (in[j] == ' ' || in[j] == '\t' || in[j] == '\r' || in[j] == '\n')) {
+                ++j;
+            }
+            if (j < in.size() && (in[j] == '}' || in[j] == ']')) {
+                continue;
+            }
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
 std::optional<std::string> read_settings_custom_storage(const std::filesystem::path& user_dir) {
     const auto settings_path = user_dir / L"settings.json";
     const auto text = read_file_text(settings_path, 4 * 1024 * 1024);
     if (!text) return std::nullopt;
-    std::string stripped = strip_jsonc(*text);
+    std::string stripped = strip_json_trailing_commas(strip_jsonc(*text));
     // strip a UTF-8 BOM that survived read_file_text
     if (stripped.size() >= 3 && static_cast<unsigned char>(stripped[0]) == 0xEF &&
         static_cast<unsigned char>(stripped[1]) == 0xBB &&
@@ -213,7 +248,7 @@ std::filesystem::path home_dir() {
 }
 
 std::filesystem::path vibezoo_home() {
-    if (const auto v = getenv_utf8("VIBEZOO_HOME"); v) {
+    if (const auto v = getenv_utf8("VIBEZOO_HOME"); v && !v->empty()) {
         return path_from_utf8(*v);
     }
     return home_dir() / L".vibezoo";
@@ -261,7 +296,7 @@ std::vector<std::filesystem::path> vscode_user_dirs() {
 }
 
 bool is_cmd_safe_path(const std::filesystem::path& p) {
-    const std::string s = p.generic_string();
+    const std::string s = path_to_utf8(p);
     if (s.find_first_of(" \t") != std::string::npos) return false;
     return s.find_first_of("&|^%()<>!;,=\"") == std::string::npos;
 }
@@ -499,10 +534,24 @@ bool move_to_recycle_bin(const std::filesystem::path& p) {
 // ---------------------------------------------------------------------------
 namespace {
 
+constexpr std::size_t kMaxCapturePngBytes = 16u * 1024u * 1024u;
+
+struct PngWriteCtx {
+    std::vector<std::uint8_t>* out = nullptr;
+    std::size_t limit = kMaxCapturePngBytes;
+    bool overflowed = false;
+};
+
 void png_write_cb(void* context, void* data, int size) {
-    auto* out = static_cast<std::vector<std::uint8_t>*>(context);
+    auto* ctx = static_cast<PngWriteCtx*>(context);
+    if (ctx == nullptr || ctx->overflowed || size <= 0) return;
+    const std::size_t add = static_cast<std::size_t>(size);
+    if (add > ctx->limit || ctx->out->size() > ctx->limit - add) {
+        ctx->overflowed = true;
+        return;
+    }
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    out->insert(out->end(), bytes, bytes + size);
+    ctx->out->insert(ctx->out->end(), bytes, bytes + add);
 }
 
 }  // namespace
@@ -550,19 +599,30 @@ bool capture_screen_png(std::vector<std::uint8_t>& out_png) {
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(vw) *
-                                   static_cast<std::size_t>(vh) * 4u);
-    if (::GetDIBits(screen.h, bmp.h, 0, static_cast<UINT>(vh), rgba.data(), &bmi,
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(vw) * static_cast<std::size_t>(vh);
+    std::vector<std::uint8_t> bgra(pixel_count * 4u);
+    if (::GetDIBits(screen.h, bmp.h, 0, static_cast<UINT>(vh), bgra.data(), &bmi,
                     DIB_RGB_COLORS) == 0) {
         return false;
     }
-    // BGRA (DIB) -> RGBA (stb); the DIB alpha byte is undefined (often 0x00),
-    // so force every pixel opaque.
-    for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
-        std::swap(rgba[i], rgba[i + 2]);
-        rgba[i + 3] = 0xFF;
+    // BGRA (DIB) -> 3-channel RGB (screen capture carries no alpha channel).
+    std::vector<std::uint8_t> rgb(pixel_count * 3u);
+    for (std::size_t p = 0; p < pixel_count; ++p) {
+        rgb[p * 3u + 0u] = bgra[p * 4u + 2u];
+        rgb[p * 3u + 1u] = bgra[p * 4u + 1u];
+        rgb[p * 3u + 2u] = bgra[p * 4u + 0u];
     }
-    return stbi_write_png_to_func(&png_write_cb, &out_png, vw, vh, 4, rgba.data(), vw * 4) != 0;
+    bgra.clear();
+    bgra.shrink_to_fit();
+
+    PngWriteCtx ctx{&out_png, kMaxCapturePngBytes, false};
+    const int ok = stbi_write_png_to_func(&png_write_cb, &ctx, vw, vh, 3, rgb.data(), vw * 3);
+    if (ok == 0 || ctx.overflowed || out_png.size() > kMaxCapturePngBytes) {
+        out_png.clear();
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------

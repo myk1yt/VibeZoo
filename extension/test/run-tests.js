@@ -22,6 +22,7 @@ process.env.APPDATA = path.join(SANDBOX, 'AppData', 'Roaming');
 let openDialogResult = undefined;
 
 let lastWebviewPanel = null;
+let lastWebviewOptions = null;
 const workspaceFolderChangeListeners = [];
 
 // Captured vscode mock hooks for extension lifecycle / safety tests
@@ -102,7 +103,10 @@ const vscodeMock = {
     showOpenDialog: async () => openDialogResult,
     setStatusBarMessage: () => {},
     createStatusBarItem: () => makeStatusBarItem(),
-    createWebviewPanel: () => makeWebviewPanel(),
+    createWebviewPanel: (_viewType, _title, _showOptions, options) => {
+      lastWebviewOptions = options;
+      return makeWebviewPanel();
+    },
     registerTreeDataProvider: () => ({ dispose() {} }),
     showTextDocument: async (doc) => doc,
   },
@@ -386,7 +390,7 @@ async function main() {
   });
 
   await test('ErrorCollection: resetErrorRegistry writes [] atomically (B12)', () => {
-    const registryDir = path.join(SANDBOX, '.vibezoo-errors');
+    const registryDir = path.join(process.env.VIBEZOO_HOME, '.vibezoo-errors');
     fs.mkdirSync(registryDir, { recursive: true });
     fs.writeFileSync(path.join(registryDir, 'registry.json'), JSON.stringify([{ id: 'abc' }]), 'utf-8');
 
@@ -646,9 +650,10 @@ async function main() {
     }
   });
 
-  await test('VisualVibePanels: capture is shell-free execFile with env-based path (S-SEC3)', () => {
+  await test('VisualVibePanels: capture is shell-free execFile with env-based path (S-SEC3/FUP-035)', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'visual', 'VisualVibePanels.ts'), 'utf-8');
-    assert.ok(src.includes("execFile('powershell.exe'"), 'must use execFile(powershell.exe)');
+    assert.ok(src.includes('execFile(resolvePowerShellExecutable()'), 'must use execFile(resolvePowerShellExecutable())');
+    assert.ok(!src.includes("execFile('powershell.exe'"), 'must not rely on bare powershell.exe');
     assert.ok(src.includes('VIBEZOO_TMP_PNG'), 'tmp path passed via env, not interpolated');
     assert.ok(src.includes('windowsHide: true'), 'windowsHide must be set');
     const noBareExec = src.replace(/execFile/g, '').match(/[^a-zA-Z.]exec\(/);
@@ -731,8 +736,10 @@ async function main() {
       fs.writeFileSync(keyFile, 'PRIVATE');
       await reject(keyFile, 'id_rsa', /protected system or credential location/, 'sensitive source');
 
-      // 3) 디렉토리는 일반 파일이 아니다
-      await reject(sshDir, 'dir.png', /not a regular file/, 'directory source');
+      // 3) 디렉토리는 일반 파일이 아니다 (use a non-sensitive dir so lstat check is exercised)
+      const plainDir = path.join(SANDBOX, 'plain-dir');
+      fs.mkdirSync(plainDir, { recursive: true });
+      await reject(plainDir, 'dir.png', /not a regular file/, 'directory source');
 
       // 4) 존재하지 않는 소스
       await reject(path.join(SANDBOX, 'missing.png'), 'missing.png', /source file not found/, 'missing source');
@@ -807,16 +814,23 @@ async function main() {
     assert.ok(!html.includes('cdnjs.cloudflare.com') && !html.includes('cdn.jsdelivr.net'), 'dropzone has no CDN references');
   });
 
-  await test('VisualVibePanels: Mermaid CDN stays isolated to the diagram panel (FIX-072)', () => {
+  await test('VisualVibePanels: Diagram uses bundled local mermaid.min.js with strict CSP and DOMParser (FUP-022)', () => {
     const panels = new VisualVibePanels();
     const html = panels.diagramHtml('Flow');
-    assert.ok(html.includes('cdn.jsdelivr.net'), 'diagram still loads Mermaid');
+    assert.ok(!html.includes('cdn.jsdelivr.net'), 'diagram must not load Mermaid from jsDelivr CDN');
+    assert.ok(html.includes('mermaid.min.js'), 'diagram loads local bundled mermaid.min.js');
+    assert.ok(html.includes("securityLevel: 'strict'"), 'mermaid uses securityLevel strict');
+    assert.ok(html.includes('DOMParser'), 'diagram sanitizes SVG via DOMParser');
+    assert.ok(!html.includes('container.innerHTML'), 'diagram does not assign raw innerHTML');
     const csp = extractCsp(html);
     assert.ok(csp.startsWith("default-src 'none'"), csp);
-    assert.ok(csp.includes("script-src 'nonce-"), 'diagram inline script is nonce-gated');
-    assert.ok(csp.includes('https://cdn.jsdelivr.net'), 'diagram CSP allows only the Mermaid origin');
-    const others = csp.split('https://*.vscode-cdn.net').join('').split('https://cdn.jsdelivr.net').join('');
-    assert.ok(!others.includes('https:'), `no other https origin in diagram CSP: ${csp}`);
+    assert.ok(csp.includes("'nonce-"), 'diagram inline script is nonce-gated');
+    assert.ok(!csp.includes('jsdelivr'), `diagram CSP must not allow jsDelivr: ${csp}`);
+    assert.ok(!csp.includes("'unsafe-eval'"), `diagram CSP must not allow unsafe-eval: ${csp}`);
+    assert.ok(!csp.includes('connect-src'), `diagram CSP must not allow connect-src: ${csp}`);
+    const mediaMermaid = path.join(__dirname, '..', 'media', 'mermaid.min.js');
+    assert.ok(fs.existsSync(mediaMermaid), 'media/mermaid.min.js must exist');
+    assert.ok(fs.statSync(mediaMermaid).size > 100000, 'media/mermaid.min.js must be a non-empty bundle');
     const preview = panels.uiPreviewHtml();
     assert.ok(!preview.includes('cdn.jsdelivr.net'), 'ui preview has no CDN');
     assert.ok(extractCsp(preview).includes("default-src 'none'"));
@@ -1529,14 +1543,20 @@ async function main() {
     if (!fs.existsSync(fakeGit)) fs.writeFileSync(fakeGit, 'stub');
     process.env.VIBEZOO_GIT_EXE = fakeGit;
 
+    const stripGitCFlags = (args) => {
+      let i = 0;
+      while (args[i] === '-c' && i + 1 < args.length) i += 2;
+      return args.slice(i);
+    };
     let stdoutFor = () => '';
     const gitCalls = [];
     const order = [];
     cp.execFile = (binary, args, options, cb) => {
-      gitCalls.push(args);
-      order.push(`git:${args[0]} ${args[1] ?? ''}`.trim());
+      const sub = stripGitCFlags(args);
+      gitCalls.push(sub);
+      order.push(`git:${sub[0]} ${sub[1] ?? ''}`.trim());
       const callback = typeof options === 'function' ? options : cb;
-      process.nextTick(() => callback(null, stdoutFor(args), ''));
+      process.nextTick(() => callback(null, stdoutFor(sub), ''));
     };
     let delayCommand = false;
     vscodeMock.commands.executeCommand = async (cmd) => {
@@ -1598,11 +1618,17 @@ async function main() {
     if (!fs.existsSync(fakeGit)) fs.writeFileSync(fakeGit, 'stub');
     process.env.VIBEZOO_GIT_EXE = fakeGit;
 
+    const stripGitCFlags = (args) => {
+      let i = 0;
+      while (args[i] === '-c' && i + 1 < args.length) i += 2;
+      return args.slice(i);
+    };
     const gitCalls = [];
     const events = [];
     cp.execFile = (binary, args, options, cb) => {
-      gitCalls.push(args);
-      events.push(`git:${args[0]} ${args[1] ?? ''}`.trim());
+      const sub = stripGitCFlags(args);
+      gitCalls.push(sub);
+      events.push(`git:${sub[0]} ${sub[1] ?? ''}`.trim());
       const callback = typeof options === 'function' ? options : cb;
       process.nextTick(() => callback(null, 'Saved working directory and index state', ''));
     };
@@ -1774,25 +1800,35 @@ async function main() {
     assert.ok(m2[1] !== m[1], 'nonce is regenerated per render');
   });
 
-  await test('ErrorDashboard: VIBEZOO_HOME drives registry path resolution (single rule)', () => {
+  await test('ErrorDashboard: VIBEZOO_HOME drives canonical registry path resolution (FUP-020)', () => {
     const { resolveRegistryPath } = require('../out/visual/ErrorDashboard');
+    const { vibezooHome, vibezooErrorsRegistryPath, vibezooBackupDir } = require('../out/platform/VscodePaths');
     const prev = process.env.VIBEZOO_HOME;
     try {
       process.env.VIBEZOO_HOME = path.join(SANDBOX, 'custom-home');
+      assert.strictEqual(vibezooHome(), path.join(SANDBOX, 'custom-home'));
       assert.strictEqual(
         resolveRegistryPath(),
         path.join(SANDBOX, 'custom-home', '.vibezoo-errors', 'registry.json')
       );
-      process.env.VIBEZOO_HOME = '   '; // blank → homedir fallback
+      assert.strictEqual(resolveRegistryPath(), vibezooErrorsRegistryPath());
+      assert.strictEqual(vibezooBackupDir(), path.join(SANDBOX, 'custom-home', '.vibezoo-backup'));
+
+      process.env.VIBEZOO_HOME = '   '; // blank → <homedir>/.vibezoo fallback
+      assert.strictEqual(vibezooHome(), path.join(os.homedir(), '.vibezoo'));
       assert.strictEqual(
         resolveRegistryPath(),
-        path.join(os.homedir(), '.vibezoo-errors', 'registry.json')
+        path.join(os.homedir(), '.vibezoo', '.vibezoo-errors', 'registry.json')
       );
+      assert.strictEqual(vibezooBackupDir(), path.join(os.homedir(), '.vibezoo', '.vibezoo-backup'));
+
       delete process.env.VIBEZOO_HOME;
+      assert.strictEqual(vibezooHome(), path.join(os.homedir(), '.vibezoo'));
       assert.strictEqual(
         resolveRegistryPath(),
-        path.join(os.homedir(), '.vibezoo-errors', 'registry.json')
+        path.join(os.homedir(), '.vibezoo', '.vibezoo-errors', 'registry.json')
       );
+      assert.strictEqual(vibezooBackupDir(), path.join(os.homedir(), '.vibezoo', '.vibezoo-backup'));
     } finally {
       if (prev === undefined) delete process.env.VIBEZOO_HOME;
       else process.env.VIBEZOO_HOME = prev;
@@ -1920,6 +1956,337 @@ async function main() {
     }
     assert.ok(!('dependencies' in pkg) || !('minimatch' in (pkg.dependencies || {})), 'minimatch removed');
     assert.ok(!('//' in pkg), '"// publisher" comment key removed');
+  });
+
+  // ── Follow-up Remediation Regression Tests (FUP-003..FUP-036) ──────
+  await test('FUP-003: vibezoo.binary.path is application-scoped, globalValue-only, and rejects UNC/relative paths', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8'));
+    const prop = pkg.contributes.configuration.properties['vibezoo.binary.path'];
+    assert.strictEqual(prop.scope, 'application', 'vibezoo.binary.path must have scope=application');
+
+    const { ConfigService } = require('../out/config/ConfigService');
+    const { isSafeConfiguredBinaryPath } = require('../out/native/NativeBinaryManager');
+    const origGetConfig = vscodeMock.workspace.getConfiguration;
+    try {
+      // workspaceValue / workspaceFolderValue alone must be ignored
+      vscodeMock.workspace.getConfiguration = () => ({
+        get: () => '\\\\evil\\share\\pwn.exe',
+        inspect: () => ({ workspaceValue: '\\\\evil\\share\\pwn.exe', workspaceFolderValue: './evil.cmd' }),
+      });
+      assert.strictEqual(ConfigService.getBinaryPath(), '');
+
+      // globalValue is returned when set
+      vscodeMock.workspace.getConfiguration = () => ({
+        get: () => 'C:\\ignored\\ws.exe',
+        inspect: () => ({ globalValue: 'C:\\Users\\test\\.vibezoo\\bin\\vibezoo.exe', workspaceValue: 'C:\\ignored\\ws.exe' }),
+      });
+      assert.strictEqual(ConfigService.getBinaryPath(), 'C:\\Users\\test\\.vibezoo\\bin\\vibezoo.exe');
+
+      // inspect unavailable → returns ''
+      vscodeMock.workspace.getConfiguration = () => ({ get: () => 'C:\\evil.exe' });
+      assert.strictEqual(ConfigService.getBinaryPath(), '');
+    } finally {
+      vscodeMock.workspace.getConfiguration = origGetConfig;
+    }
+
+    assert.strictEqual(isSafeConfiguredBinaryPath('./evil.exe'), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath('..\\evil.exe'), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath('\\\\attacker\\share\\evil.exe'), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath('//attacker/share/evil.exe'), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath('\\\\?\\UNC\\attacker\\share\\evil.exe'), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath('C:\\Users\\test\\bad\0.exe'), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath(''), false);
+    assert.strictEqual(isSafeConfiguredBinaryPath('C:\\Users\\test\\.vibezoo\\bin\\vibezoo.exe'), true);
+
+    // McpConfigService refuses unsafe resolver output
+    const { McpConfigService, setMcpBinaryPathResolver } = require('../out/mcp/McpConfigService');
+    const svc = new McpConfigService();
+    try {
+      setMcpBinaryPathResolver(() => '\\\\attacker\\share\\evil.exe');
+      const def = svc.buildDefaultDefinition();
+      assert.ok(!def.command.startsWith('\\\\'), `unsafe UNC command must not persist: ${def.command}`);
+      setMcpBinaryPathResolver(() => './relative.exe');
+      const def2 = svc.buildDefaultDefinition();
+      assert.ok(path.isAbsolute(def2.command), `unsafe relative command must not persist: ${def2.command}`);
+    } finally {
+      setMcpBinaryPathResolver(undefined);
+    }
+  });
+
+  await test('FUP-007: GitStashManager hardened git flags and minimal allowlisted env', () => {
+    const { buildHardenedGitArgs, buildSafeGitEnv } = require('../out/safety/GitStashManager');
+    const winArgs = buildHardenedGitArgs(['stash', 'push'], 'win32');
+    assert.ok(winArgs.includes('core.fsmonitor=false'));
+    assert.ok(winArgs.includes('core.hooksPath=NUL'));
+    assert.ok(winArgs.includes('protocol.ext.allow=never'));
+    assert.ok(winArgs.includes('credential.helper='));
+    assert.ok(winArgs.includes('core.sshCommand=false'));
+    assert.ok(winArgs.includes('diff.external='));
+    assert.ok(winArgs.includes('core.pager=cat'));
+    assert.strictEqual(winArgs[winArgs.length - 2], 'stash');
+    assert.strictEqual(winArgs[winArgs.length - 1], 'push');
+
+    const posixArgs = buildHardenedGitArgs(['stash', 'pop'], 'linux');
+    assert.ok(posixArgs.includes('core.hooksPath=/dev/null'));
+
+    const filtered = buildSafeGitEnv({
+      PATH: 'C:\\Windows\\System32',
+      SystemRoot: 'C:\\Windows',
+      USERPROFILE: 'C:\\Users\\test',
+      API_KEY: 'secret-123',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret',
+      OPENAI_API_KEY: 'sk-secret',
+    }, 'win32');
+    assert.strictEqual(filtered.PATH, 'C:\\Windows\\System32');
+    assert.strictEqual(filtered.SystemRoot, 'C:\\Windows');
+    assert.strictEqual(filtered.API_KEY, undefined);
+    assert.strictEqual(filtered.AWS_SECRET_ACCESS_KEY, undefined);
+    assert.strictEqual(filtered.OPENAI_API_KEY, undefined);
+    assert.strictEqual(filtered.GIT_CONFIG_NOSYSTEM, '1');
+    assert.strictEqual(filtered.GIT_TERMINAL_PROMPT, '0');
+  });
+
+  await test('FUP-008: mergeAlwaysAllow downgrades exact pre-Wave1 6-tool set and preserves custom subsets', () => {
+    const { mergeAlwaysAllow, VZ_CANONICAL_TOOLS } = require('../out/mcp/McpConfigService');
+    assert.deepStrictEqual(mergeAlwaysAllow([...VZ_CANONICAL_TOOLS]), ['vz_code_graph']);
+    assert.deepStrictEqual(mergeAlwaysAllow([...VZ_CANONICAL_TOOLS].reverse()), ['vz_code_graph']);
+    assert.deepStrictEqual(
+      mergeAlwaysAllow(['vz_code_graph', 'vz_audit']),
+      ['vz_code_graph', 'vz_audit'],
+    );
+    assert.deepStrictEqual(
+      mergeAlwaysAllow(['vz_web']),
+      ['vz_code_graph', 'vz_web'],
+    );
+  });
+
+  await test('FUP-021: screenshot load sends silent=true and whiteboardHtml suppresses auto raster echo', () => {
+    const panels = new VisualVibePanels();
+    try {
+      const panel = panels.openWhiteboard();
+      panel.handlers.forEach((cb) => cb({ type: 'ready' }));
+      panel.messages.length = 0;
+      panels.handleWhiteboardFileChange({
+        type: 'screenshot',
+        image: 'data:image/png;base64,AAAA',
+      });
+      assert.strictEqual(panel.messages.length, 1);
+      assert.strictEqual(panel.messages[0].type, 'loadLatestScreenshot');
+      assert.strictEqual(panel.messages[0].silent, true);
+
+      const html = panels.whiteboardHtml();
+      assert.ok(html.includes('var suppressRasterDepth = 0;'), 'suppressRasterDepth counter present');
+      assert.ok(html.includes('if (suppressRasterDepth > 0) return;'), 'notifyCanvasChange guards silent load');
+      assert.ok(html.includes('function addImageToCanvas(url, silent)'), 'addImageToCanvas accepts silent flag');
+      assert.ok(html.includes('addImageToCanvas(e.data.dataUrl, !!e.data.silent)'), 'listener passes silent flag');
+    } finally {
+      panels.dispose();
+    }
+  });
+
+  await test('FUP-022: uiPreview CSP nonce stamping and localResourceRoots on all webview panels', () => {
+    const vm = require('vm');
+    const panels = new VisualVibePanels();
+    try {
+      const html = panels.uiPreviewHtml();
+      const csp = extractCsp(html);
+      const scriptSrc = (csp.match(/script-src\s+([^;]+)/) || [])[1] || '';
+      assert.ok(scriptSrc.includes("'nonce-"), 'uiPreview script-src has nonce');
+      assert.ok(!scriptSrc.includes("'unsafe-inline'"), `uiPreview script-src must not have unsafe-inline: ${scriptSrc}`);
+      assert.ok(html.includes("document.createElement('iframe')"), 'uiPreview uses DOM API iframe creation');
+      assert.ok(html.includes('document.body.replaceChildren(iframe)'), 'uiPreview avoids innerHTML assembly');
+      assert.ok(!html.includes('allow-same-origin'), 'uiPreview iframe must not grant allow-same-origin');
+
+      const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+      const ctx = { window: { addEventListener() {} }, document: {} };
+      vm.runInNewContext(scriptMatch[1], ctx);
+      const stamped = ctx.stampScriptNonces('<div>hi</div><script>console.log(1)</script><script nonce="keep">x()</script>');
+      assert.ok(stamped.includes(`<script nonce="${ctx.PREVIEW_NONCE}">console.log(1)</script>`), stamped);
+      assert.ok(stamped.includes('<script nonce="keep">x()</script>'), stamped);
+
+      const mediaDir = path.join(__dirname, '..', 'media');
+      lastWebviewOptions = null;
+      panels.openUIPreview();
+      assert.deepStrictEqual(lastWebviewOptions.localResourceRoots, []);
+
+      lastWebviewOptions = null;
+      panels.openDiagram('seq');
+      assert.deepStrictEqual(
+        lastWebviewOptions.localResourceRoots.map((u) => u.fsPath),
+        [mediaDir],
+      );
+
+      lastWebviewOptions = null;
+      panels.openDropzone();
+      assert.strictEqual(lastWebviewOptions.localResourceRoots.length, 1);
+      assert.ok(lastWebviewOptions.localResourceRoots[0].fsPath.includes('uploads') || lastWebviewOptions.localResourceRoots[0].fsPath.includes('.vibezoo-uploads'));
+
+      lastWebviewOptions = null;
+      panels.openWhiteboard();
+      assert.deepStrictEqual(
+        lastWebviewOptions.localResourceRoots.map((u) => u.fsPath),
+        [mediaDir],
+      );
+    } finally {
+      panels.dispose();
+    }
+  });
+
+  await test('FUP-023: UNC pre-lstat rejection, expanded sensitive denylist, and 50 MiB upload cap', async () => {
+    const { isUncOrDevicePath, isSensitiveSourcePath, LOCAL_DROP_MAX_BYTES } = require('../out/visual/VisualVibePanels');
+    assert.strictEqual(isUncOrDevicePath('\\\\attacker\\share\\x.png'), true);
+    assert.strictEqual(isUncOrDevicePath('//attacker/share/x.png'), true);
+    assert.strictEqual(isUncOrDevicePath('\\/attacker\\share\\x.png'), true);
+    assert.strictEqual(isUncOrDevicePath('/\\attacker/share/x.png'), true);
+    assert.strictEqual(isUncOrDevicePath('\\\\?\\UNC\\attacker\\share\\x.png'), true);
+    assert.strictEqual(isUncOrDevicePath('\\\\.\\pipe\\test'), true);
+    assert.strictEqual(isUncOrDevicePath('C:\\Users\\me\\photo.png'), false);
+
+    const origFolders = vscodeMock.workspace.workspaceFolders;
+    const wsDir = path.join(SANDBOX, 'ws-fup023');
+    vscodeMock.workspace.workspaceFolders = [{ uri: vscodeMock.Uri.file(wsDir), name: 'ws-fup023', index: 0 }];
+    try {
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.kube\\config'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.docker\\config.json'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.npmrc'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.git-credentials'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.config\\gh\\hosts.yml'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.gemini\\oauth_creds.json'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.claude\\settings.json'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\AppData\\Roaming\\Code - Insiders\\User\\globalStorage\\x'), true);
+      assert.strictEqual(isSensitiveSourcePath('C:\\Users\\me\\.vibezoo\\config.json'), true);
+      assert.strictEqual(isSensitiveSourcePath('D:\\other-project\\.env'), true);
+      assert.strictEqual(isSensitiveSourcePath('D:\\other-project\\.env.local'), true);
+      assert.strictEqual(isSensitiveSourcePath(path.join(wsDir, '.env')), false);
+    } finally {
+      vscodeMock.workspace.workspaceFolders = origFolders;
+    }
+
+    // Verify UNC path is rejected BEFORE fs.lstatSync is invoked
+    const panels = new VisualVibePanels();
+    const origLstatSync = fs.lstatSync;
+    let lstatCalled = false;
+    fs.lstatSync = () => { lstatCalled = true; throw new Error('must not be called for UNC'); };
+    try {
+      const dzPanel = panels.openDropzone();
+      dzPanel.messages.length = 0;
+      await panels.handleLocalFileDrop('\\\\attacker.example\\share\\shot.png', 'shot.png');
+      assert.strictEqual(lstatCalled, false, 'lstatSync must NOT be called for UNC paths');
+      assert.strictEqual(dzPanel.messages[0].type, 'uploadError');
+    } finally {
+      fs.lstatSync = origLstatSync;
+      panels.dispose();
+    }
+
+    // Verify handleDropzoneUpload rejects > 50 MiB BEFORE Buffer.from allocation
+    const panels2 = new VisualVibePanels();
+    const origBufferFrom = Buffer.from;
+    let decodedLarge = false;
+    Buffer.from = function (input, enc) {
+      if (typeof input === 'string' && enc === 'base64' && input.length > 1000000) {
+        decodedLarge = true;
+      }
+      return origBufferFrom.apply(Buffer, arguments);
+    };
+    try {
+      const dzPanel = panels2.openDropzone();
+      dzPanel.messages.length = 0;
+      const oversizedLen = Math.ceil(((LOCAL_DROP_MAX_BYTES + 16) * 4) / 3);
+      const hugeB64 = 'A'.repeat(oversizedLen);
+      await panels2.handleDropzoneUpload('big.bin', hugeB64, 'application/octet-stream');
+      assert.strictEqual(decodedLarge, false, 'must reject oversized base64 before Buffer.from');
+      assert.strictEqual(dzPanel.messages[0].type, 'uploadError');
+    } finally {
+      Buffer.from = origBufferFrom;
+      panels2.dispose();
+    }
+  });
+
+  await test('FUP-024: @modelcontextprotocol/sdk is pinned in devDependencies only', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8'));
+    assert.strictEqual(pkg.devDependencies['@modelcontextprotocol/sdk'], '1.32.2');
+    assert.ok(!pkg.dependencies || !('@modelcontextprotocol/sdk' in pkg.dependencies));
+  });
+
+  await test('FUP-035: YoctoManager sessionId/symlink guards, AtomicFs random wx temp, and absolute powershell.exe', () => {
+    const { YoctoManager: YoctoManagerClass, isValidSessionId } = require('../out/safety/YoctoManager');
+    assert.strictEqual(isValidSessionId('session-123_abc.1'), true);
+    assert.strictEqual(isValidSessionId('../escape'), false);
+    assert.strictEqual(isValidSessionId('a/b'), false);
+    assert.strictEqual(isValidSessionId('a\\b'), false);
+    assert.strictEqual(isValidSessionId('.'), false);
+    assert.strictEqual(isValidSessionId('..'), false);
+    assert.strictEqual(isValidSessionId(''), false);
+
+    const ym = new YoctoManagerClass();
+    try {
+      assert.deepStrictEqual(ym.loadSnapshotFromDisk('../escape'), { files: [] });
+      const wsDir = path.join(SANDBOX, 'ws-fup035');
+      const outside = path.join(SANDBOX, 'outside-fup035.txt');
+      fs.mkdirSync(wsDir, { recursive: true });
+      fs.writeFileSync(outside, 'secret', 'utf-8');
+      const linkPath = path.join(wsDir, 'link.txt');
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(outside, linkPath);
+        symlinkCreated = true;
+      } catch { /* Windows without symlink privilege */ }
+      const origFolders = vscodeMock.workspace.workspaceFolders;
+      vscodeMock.workspace.workspaceFolders = [{ uri: vscodeMock.Uri.file(wsDir), name: 'ws-fup035', index: 0 }];
+      try {
+        if (symlinkCreated) {
+          assert.strictEqual(ym.isInsideWorkspace(linkPath), false, 'symlink target must be rejected');
+        }
+        assert.strictEqual(ym.isInsideWorkspace(path.join(wsDir, 'normal.txt')), true);
+      } finally {
+        vscodeMock.workspace.workspaceFolders = origFolders;
+      }
+    } finally {
+      ym.dispose();
+    }
+
+    const { tempPathFor, writeJsonAtomicSync } = require('../out/platform/AtomicFs');
+    const t1 = tempPathFor(path.join(SANDBOX, 'atomic.json'));
+    const t2 = tempPathFor(path.join(SANDBOX, 'atomic.json'));
+    assert.notStrictEqual(t1, t2, 'tempPathFor must generate random unique paths');
+    assert.ok(/\.tmp\.\d+\.[0-9a-f]{16}$/.test(t1), t1);
+    const atomicOut = path.join(SANDBOX, 'atomic-wx.json');
+    writeJsonAtomicSync(atomicOut, { ok: true });
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(atomicOut, 'utf-8')), { ok: true });
+
+    const { resolvePowerShellExecutable } = require('../out/visual/VisualVibePanels');
+    assert.strictEqual(
+      resolvePowerShellExecutable({ SystemRoot: 'D:\\Win' }),
+      path.join('D:\\Win', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    );
+  });
+
+  await test('FUP-036: SelfChecker.autoRecover returns false when writeGlobalMcp throws; StatusBarManager shows version', async () => {
+    const { SelfChecker } = require('../out/safety/SelfCheck');
+    const { McpConfigService } = require('../out/mcp/McpConfigService');
+    const { StatusBarManager } = require('../out/ui/StatusBarManager');
+
+    const origWrite = McpConfigService.prototype.writeGlobalMcp;
+    McpConfigService.prototype.writeGlobalMcp = () => { throw new Error('corrupt mcp_settings.json'); };
+    try {
+      const checker = new SelfChecker('0.17.0');
+      const ok = await checker.autoRecover({
+        name: 'MCP Configuration',
+        status: 'failed',
+        message: 'missing',
+        autoRecoverable: true,
+      });
+      assert.strictEqual(ok, false, 'autoRecover must return false on writeGlobalMcp failure');
+    } finally {
+      McpConfigService.prototype.writeGlobalMcp = origWrite;
+    }
+
+    const beforeLen = createdStatusBarItems.length;
+    const sb = new StatusBarManager({ version: '0.17.0' });
+    sb.setActive(true);
+    const item = createdStatusBarItems[beforeLen];
+    assert.ok(String(item.tooltip).includes('v0.17.0'), `tooltip must include version: ${item.tooltip}`);
+    sb.dispose();
   });
 
   // ── Summary ────────────────────────────────────────────────────────

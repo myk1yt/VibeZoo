@@ -65,7 +65,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   ensureDirectories();
   ensureTemplates(context.extensionPath);
 
-  statusBar = new StatusBarManager();
+  statusBar = new StatusBarManager(context.extension?.packageJSON);
   // VibeZoo는 항상 active (네이티브 바이너리 상태와 무관)
   statusBar.setActive(true);
 

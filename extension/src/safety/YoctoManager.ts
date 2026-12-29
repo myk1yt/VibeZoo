@@ -3,7 +3,7 @@
 // - 워크스페이스 경계 내부 파일만 백업/복원한다 (외부 경로 거부)
 // - 신규 파일은 existedBefore:false 로 버퍼 텍스트를 기록한다
 // - Instant Rewind는 최신 스냅샷(직전 디스크 상태)을 우선 복원하고 base revision으로 폴백한다
-// - vz_refactor 백업(~/.vibezoo-backup/*.bak)을 감시해 AI 편집도 스냅샷에 편입한다
+// - vz_refactor 백업(<vibezooHome>/.vibezoo-backup/*.bak)을 감시해 AI 편집도 스냅샷에 편입한다
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -12,6 +12,44 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import { YoctoSnapshot, YoctoFileEntry } from '../types';
 import { readJsonSafeSync, writeJsonAtomicSync } from '../platform/AtomicFs';
+import { vibezooBackupDir } from '../platform/VscodePaths';
+
+/** Validate a Yocto session ID to prevent path traversal (`../`, separators, `.`, `..`). */
+export function isValidSessionId(id: string): boolean {
+  return typeof id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(id) && id !== '.' && id !== '..';
+}
+
+function isStrictlyInsideDir(parentDir: string, candidatePath: string): boolean {
+  const rel = path.relative(parentDir, candidatePath);
+  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function resolveRealPathAllowMissing(targetPath: string): string | null {
+  const tail: string[] = [];
+  let cursor = path.resolve(targetPath);
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+        return null;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return null;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isExistingSymlink(targetPath: string): boolean {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 interface YoctoFileEntryMeta extends YoctoFileEntry {
   existedBefore?: boolean;
@@ -102,8 +140,16 @@ export class YoctoManager {
 
   /** 디스크에서 최신 스냅샷 파일 목록을 로드 (인메모리 의존성 제거, manifest 우선) */
   private loadSnapshotFromDisk(targetSession: string): { files: SnapshotFileRef[] } {
-    const sessionDir = path.join(this.snapshotsDir, targetSession);
-    if (!fs.existsSync(sessionDir)) {
+    if (!isValidSessionId(targetSession)) {
+      console.warn(`[Yocto] Refused invalid sessionId: ${String(targetSession)}`);
+      return { files: [] };
+    }
+    const sessionDir = path.resolve(this.snapshotsDir, targetSession);
+    if (!isStrictlyInsideDir(path.resolve(this.snapshotsDir), sessionDir)) {
+      console.warn(`[Yocto] Refused sessionId escaping snapshotsDir: ${targetSession}`);
+      return { files: [] };
+    }
+    if (!fs.existsSync(sessionDir) || isExistingSymlink(sessionDir)) {
       return { files: [] };
     }
 
@@ -246,8 +292,11 @@ export class YoctoManager {
     // 1단계: 복구 대상 파일들의 현재 상태를 임시로 저장
     try {
       for (const file of reversedFiles) {
+        if (isExistingSymlink(file.originalPath)) {
+          throw new Error(`Refusing to rewind symlink target: ${file.originalPath}`);
+        }
         if (fs.existsSync(file.originalPath)) {
-          const tempPath = file.originalPath + `.tmp.rewind`;
+          const tempPath = `${file.originalPath}.tmp.rewind.${crypto.randomUUID()}`;
           fs.copyFileSync(file.originalPath, tempPath);
           backupOfCurrent.push({ originalPath: file.originalPath, tempPath });
         }
@@ -255,7 +304,10 @@ export class YoctoManager {
 
       // 2단계: 복구 진행
       for (const file of reversedFiles) {
-        if (fs.existsSync(file.backupPath)) {
+        if (isExistingSymlink(file.originalPath) || !this.isInsideWorkspace(file.originalPath)) {
+          throw new Error(`Refusing to overwrite symlink or out-of-workspace target: ${file.originalPath}`);
+        }
+        if (fs.existsSync(file.backupPath) && !isExistingSymlink(file.backupPath)) {
           fs.mkdirSync(path.dirname(file.originalPath), { recursive: true });
           fs.copyFileSync(file.backupPath, file.originalPath);
           restored++;
@@ -354,12 +406,12 @@ export class YoctoManager {
     }
   }
 
-  /** vz_refactor 백업(~/.vibezoo-backup/*.bak) 감시 → AI 편집도 되감기 가능 */
+  /** vz_refactor 백업(<vibezooHome>/.vibezoo-backup/*.bak) 감시 → AI 편집도 되감기 가능 */
   private startAiBackupWatcher(context: vscode.ExtensionContext): void {
     try {
       const folders = vscode.workspace.workspaceFolders;
       if (!folders || folders.length === 0) return;
-      const backupRoot = path.join(os.homedir(), '.vibezoo-backup');
+      const backupRoot = vibezooBackupDir();
       const watcher = vscode.workspace.createFileSystemWatcher(
         new vscode.RelativePattern(vscode.Uri.file(backupRoot), '**/*.bak')
       );
@@ -549,15 +601,26 @@ export class YoctoManager {
     return { folderPath, rel };
   }
 
-  /** 대상 경로가 현재 워크스페이스 내부인지 검사 (복원 containment) */
+  /** 대상 경로가 현재 워크스페이스 내부인지 검사 (심볼릭 링크 탈출 차단 포함) */
   private isInsideWorkspace(targetPath: string): boolean {
     if (!path.isAbsolute(targetPath)) return false;
     const folders = vscode.workspace.workspaceFolders;
     if (!folders || folders.length === 0) return false;
 
+    // Reject symlinks directly at the target path before any restore.
+    if (isExistingSymlink(targetPath)) return false;
+
+    // Resolve the real physical path of the nearest existing ancestor so parent
+    // symlinks cannot escape the workspace root.
+    const realTarget = resolveRealPathAllowMissing(targetPath);
+    if (!realTarget) return false;
+
     for (const folder of folders) {
-      const rel = path.relative(folder.uri.fsPath, targetPath);
-      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return true;
+      let realFolder = path.resolve(folder.uri.fsPath);
+      try {
+        realFolder = fs.realpathSync.native(folder.uri.fsPath);
+      } catch { /* keep resolved lexical root */ }
+      if (isStrictlyInsideDir(realFolder, realTarget)) return true;
     }
     return false;
   }

@@ -55,8 +55,8 @@ struct CatalogEntry {
 // Indexed by the Msg enum.
 constexpr std::array<CatalogEntry, 2> kCatalog = {{
     {
-        "usage: vibezoo [--version [--json]] | serve-stdio | install | uninstall --tools zoo-code [--zoo-settings <path>] [--json] | doctor | config default|validate | list-tools | error",
-        "사용법: vibezoo [--version [--json]] | serve-stdio | install | uninstall --tools zoo-code [--zoo-settings <경로>] [--json] | doctor | config default|validate | list-tools | error",
+        "usage: vibezoo [--version [--json]] | serve-stdio | install | uninstall --tools <target> [--zoo-settings <path>] [--json] | doctor [--json] [--workspace <dir>] [--zoo-settings <path>] | config default|validate | list-tools | error [--lang <tag>]",
+        "사용법: vibezoo [--version [--json]] | serve-stdio | install | uninstall --tools <target> [--zoo-settings <경로>] [--json] | doctor [--json] [--workspace <dir>] [--zoo-settings <경로>] | config default|validate | list-tools | error [--lang <tag>]",
     },
     {
         "is not yet implemented in this build",

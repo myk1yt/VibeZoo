@@ -80,6 +80,48 @@ export function resolveGitExecutable(
   return findExistingFile(candidates);
 }
 
+/** Minimal allowlisted environment keys passed to child git processes. */
+const ALLOWED_GIT_ENV_KEYS: ReadonlySet<string> = new Set([
+  'PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
+  'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'LANG', 'LC_ALL',
+]);
+const ALLOWED_GIT_ENV_KEYS_UPPER: ReadonlySet<string> = new Set(
+  [...ALLOWED_GIT_ENV_KEYS].map((k) => k.toUpperCase()),
+);
+
+/** Prepend hardened git `-c` flags disabling hooks, fsmonitor, external diff, pager, ssh, and ext protocol. */
+export function buildHardenedGitArgs(args: string[], platform: string = process.platform): string[] {
+  const nullHooksPath = platform === 'win32' ? 'NUL' : '/dev/null';
+  return [
+    '-c', 'core.fsmonitor=false',
+    '-c', `core.hooksPath=${nullHooksPath}`,
+    '-c', 'protocol.ext.allow=never',
+    '-c', 'credential.helper=',
+    '-c', 'core.sshCommand=false',
+    '-c', 'diff.external=',
+    '-c', 'core.pager=cat',
+    ...args,
+  ];
+}
+
+/** Filter process environment down to a minimal allowlist so secrets are not inherited by git. */
+export function buildSafeGitEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    const allowed = platform === 'win32'
+      ? ALLOWED_GIT_ENV_KEYS_UPPER.has(k.toUpperCase())
+      : ALLOWED_GIT_ENV_KEYS.has(k);
+    if (allowed) out[k] = v;
+  }
+  out.GIT_CONFIG_NOSYSTEM = '1';
+  out.GIT_TERMINAL_PROMPT = '0';
+  return out;
+}
+
 export class GitStashManager {
   private stashName: string | null = null;
   private yoloActive = false;
@@ -108,13 +150,14 @@ export class GitStashManager {
     return new Promise<string>((resolve, reject) => {
       child_process.execFile(
         gitExe,
-        args,
+        buildHardenedGitArgs(args),
         {
           cwd: this.cwd,
           timeout: GIT_TIMEOUT_MS,
           maxBuffer: GIT_MAX_BUFFER,
           windowsHide: true,
           shell: false,
+          env: buildSafeGitEnv(process.env),
         },
         (error, stdout) => (error ? reject(error) : resolve(String(stdout ?? ''))),
       );

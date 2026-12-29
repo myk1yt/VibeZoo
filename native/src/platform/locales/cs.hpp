@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsCs[] = {
     {"serve-stdio", "Spustit MCP stdio server (sem se připojuje Zoo Code)"},
     {"install", "Nainstalovat nebo upgradovat binární soubor, záznam Zoo Code v MCP, vlastní režimy"},
     {"uninstall", "Odebrat záznam vibezoo v MCP a vlastní režimy VibeZoo"},
-    {"doctor", "Kontrola stavu bez zápisů (8 kontrol; --json, --workspace <dir>)"},
+    {"doctor", "Kontrola stavu bez zápisů (9 kontrol; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Vypsat 6 nástrojů vz_* MCP (--json)"},
     {"config default", "Vypsat vestavěný výchozí config.json"},
     {"config validate", "Ověřit %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsCs[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsCs[] = {
-    {"--tools <target>", "Musí být zoo-code (povinné)"},
+    {"--tools <target>",
+     "Cíle: all|zoo-code|antigravity|claude-code|cursor|cline (povinné)"},
     {"--zoo-settings <path>",
      "Explicitní cesta k mcp_settings.json Zoo Code (nebo jeho adresář)"},
     {"--json", "Vypsat strojově čitelnou zprávu JSON"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsCs[] = {
     {"--json", "Vypsat strojově čitelnou zprávu JSON"},
     {"--workspace <dir>",
      "Adresář pracovního prostoru ke kontrole (výchozí: aktuální adresář)"},
+    {"--zoo-settings <path>",
+     "Explicitní cesta k mcp_settings.json Zoo Code (nebo jeho adresář)"},
     {"-h, --help", "Zobrazit tuto nápovědu"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesCs[] = {
     {
         /* command */ "doctor",
         /* usage */ "Použití: vibezoo doctor [flags]",
-        /* summary */ "Kontrola stavu bez zápisů: provede 8 kontrol a ohlásí "
+        /* summary */ "Kontrola stavu bez zápisů: provede 9 kontrol a ohlásí "
                       "healthy|degraded|critical.\nNikdy nezapisuje na disk.",
         /* rows_label */ "Příznaky",
         /* rows */ kDoctorFlagsCs,

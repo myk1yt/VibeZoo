@@ -63,10 +63,8 @@ const getDateString = (): string => {
 const DROPZONE_CACHE_DIR = () => path.join(UPLOADS_DIR(), getDateString());
 
 // ── 웹뷰 CSP / nonce ──────────────────────────────────────
-// 패널마다 실제로 쓰는 지시어만 연다. Fabric.js는 CDN이 아니라 VSIX에 번들된
-// media/fabric.min.js를 webview URI로 로드하고, Mermaid CDN은 Diagram 패널에만 남긴다.
-const MERMAID_CDN = 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js';
-const MERMAID_ORIGIN = 'https://cdn.jsdelivr.net';
+// 패널마다 실제로 쓰는 지시어만 연다. Fabric.js와 Mermaid.js 모두 CDN이 아니라
+// VSIX에 번들된 media/*.min.js를 webview URI로 로드한다.
 /** webview.cspSource를 읽을 수 없는 환경(테스트 목 등)의 기본 출처. */
 const FALLBACK_CSP_SOURCE = 'https://*.vscode-cdn.net';
 
@@ -84,28 +82,55 @@ export function whiteboardCsp(cspSource: string, nonce: string): string {
 export function dropzoneCsp(cspSource: string, nonce: string): string {
   return `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:;`;
 }
-/** UI Preview: nonce 스크립트 + 샌드박스 srcdoc iframe만. */
+/** UI Preview: nonce-only scripts + sandboxed srcdoc iframe (inline script tags are nonce-stamped). */
 export function uiPreviewCsp(cspSource: string, nonce: string): string {
-  // 'unsafe-inline' is required for the sandboxed srcdoc iframe: about:srcdoc
-  // documents inherit this CSP (CSP3 local-scheme rule) and AI-generated
-  // preview code carries no nonce. The iframe is sandboxed without
-  // allow-same-origin, so the inline script cannot reach extension state.
-  return `default-src 'none'; script-src 'nonce-${nonce}' 'unsafe-inline'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:; frame-src 'self' data: blob:;`;
+  return `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:; frame-src 'self' data: blob:;`;
 }
-/** Diagram: Mermaid v10이 필요한 만큼만 격리 허용 — CDN은 이 패널에만 남는다. */
+/** Diagram: bundled local Mermaid.js + strict nonce CSP (no CDN, no unsafe-eval, no connect-src). */
 export function diagramCsp(cspSource: string, nonce: string): string {
-  return `default-src 'none'; script-src 'nonce-${nonce}' ${MERMAID_ORIGIN} 'unsafe-eval'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:; font-src data:; connect-src ${MERMAID_ORIGIN};`;
+  return `default-src 'none'; script-src ${cspSource} 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${cspSource} data: blob:; font-src data:;`;
 }
 
-// ── Dropzone 소스 검증 (FIX-018) ───────────────────────────
+// ── Dropzone 소스 검증 (FIX-018, FUP-023) ──────────────────
 export const LOCAL_DROP_MAX_BYTES = 50 * 1024 * 1024;
 
 const SENSITIVE_PATH_CHAINS: readonly string[][] = [
   ['.ssh'],
   ['.aws'],
   ['.gnupg'],
+  ['.kube'],
+  ['.docker'],
+  ['.config', 'gh'],
+  ['.gemini'],
+  ['.claude'],
+  ['.vibezoo', 'config.json'],
   ['appdata', 'roaming', 'code', 'user', 'globalstorage'],
+  ['appdata', 'roaming', 'code - insiders', 'user', 'globalstorage'],
+  ['library', 'application support', 'code', 'user', 'globalstorage'],
+  ['library', 'application support', 'code - insiders', 'user', 'globalstorage'],
+  ['.config', 'code', 'user', 'globalstorage'],
+  ['.config', 'code - insiders', 'user', 'globalstorage'],
 ];
+
+const SENSITIVE_BASENAMES: ReadonlySet<string> = new Set([
+  '.npmrc',
+  '.git-credentials',
+  '.netrc',
+  '_netrc',
+  '.pypirc',
+  'id_rsa',
+  'id_ed25519',
+  'credentials.json',
+]);
+
+/** Return true for UNC paths (`\\server\share`, `//server/share`, and mixed-separator spellings) and Win32 device paths (`\\?\`, `\\.\`). */
+export function isUncOrDevicePath(sourcePath: string): boolean {
+  const raw = String(sourcePath ?? '').trim();
+  // Normalize first: win32 accepts '/' as a separator, so `\/server/share`
+  // resolves to a real UNC path even though it matches neither literal prefix.
+  const normalized = path.win32.normalize(raw);
+  return normalized.startsWith('\\\\');
+}
 
 /**
  * 웹뷰가 보낸 fileName을 안전한 basename으로 정규화한다.
@@ -130,7 +155,7 @@ export function isPathInsideDir(parentDir: string, candidatePath: string): boole
   return candidate.startsWith(prefix);
 }
 
-/** 자격증명 디렉토리(.ssh/.aws/.gnupg/globalStorage)나 Windows 디렉토리의 복사를 차단한다. */
+/** Block credential dirs, sensitive dotfiles, external .env files, and Windows system dirs. */
 export function isSensitiveSourcePath(sourcePath: string): boolean {
   const raw = String(sourcePath ?? '');
   const segments = raw.split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
@@ -143,6 +168,14 @@ export function isSensitiveSourcePath(sourcePath: string): boolean {
       if (matched) return true;
     }
   }
+  const baseName = segments.length > 0 ? segments[segments.length - 1] : '';
+  if (SENSITIVE_BASENAMES.has(baseName)) return true;
+  if (baseName === '.env' || baseName.startsWith('.env.')) {
+    const folders = vscode.workspace.workspaceFolders;
+    const inOpenWorkspace = !!folders && path.isAbsolute(raw) &&
+      folders.some((f) => isPathInsideDir(f.uri.fsPath, raw));
+    if (!inOpenWorkspace) return true;
+  }
   const normalized = raw.replace(/\//g, '\\').toLowerCase();
   if (/^c:\\windows(\\|$)/.test(normalized)) return true;
   const systemRoot = process.env.SystemRoot || process.env.WINDIR;
@@ -151,6 +184,17 @@ export function isSensitiveSourcePath(sourcePath: string): boolean {
     if (normalized === root || normalized.startsWith(root + '\\')) return true;
   }
   return false;
+}
+
+/** Resolve the absolute path to Windows PowerShell to avoid PATH hijacking. */
+export function resolvePowerShellExecutable(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(
+    env.SystemRoot || 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -553,7 +597,7 @@ export class VisualVibePanels {
       content.image
     ) {
       if (!this.whiteboardPanel) this.openWhiteboard();
-      this.postToWhiteboard({ type: 'loadLatestScreenshot', dataUrl: content.image });
+      this.postToWhiteboard({ type: 'loadLatestScreenshot', dataUrl: content.image, silent: true });
       return;
     }
 
@@ -597,6 +641,17 @@ export class VisualVibePanels {
   /** 번들된 media/fabric.min.js의 webview URI (CDN 미사용, FIX-072) */
   private fabricScriptUri(webview?: vscode.Webview): string {
     const uri = vscode.Uri.file(path.join(this.mediaDir(), 'fabric.min.js'));
+    if (webview && typeof webview.asWebviewUri === 'function') {
+      try {
+        return webview.asWebviewUri(uri).toString();
+      } catch { /* fall through */ }
+    }
+    return uri.fsPath;
+  }
+
+  /** Webview URI for the bundled local media/mermaid.min.js (no external CDN). */
+  private mermaidScriptUri(webview?: vscode.Webview): string {
+    const uri = vscode.Uri.file(path.join(this.mediaDir(), 'mermaid.min.js'));
     if (webview && typeof webview.asWebviewUri === 'function') {
       try {
         return webview.asWebviewUri(uri).toString();
@@ -705,7 +760,10 @@ export class VisualVibePanels {
 
   /** 캡처 도구 실행 → 클립보드 이미지를 Whiteboard에 자동 로드 */
   private handleCaptureScreenshot(): void {
-    const tmpFile = path.join(os.tmpdir(), `vibezoo-capture-${Date.now()}.png`);
+    const tmpFile = path.join(
+      os.tmpdir(),
+      `vibezoo-capture-${process.pid}-${crypto.randomBytes(8).toString('hex')}.png`,
+    );
 
     const finalize = (err: Error | null): void => {
       if (err) {
@@ -734,8 +792,8 @@ export class VisualVibePanels {
     };
 
     if (process.platform === 'win32') {
-      // S-SEC3: shell exec 금지 — tmpFile을 -Command 문자열에 절대 삽입하지 않고 env로 전달
-      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', buildScreenclipScript()], {
+      // S-SEC3/FUP-035: shell-free execFile with absolute powershell.exe path; pass tmpFile via env.
+      execFile(resolvePowerShellExecutable(), ['-NoProfile', '-NonInteractive', '-Command', buildScreenclipScript()], {
         timeout: CAPTURE_TIMEOUT_MS,
         windowsHide: true,
         env: { ...process.env, VIBEZOO_TMP_PNG: tmpFile },
@@ -773,7 +831,7 @@ export class VisualVibePanels {
       'vibezoo-ui-preview',
       vscode.l10n.t('🖼️ VibeZoo UI Preview'),
       vscode.ViewColumn.Two,
-      { enableScripts: true, retainContextWhenHidden: true },
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
     );
 
     this.uiPreviewPanel.webview.html = this.uiPreviewHtml(this.uiPreviewPanel.webview);
@@ -814,7 +872,11 @@ export class VisualVibePanels {
       'vibezoo-diagram',
       vscode.l10n.t('📊 VibeZoo Diagram'),
       vscode.ViewColumn.Two,
-      { enableScripts: true, retainContextWhenHidden: true },
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.file(this.mediaDir())],
+      },
     );
 
     this.diagramPanel.webview.html = this.diagramHtml(diagramType, this.diagramPanel.webview);
@@ -838,11 +900,18 @@ export class VisualVibePanels {
       return this.dropzonePanel;
     }
 
+    const uploadsDir = UPLOADS_DIR();
+    try { fs.mkdirSync(uploadsDir, { recursive: true }); } catch { /* ignore */ }
+
     this.dropzonePanel = vscode.window.createWebviewPanel(
       'vibezoo-dropzone',
       vscode.l10n.t('📸 VibeZoo Drop Zone'),
       vscode.ViewColumn.Two,
-      { enableScripts: true, retainContextWhenHidden: true },
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.file(uploadsDir)],
+      },
     );
 
     this.dropzonePanel.webview.html = this.dropzoneHtml(this.dropzonePanel.webview);
@@ -886,6 +955,13 @@ export class VisualVibePanels {
       if (typeof sourcePath !== 'string' || sourcePath.trim() === '') {
         throw new Error(vscode.l10n.t('Drop rejected: source file not found.'));
       }
+      // Reject UNC/device paths BEFORE lstatSync to prevent outbound SMB NTLMv2 leaks.
+      if (isUncOrDevicePath(sourcePath)) {
+        throw new Error(vscode.l10n.t('Drop rejected: protected system or credential location.'));
+      }
+      if (isSensitiveSourcePath(sourcePath)) {
+        throw new Error(vscode.l10n.t('Drop rejected: protected system or credential location.'));
+      }
       let linkStat: fs.Stats;
       try {
         linkStat = fs.lstatSync(sourcePath);
@@ -901,7 +977,7 @@ export class VisualVibePanels {
       try {
         realSource = fs.realpathSync.native(sourcePath);
       } catch { /* keep original */ }
-      if (isSensitiveSourcePath(sourcePath) || isSensitiveSourcePath(realSource)) {
+      if (isUncOrDevicePath(realSource) || isSensitiveSourcePath(realSource)) {
         throw new Error(vscode.l10n.t('Drop rejected: protected system or credential location.'));
       }
 
@@ -982,8 +1058,16 @@ export class VisualVibePanels {
         throw new Error(vscode.l10n.t('Drop rejected: destination escapes the upload cache.'));
       }
 
-      const raw = String(dataBase64 ?? '').replace(/^data:[^;]+;base64,/, '');
+      const raw = String(dataBase64 ?? '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+      const padding = raw.endsWith('==') ? 2 : raw.endsWith('=') ? 1 : 0;
+      const estimatedBytes = Math.floor((raw.length * 3) / 4) - padding;
+      if (estimatedBytes > LOCAL_DROP_MAX_BYTES) {
+        throw new Error(vscode.l10n.t('Drop rejected: file exceeds the 50 MB limit.'));
+      }
       const buffer = Buffer.from(raw, 'base64');
+      if (buffer.length > LOCAL_DROP_MAX_BYTES) {
+        throw new Error(vscode.l10n.t('Drop rejected: file exceeds the 50 MB limit.'));
+      }
       fs.writeFileSync(destPath, buffer);
 
       // 2. LLM(에이전트)에게 제어권 넘기기: 클립보드에 경로 복사 후 알림
@@ -1309,7 +1393,10 @@ export class VisualVibePanels {
     }
     var sendRasterDebounced = debounce(sendRaster, ${RASTER_DEBOUNCE_MS});
 
+    var suppressRasterDepth = 0;
+
     function notifyCanvasChange() {
+      if (suppressRasterDepth > 0) return;
       sendRasterDebounced();
     }
 
@@ -1318,15 +1405,20 @@ export class VisualVibePanels {
     canvas.on('object:removed', notifyCanvasChange);
 
     // ── 공통 이미지 추가 함수 (data: 래스터 URL만 허용 — 외부 https URL/SVG는 SSRF/XSS 경로) ──
-    function addImageToCanvas(url) {
+    function addImageToCanvas(url, silent) {
       if (!url || url.indexOf('data:image/') !== 0) return;
       if (String(url).toLowerCase().indexOf('data:image/svg+xml') === 0) return;
       fabric.Image.fromURL(url, function (img) {
-        img.set({ left: 50, top: 50 });
-        img.scaleToWidth(Math.min(canvas.getWidth() * ${IMAGE_SCALE_FACTOR}, ${IMAGE_MAX_WIDTH}));
-        canvas.add(img);
-        canvas.renderAll();
-        notifyCanvasChange();
+        if (silent) suppressRasterDepth++;
+        try {
+          img.set({ left: 50, top: 50 });
+          img.scaleToWidth(Math.min(canvas.getWidth() * ${IMAGE_SCALE_FACTOR}, ${IMAGE_MAX_WIDTH}));
+          canvas.add(img);
+          canvas.renderAll();
+        } finally {
+          if (silent) suppressRasterDepth--;
+        }
+        if (!silent) notifyCanvasChange();
       });
     }
 
@@ -1488,7 +1580,7 @@ export class VisualVibePanels {
         return;
       }
       if (e.data.type === 'loadLatestScreenshot' && e.data.dataUrl) {
-        addImageToCanvas(e.data.dataUrl);
+        addImageToCanvas(e.data.dataUrl, !!e.data.silent);
       }
     });
 
@@ -1615,17 +1707,18 @@ export class VisualVibePanels {
 </div>
 <script nonce="${nonce}">
   var vscode = typeof acquireVsCodeApi !== 'undefined' ? acquireVsCodeApi() : null;
+  var PREVIEW_NONCE = ${JSON.stringify(nonce)};
+  function stampScriptNonces(html) {
+    return String(html).replace(/<script\\b(?![^>]*\\bnonce\\s*=)/gi, '<script nonce="' + PREVIEW_NONCE + '"');
+  }
   if (vscode) vscode.postMessage({ type: 'ready' });
 
   window.addEventListener('message', function (event) {
     if (!event.data || event.data.type !== 'render' || !event.data.code) return;
-    // HTML 엔티티 이스케이프 (srcdoc 속성용)
-    var code = event.data.code;
-    code = code.replace(/&/g, '&amp;');
-    code = code.replace(/"/g, '&quot;');
-    code = code.replace(/</g, '&lt;');
-    code = code.replace(/>/g, '&gt;');
-    document.body.innerHTML = '<iframe sandbox="allow-scripts" srcdoc="' + code + '"></iframe>';
+    var iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-scripts');
+    iframe.srcdoc = stampScriptNonces(event.data.code);
+    document.body.replaceChildren(iframe);
   });
 </script>
 </body></html>`;
@@ -1634,6 +1727,7 @@ export class VisualVibePanels {
   private diagramHtml(diagramType?: string, webview?: vscode.Webview): string {
     const nonce = newNonce();
     const csp = diagramCsp(cspSourceOf(webview), nonce);
+    const mermaidUri = escapeHtml(this.mermaidScriptUri(webview));
     const diagramTitle = escapeHtml(vscode.l10n.t('📊 VibeZoo Diagram')) + (diagramType ? ': ' + escapeHtml(diagramType) : '');
     return `<!DOCTYPE html>
 <html ${webviewRootAttrs()}><head>
@@ -1644,25 +1738,49 @@ export class VisualVibePanels {
   body { background: #1e1e1e; color: #ccc; font-family: sans-serif; padding: 20px; }
   #diagram { width: 100%; min-height: 80vh; }
 </style>
-<script nonce="${nonce}" src="${MERMAID_CDN}"></script>
+<script nonce="${nonce}" src="${mermaidUri}"></script>
 </head><body>
 <div class="placeholder">
   <h2>${diagramTitle}</h2>
   <div id="diagram"></div>
 </div>
 <script nonce="${nonce}">
-  mermaid.initialize({ startOnLoad: false, theme: 'dark' });
+  mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
   var mermaidRenderId = 0;
+  function sanitizeSvgElement(svgString) {
+    var doc = new DOMParser().parseFromString(String(svgString), 'image/svg+xml');
+    var svgEl = doc.documentElement;
+    if (!svgEl || svgEl.nodeName.toLowerCase() !== 'svg') {
+      throw new Error('Invalid SVG output');
+    }
+    svgEl.querySelectorAll('script').forEach(function (el) { el.remove(); });
+    svgEl.querySelectorAll('foreignObject script, foreignObject iframe, foreignObject object, foreignObject embed').forEach(function (el) { el.remove(); });
+    var allEls = [svgEl].concat(Array.prototype.slice.call(svgEl.querySelectorAll('*')));
+    allEls.forEach(function (el) {
+      var attrs = Array.prototype.slice.call(el.attributes);
+      attrs.forEach(function (attr) {
+        var name = attr.name.toLowerCase();
+        var val = String(attr.value || '').trim().toLowerCase();
+        if (name.indexOf('on') === 0) {
+          el.removeAttribute(attr.name);
+        } else if ((name === 'href' || name === 'xlink:href' || name === 'src' || name === 'formaction') && val.replace(/\\s+/g, '').indexOf('javascript:') === 0) {
+          el.removeAttribute(attr.name);
+        }
+      });
+    });
+    return document.importNode(svgEl, true);
+  }
   window.addEventListener('message', async function (event) {
     if (!event.data || event.data.type !== 'render' || !event.data.mermaidCode) return;
     var container = document.getElementById('diagram');
-    container.innerHTML = '';
+    container.replaceChildren();
     var uniqueId = 'mermaid-diagram-' + (++mermaidRenderId);
     try {
       var result = await mermaid.render(uniqueId, event.data.mermaidCode);
-      container.innerHTML = result.svg;
+      var imported = sanitizeSvgElement(result.svg);
+      container.replaceChildren(imported);
     } catch (err) {
-      container.innerHTML = '';
+      container.replaceChildren();
       var errorEl = document.createElement('p');
       errorEl.style.color = '#f44747';
       errorEl.innerText = ${JSON.stringify(vscode.l10n.t('Mermaid render error'))} + ': ' + (err.message || String(err));

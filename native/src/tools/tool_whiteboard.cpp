@@ -37,6 +37,9 @@ constexpr std::size_t kMaxDrawCommands = 1000;
 // Inline image budget: base64 payloads above 3.5 MiB are dropped from the
 // read response (the MCP envelope itself is capped at 4 MiB / Zoo Code 10 MiB).
 constexpr std::size_t kMaxInlineImageBase64Bytes = 3584 * 1024;
+// Screen capture PNG cap: keeps base64-encoded whiteboard.json within the
+// extension's 16 MiB+ read budget (matches platform_win32.cpp).
+constexpr std::size_t kMaxWhiteboardCapturePngBytes = 16u * 1024u * 1024u;
 
 std::string format_str(const char* fmt, ...) {
     char buf[512];
@@ -171,7 +174,26 @@ bool is_allowed_image_data_uri(const std::string& uri) {
     const bool subtype_ok = subtype == "png" || subtype == "jpeg" || subtype == "jpg" ||
                             subtype == "gif" || subtype == "bmp" || subtype == "webp";
     if (!subtype_ok) return false;
-    return uri.compare(semi, 8, ";base64,") == 0;
+    if (uri.compare(semi, 8, ";base64,") != 0) return false;
+    const std::string_view payload(uri.data() + semi + 8, uri.size() - (semi + 8));
+    std::size_t data_chars = 0;
+    std::size_t pad_chars = 0;
+    bool seen_pad = false;
+    for (const char c : payload) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') continue;
+        if (c == '=') {
+            seen_pad = true;
+            ++pad_chars;
+            if (pad_chars > 2) return false;
+            continue;
+        }
+        if (seen_pad) return false;
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '+' || c == '/';
+        if (!ok) return false;
+        ++data_chars;
+    }
+    return data_chars > 0;
 }
 
 std::string image_uri_error(const std::string& uri, std::size_t index) {
@@ -1002,7 +1024,9 @@ std::string build_screenshot_analysis_impl(const std::vector<std::uint8_t>& png,
     } else if (ocr.ok && !ocr.text.empty()) {
         report += "- Engine: tesseract\n";
         report += format_str("- Words: %d\n- Lines: %d\n\n", ocr.word_count, ocr.line_count);
-        report += md_code_block("text", truncate_utf8(ocr.text, 4000)) + "\n";
+        report += wrap_untrusted_content(
+                      "whiteboard_ocr", md_code_block("text", truncate_utf8(ocr.text, 4000))) +
+                  "\n";
     } else if (ocr.ok) {
         report += "- No text detected in image.\n";
     } else {
@@ -1015,8 +1039,13 @@ mcp::ToolResult capture_screen(bool analyze, const std::string& workspace_root) 
     std::vector<std::uint8_t> png;
     if (!platform::capture_screen_png(png) || png.empty()) {
         return error_result(
-            "vz_whiteboard(capture): screen capture failed (no interactive desktop or BitBlt "
-            "error)");
+            "vz_whiteboard(capture): screen capture failed (no interactive desktop, BitBlt "
+            "error, or captured PNG exceeded the 16 MiB cap)");
+    }
+    if (png.size() > kMaxWhiteboardCapturePngBytes) {
+        return error_result(format_str(
+            "vz_whiteboard(capture): captured PNG exceeds 16 MiB whiteboard cap (%zu bytes)",
+            png.size()));
     }
     const vision::ImageProbe probe = vision::probe_image_bytes(png.data(), png.size());
     if (!probe.ok) {

@@ -2,10 +2,31 @@
 // Self-contained implementation; deliberately does NOT link crypt32 for hashing.
 #include "crypto_hash.hpp"
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <cstring>
-#include <random>
+#include <limits>
+#include <stdexcept>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <stdlib.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
 
 namespace vibezoo::crypto {
 
@@ -79,8 +100,11 @@ void compress(std::uint32_t state[8], const std::uint8_t block[64]) {
 }
 
 std::uint64_t random_u64() {
-    static thread_local std::mt19937_64 rng{std::random_device{}()};
-    return rng();
+    std::uint64_t v = 0;
+    if (!random_bytes(reinterpret_cast<std::uint8_t*>(&v), sizeof(v))) {
+        throw std::runtime_error("OS CSPRNG failure in random_u64");
+    }
+    return v;
 }
 
 }  // namespace
@@ -208,11 +232,68 @@ std::vector<std::uint8_t> base64_decode(std::string_view text) {
     return out;
 }
 
+bool random_bytes(std::uint8_t* out, std::size_t len) {
+    if (len == 0) return true;
+    if (out == nullptr) return false;
+#ifdef _WIN32
+    constexpr std::size_t kMaxChunk = static_cast<std::size_t>(std::numeric_limits<ULONG>::max());
+    std::size_t offset = 0;
+    while (offset < len) {
+        const ULONG chunk = static_cast<ULONG>(std::min(len - offset, kMaxChunk));
+        if (::BCryptGenRandom(nullptr, out + offset, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+#elif defined(__APPLE__)
+    ::arc4random_buf(out, len);
+    return true;
+#else
+    std::size_t offset = 0;
+#if defined(__linux__)
+    while (offset < len) {
+        const ssize_t n = ::getrandom(out + offset, len - offset, 0);
+        if (n > 0) {
+            offset += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS) break;  // fall back to /dev/urandom
+        return false;
+    }
+    if (offset == len) return true;
+#endif
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (offset < len) {
+        const ssize_t n = ::read(fd, out + offset, len - offset);
+        if (n > 0) {
+            offset += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        ::close(fd);
+        return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
+std::string random_hex(std::size_t byte_len) {
+    if (byte_len == 0) return {};
+    std::vector<std::uint8_t> bytes(byte_len, 0);
+    if (!random_bytes(bytes.data(), bytes.size())) {
+        throw std::runtime_error("OS CSPRNG failure in random_hex");
+    }
+    return hex_encode(bytes.data(), bytes.size());
+}
+
 std::string uuid4() {
     std::array<std::uint8_t, 16> bytes{};
-    for (int i = 0; i < 16; i += 8) {
-        const std::uint64_t r = random_u64();
-        for (int j = 0; j < 8; ++j) bytes[i + j] = static_cast<std::uint8_t>(r >> (j * 8));
+    if (!random_bytes(bytes.data(), bytes.size())) {
+        throw std::runtime_error("OS CSPRNG failure in uuid4");
     }
     bytes[6] = static_cast<std::uint8_t>((bytes[6] & 0x0Fu) | 0x40u);  // version 4
     bytes[8] = static_cast<std::uint8_t>((bytes[8] & 0x3Fu) | 0x80u);  // variant 10

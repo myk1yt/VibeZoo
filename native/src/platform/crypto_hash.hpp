@@ -41,6 +41,14 @@ std::string base64_encode(std::string_view data);
 // Returns an empty vector on invalid input.
 std::vector<std::uint8_t> base64_decode(std::string_view text);
 
+// Cryptographically secure random bytes from the OS CSPRNG
+// (BCryptGenRandom on Windows, arc4random_buf/getrandom/urandom on POSIX).
+// Returns true on success.
+bool random_bytes(std::uint8_t* out, std::size_t len);
+
+// Lowercase hex string representing `byte_len` CSPRNG bytes (2 * byte_len chars).
+std::string random_hex(std::size_t byte_len);
+
 // RFC 4122 UUIDv4 (random, version 4 + variant bits set), 36 chars with dashes.
 std::string uuid4();
 

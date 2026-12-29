@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 
@@ -254,6 +255,7 @@ std::optional<RgbImage> decode_rgb(const std::uint8_t* data, std::size_t size, s
         }
         return std::nullopt;
     }
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> raw_guard(raw, &stbi_image_free);
     RgbImage out;
     out.width = w;
     out.height = h;
@@ -280,7 +282,6 @@ std::optional<RgbImage> decode_rgb(const std::uint8_t* data, std::size_t size, s
             out.pixels[3 * i + 2] = static_cast<std::uint8_t>((b * a + 255u * (255u - a)) / 255u);
         }
     }
-    stbi_image_free(raw);
     if (!out.valid()) {
         if (error != nullptr) *error = "decoded image has invalid dimensions";
         return std::nullopt;
@@ -796,14 +797,14 @@ SsaResult analyze_ssa_v3(const RgbImage& original, const SsaOptions& options) {
                          });
         md += "\n### Dominant Colors (Median Cut)\n";
         const std::size_t show = std::min<std::size_t>(boxes.size(), 4);
+        const double denom = mpix.empty() ? 1.0 : static_cast<double>(mpix.size());
         for (std::size_t i = 0; i < show; ++i) {
             const int mr = std::clamp(static_cast<int>(std::llround(boxes[i].r)), 0, 255);
             const int mg = std::clamp(static_cast<int>(std::llround(boxes[i].g)), 0, 255);
             const int mb = std::clamp(static_cast<int>(std::llround(boxes[i].b)), 0, 255);
             md += format_str("- %s (%d,%d,%d) %.0f%%\n", color_name(mr, mg, mb).c_str(), mr, mg,
                              mb,
-                             100.0 * static_cast<double>(boxes[i].count) /
-                                 static_cast<double>(n));
+                             100.0 * static_cast<double>(boxes[i].count) / denom);
         }
     }
 

@@ -196,10 +196,15 @@ int main(int argc, char** argv) {
         mcp::ServerContext ctx;
         ctx.debug = platform::is_debug();
         std::error_code ec;
-        ctx.workspace_root = platform::path_to_utf8(
-                                 platform::canonical_or_lexical(
-                                     std::filesystem::current_path(ec)));
-        if (ec) ctx.workspace_root.clear();
+        if (const auto env_ws = platform::getenv_utf8("VIBEZOO_WORKSPACE_ROOT");
+            env_ws && !env_ws->empty()) {
+            ctx.workspace_root = platform::path_to_utf8(
+                platform::canonical_or_lexical(platform::path_from_utf8(*env_ws)));
+        } else {
+            ctx.workspace_root = platform::path_to_utf8(
+                platform::canonical_or_lexical(std::filesystem::current_path(ec)));
+            if (ec) ctx.workspace_root.clear();
+        }
 
         mcp::StdioServer server(ctx);
         return server.run(std::cin, stdout);  // 0 on stdin EOF / broken pipe

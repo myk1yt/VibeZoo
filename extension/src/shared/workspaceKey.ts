@@ -23,5 +23,7 @@ export const workspaceKey = (root: string): string => {
 // Native vibezoo_home() defaults to ~/.vibezoo; mirror it so the extension
 // resolves the same workspaces dir even when VIBEZOO_HOME is not in the
 // VS Code host environment (it is only injected into the spawned server).
-export const vibezooHome = (): string =>
-  process.env.VIBEZOO_HOME || path.join(os.homedir(), '.vibezoo');
+export const vibezooHome = (): string => {
+  const env = process.env.VIBEZOO_HOME?.trim();
+  return env && env.length > 0 ? env : path.join(os.homedir(), '.vibezoo');
+};

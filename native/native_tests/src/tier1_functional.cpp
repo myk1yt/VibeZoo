@@ -49,7 +49,8 @@ int main() {
     vztest::write_text(ws / "patch_me.txt",
                        "old value line\nkeep this line\n");
     vztest::write_text(ws / "rename_me.ts",
-                       "export function useTarget(targetName: number): number {\n"
+                       "export const targetName = 1;\n"
+                       "export function useTarget(): number {\n"
                        "  // targetName stays in this comment\n"
                        "  const msg = \"targetName in a string\";\n"
                        "  return targetName + 1;\n"
@@ -476,7 +477,7 @@ int main() {
         const std::string body = contents[0].value("text", "");
         const std::vector<std::uint8_t> digest = vibezoo::crypto::sha256(body);
         VZ_CHECK_MSG(vibezoo::crypto::hex_encode(digest.data(), digest.size()) ==
-                         "33e1665cd5ebfaa6ffa099e612cbdbae3973a73f049150c39eab988dcf98107b",
+                         "45bbf78653c666ea00d68df448fa444fd851379d53b1065c80b8c048d13c6061",
                      "served body SHA-256 matches the pinned spec hash");
         VZ_CHECK_MSG(body.find("vz_web(action: \"search\", query: ..., "
                                "engine: \"auto\"|\"exa\"|\"ddg\", max_results: 10)") !=

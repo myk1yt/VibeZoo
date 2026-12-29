@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -40,11 +41,9 @@ using json = mcp::json;
 constexpr std::size_t kMaxRemoteJsonDepth = 64;
 
 bool web_proxy_opted_in() {
-    static const bool enabled = [] {
-        const auto value = platform::getenv_utf8("VIBEZOO_WEB_PROXY");
-        return value && !value->empty();
-    }();
-    return enabled;
+    web::HttpClientOptions opts;
+    opts.use_proxy = false;
+    return web::proxy_transport_active(opts);
 }
 
 bool system_proxy_configured() {
@@ -64,32 +63,20 @@ bool system_proxy_configured() {
 #endif
 }
 
-// web.accept_language lives in config.json; this helper tolerates the key being
-// absent (older settings structs) and falls back to a neutral English header.
+// Reads settings::instance().web.accept_language on each call so hot-reload
+// takes effect immediately (FUP-027).
 std::string configured_accept_language() {
-    static const std::string value = [] {
-        const std::string fallback = "en-US,en;q=0.9";
-        const auto text = platform::read_file_text(platform::vibezoo_home() / "config.json",
-                                                   1024 * 1024);
-        if (!text) return fallback;
-        const json root = json::parse(*text, nullptr, false);
-        if (root.is_discarded() || !root.is_object()) return fallback;
-        const auto web = root.find("web");
-        if (web == root.end() || !web->is_object()) return fallback;
-        const auto lang = web->find("accept_language");
-        if (lang == web->end() || !lang->is_string()) return fallback;
-        std::string v = lang->get<std::string>();
-        for (char& c : v) {
-            if (c == '\r' || c == '\n' || c == '\0') c = ' ';
-        }
-        std::size_t begin = 0;
-        std::size_t end = v.size();
-        while (begin < end && (v[begin] == ' ' || v[begin] == '\t')) ++begin;
-        while (end > begin && (v[end - 1] == ' ' || v[end - 1] == '\t')) --end;
-        v = v.substr(begin, end - begin);
-        return v.empty() ? fallback : v;
-    }();
-    return value;
+    static constexpr const char* kFallback = "en-US,en;q=0.9";
+    std::string v = settings::instance().web.accept_language;
+    for (char& c : v) {
+        if (c == '\r' || c == '\n' || c == '\0') c = ' ';
+    }
+    std::size_t begin = 0;
+    std::size_t end = v.size();
+    while (begin < end && (v[begin] == ' ' || v[begin] == '\t')) ++begin;
+    while (end > begin && (v[end - 1] == ' ' || v[end - 1] == '\t')) --end;
+    v = v.substr(begin, end - begin);
+    return v.empty() ? std::string(kFallback) : v;
 }
 
 bool explicit_url_scheme(const std::string& url, std::string& scheme) {
@@ -438,12 +425,14 @@ bool expand_template(const std::string& input, const std::string& query, int max
 }
 
 json expand_json_value(const json& value, const std::string& query, int max_results,
-                       bool& ok, std::string& error) {
+                       bool& ok, std::string& error,
+                       const std::string& exa_key_fallback = {}) {
     if (value.is_string()) {
         const std::string& raw = value.get_ref<const std::string&>();
         if (raw == "{max_results}") return json(max_results);
         std::string expanded;
-        if (!expand_template(raw, query, max_results, false, expanded, error)) {
+        if (!expand_template(raw, query, max_results, false, expanded, error,
+                             exa_key_fallback)) {
             ok = false;
             if (error.empty()) error = "failed to expand engine request template";
             return json();
@@ -453,7 +442,8 @@ json expand_json_value(const json& value, const std::string& query, int max_resu
     if (value.is_array()) {
         json out = json::array();
         for (const auto& item : value) {
-            out.push_back(expand_json_value(item, query, max_results, ok, error));
+            out.push_back(expand_json_value(item, query, max_results, ok, error,
+                                            exa_key_fallback));
             if (!ok) {
                 if (error.empty()) error = "failed to expand engine request template";
                 return json();
@@ -464,7 +454,8 @@ json expand_json_value(const json& value, const std::string& query, int max_resu
     if (value.is_object()) {
         json out = json::object();
         for (auto it = value.begin(); it != value.end(); ++it) {
-            out[it.key()] = expand_json_value(it.value(), query, max_results, ok, error);
+            out[it.key()] = expand_json_value(it.value(), query, max_results, ok, error,
+                                              exa_key_fallback);
             if (!ok) {
                 if (error.empty()) error = "failed to expand engine request template";
                 return json();
@@ -513,7 +504,8 @@ bool prepare_engine_request(const settings::WebEngine& engine, const std::string
     }
     if (!engine.body.is_null() && !engine.body.empty()) {
         bool ok = true;
-        const json expanded = expand_json_value(engine.body, query, max_results, ok, error);
+        const json expanded =
+            expand_json_value(engine.body, query, max_results, ok, error, exa_key_fallback);
         if (!ok) {
             if (error.empty()) error = "failed to expand engine request template";
             return false;
@@ -600,14 +592,28 @@ std::size_t find_ascii_ci(const std::string& haystack, const char* needle, std::
 }
 
 std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
+    constexpr std::size_t kMaxHtmlStackDepth = 256;
+    constexpr std::size_t kMaxHtmlNodes = 200000;
     std::vector<HtmlNode> nodes;
     std::vector<std::size_t> stack;
+    // Maps open tag name -> stack positions (LIFO) for O(1) unmatched closing
+    // tag lookup and bounded linear time on deeply nested hostile HTML (FUP-027).
+    std::unordered_map<std::string, std::vector<std::size_t>> open_by_tag;
+    auto pop_to = [&](std::size_t new_size, std::size_t close_pos) {
+        while (stack.size() > new_size) {
+            const std::size_t idx = stack.back();
+            nodes[idx].end = close_pos;
+            auto it = open_by_tag.find(nodes[idx].tag);
+            if (it != open_by_tag.end() && !it->second.empty()) it->second.pop_back();
+            stack.pop_back();
+        }
+    };
     static const std::unordered_set<std::string> void_tags = {
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
         "meta", "param", "source", "track", "wbr",
     };
     std::size_t pos = 0;
-    while (pos < html.size()) {
+    while (pos < html.size() && nodes.size() < kMaxHtmlNodes) {
         const std::size_t open = html.find('<', pos);
         if (open == std::string::npos) break;
         if (html.compare(open, 4, "<!--") == 0) {
@@ -644,18 +650,10 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
             continue;
         }
         if (closing) {
-            for (std::size_t i = stack.size(); i-- > 0;) {
-                if (nodes[stack[i]].tag == name) {
-                    // Implicitly close every unclosed descendant still on the
-                    // stack, not only the matched ancestor: a stray <li>/<p>
-                    // would otherwise keep end == html.size() and swallow
-                    // every later result.
-                    for (std::size_t k = i; k < stack.size(); ++k) {
-                        nodes[stack[k]].end = open;
-                    }
-                    stack.resize(i);
-                    break;
-                }
+            const auto it = open_by_tag.find(name);
+            if (it != open_by_tag.end() && !it->second.empty()) {
+                // Implicitly close every unclosed descendant still on the stack.
+                pop_to(it->second.back(), open);
             }
             pos = tag_end + 1;
             continue;
@@ -670,18 +668,13 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
         if (!rawtext) {
             // HTML5 implicit end tags: a new <li> closes an open <li> in the
             // same list, <td>/<th>/<tr> close the preceding cell/row, and a
-            // block element closes an open <p>. Without this an unclosed
-            // result element keeps end == html.size() and swallows every
-            // later search result.
+            // block element closes an open <p>.
             const auto close_within = [&](const char* what,
                                           std::initializer_list<const char*> barriers) {
                 for (std::size_t k = stack.size(); k-- > 0;) {
                     const std::string& t = nodes[stack[k]].tag;
                     if (t == what) {
-                        for (std::size_t j = k; j < stack.size(); ++j) {
-                            nodes[stack[j]].end = open;
-                        }
-                        stack.resize(k);
+                        pop_to(k, open);
                         return true;
                     }
                     for (const char* barrier : barriers) {
@@ -708,8 +701,7 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
                 "p", "pre", "section", "table", "ul",
             };
             if (!stack.empty() && nodes[stack.back()].tag == "p" && p_closers.contains(name)) {
-                nodes[stack.back()].end = open;
-                stack.pop_back();
+                pop_to(stack.size() - 1, open);
             }
         }
         HtmlNode node;
@@ -725,9 +717,7 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
         const std::size_t index = nodes.size();
         nodes.push_back(std::move(node));
         if (!self_closing && rawtext) {
-            // RAWTEXT: markup inside <script>/<style> is data, not tags. A
-            // comparison such as `a < b` or `x !== "it's"` must not be parsed
-            // as an element or an unterminated attribute quote.
+            // RAWTEXT: markup inside <script>/<style> is data, not tags.
             const char* closer = name == "script" ? "</script" : "</style";
             const std::size_t close = find_ascii_ci(html, closer, tag_end + 1);
             const std::size_t content_end = close == std::string::npos ? html.size() : close;
@@ -740,7 +730,8 @@ std::vector<HtmlNode> parse_html_nodes(const std::string& html) {
             }
             continue;
         }
-        if (!self_closing && !void_tags.contains(name)) {
+        if (!self_closing && !void_tags.contains(name) && stack.size() < kMaxHtmlStackDepth) {
+            open_by_tag[name].push_back(stack.size());
             stack.push_back(index);
         } else {
             nodes[index].end = tag_end + 1;
@@ -987,8 +978,11 @@ std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
             }
             return {};
         }
+        web::HttpClientOptions validate_opts;
+        validate_opts.allow_local_network = false;
+        validate_opts.use_proxy = web_proxy_opted_in();
         const web::UrlValidation validation =
-            web::validate_url_and_resolve_ip(request.url, false);
+            web::validate_url_for_request(request.url, validate_opts);
         if (!validation.ok) {
             error = safe_url_validation_error(validation);
             return {};
@@ -1018,8 +1012,11 @@ std::vector<SearchHit> execute_engine(const settings::WebEngine& engine,
 
     web::HttpRequest request;
     if (!prepare_engine_request(engine, query, max_results, request, error)) return {};
+    web::HttpClientOptions validate_opts;
+    validate_opts.allow_local_network = false;
+    validate_opts.use_proxy = web_proxy_opted_in();
     const web::UrlValidation validation =
-        web::validate_url_and_resolve_ip(request.url, false);
+        web::validate_url_for_request(request.url, validate_opts);
     if (!validation.ok) {
         error = safe_url_validation_error(validation);
         return {};
@@ -1198,6 +1195,7 @@ mcp::ToolResult run_fetch(const json& args) {
     const bool is_html = content_type.find("text/html") != std::string::npos ||
                          content_type.find("application/xhtml") != std::string::npos ||
                          (content_type.empty() && looks_like_html(response.body));
+    std::string body_md;
     if (is_json) {
         // String-aware pre-scan first: it rejects a hostile document before a
         // 20k-deep DOM exists at all (its recursive destructor can overflow
@@ -1207,17 +1205,18 @@ mcp::ToolResult run_fetch(const json& args) {
                                      : json(json::value_t::discarded);
         if (parsed.is_discarded()) {
             if (!depth_ok) {
-                md += format_str(
+                body_md += format_str(
                     "- Remote JSON nesting exceeds the %zu-level display cap; body omitted.\n",
                     kMaxRemoteJsonDepth);
             } else {
-                md += md_code_block("json", truncate_utf8(response.body, max_len)) + "\n";
+                body_md += md_code_block("json", truncate_utf8(response.body, max_len)) + "\n";
             }
         } else if (!mcp::json_dom_depth_within(parsed, kMaxRemoteJsonDepth)) {
             // dump() recurses; a hostile remote document must not walk the
             // stack. Report the depth instead of formatting it.
-            md += format_str("- Remote JSON nesting exceeds the %zu-level display cap; body omitted.\n",
-                             kMaxRemoteJsonDepth);
+            body_md += format_str(
+                "- Remote JSON nesting exceeds the %zu-level display cap; body omitted.\n",
+                kMaxRemoteJsonDepth);
         } else {
             std::string formatted;
             try {
@@ -1225,19 +1224,20 @@ mcp::ToolResult run_fetch(const json& args) {
             } catch (const std::exception& e) {
                 formatted = std::string("(JSON formatting failed: ") + e.what() + ")";
             }
-            md += md_code_block("json", truncate_utf8(formatted, max_len)) + "\n";
+            body_md += md_code_block("json", truncate_utf8(formatted, max_len)) + "\n";
         }
     } else if (is_html) {
         bool truncated = false;
         std::string markdown = web::html_to_markdown(response.body, max_len, &truncated);
         if (markdown.empty()) markdown = "(no readable text content extracted)";
-        md += markdown + "\n";
+        body_md += markdown + "\n";
         if (truncated) {
-            md += "\n...[truncated at " + std::to_string(max_len) + " chars]\n";
+            body_md += "\n...[truncated at " + std::to_string(max_len) + " chars]\n";
         }
     } else {
-        md += truncate_utf8(response.body, max_len) + "\n";
+        body_md += truncate_utf8(response.body, max_len) + "\n";
     }
+    md += wrap_untrusted_content("web_fetch", body_md) + "\n";
     return text_result(md);
 }
 
@@ -1269,7 +1269,10 @@ bool validate_engine_url(const settings::WebEngine& engine, const std::string& q
     error.clear();
     std::string url;
     if (!expand_template(engine.url, query, max_results, true, url, error)) return false;
-    const web::UrlValidation validation = web::validate_url_and_resolve_ip(url, false);
+    web::HttpClientOptions validate_opts;
+    validate_opts.allow_local_network = false;
+    validate_opts.use_proxy = web_proxy_opted_in();
+    const web::UrlValidation validation = web::validate_url_for_request(url, validate_opts);
     if (!validation.ok) {
         error = safe_url_validation_error(validation);
         return false;
@@ -1376,12 +1379,14 @@ std::string format_search_results(const std::string& query, const SearchPlanResu
         }
         return out;
     };
+    std::string items;
     for (std::size_t i = 0; i < plan.hits.size(); ++i) {
-        md += format_str("%zu. [%s](%s)\n", i + 1, one_line(plan.hits[i].title).c_str(),
-                         markdown_url(plan.hits[i].url).c_str());
-        md += "   - URL: " + plan.hits[i].url + "\n";
-        md += "   - Summary: " + one_line(plan.hits[i].snippet) + "\n";
+        items += format_str("%zu. [%s](%s)\n", i + 1, one_line(plan.hits[i].title).c_str(),
+                            markdown_url(plan.hits[i].url).c_str());
+        items += "   - URL: " + plan.hits[i].url + "\n";
+        items += "   - Summary: " + one_line(plan.hits[i].snippet) + "\n";
     }
+    md += wrap_untrusted_content("web_search", items) + "\n";
     return md;
 }
 

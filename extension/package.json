@@ -114,6 +114,7 @@
         "vibezoo.binary.path": {
           "type": "string",
           "default": "",
+          "scope": "application",
           "description": "%vibezoo.binary.path.description%"
         },
         "vibezoo.yolo.enabled": {
@@ -190,6 +191,7 @@
     "l10n:export": "npx @vscode/l10n-dev export --outDir ./l10n ./src"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.90.0",
     "@vscode/l10n-dev": "^0.0.35",

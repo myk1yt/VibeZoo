@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsJa[] = {
     {"serve-stdio", "MCP stdio サーバーを起動 (Zoo Code がここに接続)"},
     {"install", "バイナリ、Zoo Code の MCP エントリ、カスタムモードをインストールまたはアップグレード"},
     {"uninstall", "vibezoo の MCP エントリと VibeZoo カスタムモードを削除"},
-    {"doctor", "読み取り専用のヘルスチェック (8 項目; --json, --workspace <dir>)"},
+    {"doctor", "読み取り専用のヘルスチェック (9 項目; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "6 つの vz_* MCP ツールを一覧表示 (--json)"},
     {"config default", "組み込みのデフォルト config.json を出力"},
     {"config validate", "%VIBEZOO_HOME%\\config.json を検証"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsJa[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsJa[] = {
-    {"--tools <target>", "zoo-code 必須"},
+    {"--tools <target>",
+     "対象: all|zoo-code|antigravity|claude-code|cursor|cline (必須)"},
     {"--zoo-settings <path>",
      "Zoo Code の mcp_settings.json の明示パス (またはそのディレクトリ)"},
     {"--json", "機械可読な JSON レポートを出力"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsJa[] = {
     {"--json", "機械可読な JSON レポートを出力"},
     {"--workspace <dir>",
      "検査するワークスペースディレクトリ (デフォルト: 現在のディレクトリ)"},
+    {"--zoo-settings <path>",
+     "Zoo Code の mcp_settings.json の明示パス (またはそのディレクトリ)"},
     {"-h, --help", "このヘルプを表示"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesJa[] = {
     {
         /* command */ "doctor",
         /* usage */ "使い方: vibezoo doctor [flags]",
-        /* summary */ "読み取り専用のヘルスチェック: 8 項目を実行し、\n"
+        /* summary */ "読み取り専用のヘルスチェック: 9 項目を実行し、\n"
                       "healthy|degraded|critical をレポート。ディスクに一切書き込みません。",
         /* rows_label */ "フラグ",
         /* rows */ kDoctorFlagsJa,

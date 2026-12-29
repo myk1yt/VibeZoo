@@ -33,8 +33,10 @@ std::filesystem::path confine_to_directory(const std::filesystem::path& root,
 
 // Builds a hardened git ProcessSpec running `git <subargs>` in `cwd`: injects
 // global config overrides that disable repo-controlled code execution
-// (-c core.fsmonitor=false -c core.hooksPath=NUL -c protocol.ext.allow=never
-// -c credential.helper=) and adds --no-textconv to `git diff` subcommands.
+// (-c core.fsmonitor=false -c core.hooksPath=(NUL|/dev/null)
+// -c protocol.ext.allow=never -c credential.helper= -c core.sshCommand=false
+// -c diff.external= -c core.pager=cat) and adds --no-textconv --no-ext-diff
+// to `git diff` subcommands.
 platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
                                              const std::filesystem::path& cwd,
                                              std::vector<std::wstring> subargs);
@@ -56,6 +58,11 @@ bool path_is_within(const std::filesystem::path& root, const std::filesystem::pa
 std::string md_code_block(std::string_view language, std::string_view code);
 std::string md_heading(int level, std::string_view text);
 std::string md_bullets(const std::vector<std::string>& items);
+
+// Wraps untrusted external content (web pages, search snippets, OCR, PDF/DOCX/
+// file text) in a nonce-delimited <untrusted_content> boundary tag and
+// neutralizes literal closing-tag sequences inside `body`.
+std::string wrap_untrusted_content(std::string_view source, std::string_view body);
 
 // ---------------------------------------------------------------------------
 // Truncation

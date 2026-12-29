@@ -114,9 +114,11 @@ ordered_json build_vibezoo_entry(const std::filesystem::path& command_path,
 
     if (zoo_code_extras) {
         entry["timeout"] = 120;
-        // FIX-001: least-privilege default for NEW entries: only the read-only
-        // code graph tool is auto-approved. Existing non-retired user
-        // additions are preserved on merge; retired names are purged.
+        // FIX-001 / FUP-008: least-privilege default for NEW entries: only the
+        // read-only code graph tool is auto-approved. If an existing entry
+        // holds the exact pre-Wave1 default set of all 6 tools (order-
+        // independent), downgrade it to ["vz_code_graph"]. Any custom user
+        // subset is preserved on merge; retired names are purged.
         ordered_json always = ordered_json::array();
         std::set<std::string> seen;
         always.push_back("vz_code_graph");
@@ -124,13 +126,30 @@ ordered_json build_vibezoo_entry(const std::filesystem::path& command_path,
         if (existing != nullptr) {
             const auto allow_it = existing->find("alwaysAllow");
             if (allow_it != existing->end() && allow_it->is_array()) {
+                std::set<std::string> existing_set;
+                bool has_non_string = false;
                 for (const auto& item : *allow_it) {
-                    if (!item.is_string()) continue;
+                    if (!item.is_string()) {
+                        has_non_string = true;
+                        continue;
+                    }
                     const std::string name = item.get<std::string>();
-                    if (seen.count(name) != 0) continue;
-                    if (is_retired_tool_name(name)) continue;
-                    seen.insert(name);
-                    always.push_back(name);
+                    if (!is_retired_tool_name(name)) existing_set.insert(name);
+                }
+                static const std::set<std::string> kPreWave1AllSix = {
+                    "vz_code_graph", "vz_refactor",     "vz_audit",
+                    "vz_whiteboard", "vz_inspect_file", "vz_web"};
+                const bool is_pre_wave1_default =
+                    !has_non_string && existing_set == kPreWave1AllSix;
+                if (!is_pre_wave1_default) {
+                    for (const auto& item : *allow_it) {
+                        if (!item.is_string()) continue;
+                        const std::string name = item.get<std::string>();
+                        if (seen.count(name) != 0) continue;
+                        if (is_retired_tool_name(name)) continue;
+                        seen.insert(name);
+                        always.push_back(name);
+                    }
                 }
             }
         }

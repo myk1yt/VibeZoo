@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsIt[] = {
     {"serve-stdio", "Avvia il server MCP stdio (Zoo Code si connette qui)"},
     {"install", "Installa o aggiorna il binario, la voce MCP di Zoo Code e le modalità personalizzate"},
     {"uninstall", "Rimuove la voce MCP vibezoo e le modalità personalizzate VibeZoo"},
-    {"doctor", "Controllo di integrità in sola lettura (8 controlli; --json, --workspace <dir>)"},
+    {"doctor", "Controllo di integrità in sola lettura (9 controlli; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Elenca i 6 strumenti MCP vz_* (--json)"},
     {"config default", "Stampa il config.json predefinito integrato"},
     {"config validate", "Valida %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsIt[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsIt[] = {
-    {"--tools <target>", "Deve essere zoo-code (obbligatorio)"},
+    {"--tools <target>",
+     "Destinazione/i: all|zoo-code|antigravity|claude-code|cursor|cline (obbligatorio)"},
     {"--zoo-settings <path>",
      "Percorso esplicito del mcp_settings.json di Zoo Code (o la sua directory)"},
     {"--json", "Stampa il report JSON leggibile dalla macchina"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsIt[] = {
     {"--json", "Stampa il report JSON leggibile dalla macchina"},
     {"--workspace <dir>",
      "Directory del workspace da ispezionare (predefinita: directory corrente)"},
+    {"--zoo-settings <path>",
+     "Percorso esplicito del mcp_settings.json di Zoo Code (o la sua directory)"},
     {"-h, --help", "Mostra questo aiuto"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesIt[] = {
     {
         /* command */ "doctor",
         /* usage */ "Uso: vibezoo doctor [flags]",
-        /* summary */ "Controllo di integrità in sola lettura: esegue 8 controlli e riporta\n"
+        /* summary */ "Controllo di integrità in sola lettura: esegue 9 controlli e riporta\n"
                       "healthy|degraded|critical. Non scrive mai su disco.",
         /* rows_label */ "Opzioni",
         /* rows */ kDoctorFlagsIt,

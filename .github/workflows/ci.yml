@@ -48,9 +48,6 @@ jobs:
       - name: Whiteboard file smoke
         run: node native/native_tests/scripts/smoke_whiteboard_file.js
 
-      - name: Zoo Code E2E
-        run: node native/native_tests/scripts/verify_zoocode_e2e.mjs
-
       - name: Extension install and compile
         working-directory: extension
         run: |
@@ -61,6 +58,28 @@ jobs:
       - name: Extension tests
         working-directory: extension
         run: node test/run-tests.js
+
+      - name: Zoo Code E2E
+        shell: pwsh
+        run: |
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vibezoo-e2e-" + [System.Guid]::NewGuid().ToString("N"))
+          $tmpHome = Join-Path $tmpDir "home"
+          $tmpSettings = Join-Path $tmpDir "mcp_settings.json"
+          New-Item -ItemType Directory -Force -Path $tmpHome | Out-Null
+          try {
+            $env:VIBEZOO_HOME = $tmpHome
+            $exe = (Resolve-Path "native/build/vibezoo.exe").Path
+            & $exe install --tools zoo-code --zoo-settings $tmpSettings --json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:VIBEZOO_E2E_EXE = $exe
+            $env:VIBEZOO_E2E_SETTINGS = $tmpSettings
+            node native/native_tests/scripts/verify_zoocode_e2e.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path $tmpDir) {
+              [System.IO.Directory]::Delete($tmpDir, $true)
+            }
+          }
 
       - name: Package VSIX (tag builds only)
         if: startsWith(github.ref, 'refs/tags/v')

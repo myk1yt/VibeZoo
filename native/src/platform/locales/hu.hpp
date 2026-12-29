@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsHu[] = {
     {"serve-stdio", "MCP stdio kiszolgáló futtatása (a Zoo Code ide csatlakozik)"},
     {"install", "A bináris, a Zoo Code MCP-bejegyzés és a custom modes telepítése vagy frissítése"},
     {"uninstall", "A vibezoo MCP-bejegyzés és a VibeZoo custom modes eltávolítása"},
-    {"doctor", "Csak olvasható állapotellenőrzés (8 ellenőrzés; --json, --workspace <dir>)"},
+    {"doctor", "Csak olvasható állapotellenőrzés (9 ellenőrzés; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "A 6 vz_* MCP-eszköz listázása (--json)"},
     {"config default", "A beépített alapértelmezett config.json kiírása"},
     {"config validate", "A %VIBEZOO_HOME%\\config.json ellenőrzése"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsHu[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsHu[] = {
-    {"--tools <target>", "Értéke zoo-code kell legyen (kötelező)"},
+    {"--tools <target>",
+     "Cél(ok): all|zoo-code|antigravity|claude-code|cursor|cline (kötelező)"},
     {"--zoo-settings <path>",
      "Explicit Zoo Code mcp_settings.json útvonal (vagy a könyvtára)"},
     {"--json", "Géppel olvasható JSON jelentés kiírása"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsHu[] = {
     {"--json", "Géppel olvasható JSON jelentés kiírása"},
     {"--workspace <dir>",
      "Vizsgálandó munkaterület-könyvtár (alapértelmezés: aktuális könyvtár)"},
+    {"--zoo-settings <path>",
+     "Explicit Zoo Code mcp_settings.json útvonal (vagy a könyvtára)"},
     {"-h, --help", "Ezen súgó megjelenítése"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesHu[] = {
     {
         /* command */ "doctor",
         /* usage */ "Használat: vibezoo doctor [flags]",
-        /* summary */ "Csak olvasható állapotellenőrzés: 8 ellenőrzést futtat, és "
+        /* summary */ "Csak olvasható állapotellenőrzés: 9 ellenőrzést futtat, és "
                      "healthy|degraded|critical\nállapotot jelent. Sosem ír lemezre.",
         /* rows_label */ "Kapcsolók",
         /* rows */ kDoctorFlagsHu,

@@ -193,22 +193,41 @@ bool parse_tag(std::string_view html, std::size_t i, Tag& tag, std::size_t& next
     constexpr std::size_t kMaxAttributeBytes = 16 * 1024;
     const std::size_t attrs_limit = std::min(n, attrs_start + kMaxAttributeBytes);
     char quote = 0;
+    std::size_t first_quote_open = std::string_view::npos;
     while (j < attrs_limit) {
         const char c = html[j];
         if (quote != 0) {
             if (c == quote) quote = 0;
         } else if (c == '"' || c == '\'') {
+            if (first_quote_open == std::string_view::npos) first_quote_open = j;
             quote = c;
         } else if (c == '>') {
             break;
         } else if (c == '<') {
-            parser.no_gt_after = j;
+            // Memoize only positions scanned entirely before the first quote
+            // opened: after that point this scan's quote state may differ from
+            // a re-scan at an inner '<' (e.g. a closed quote hiding <script>).
+            const std::size_t bound = first_quote_open == std::string_view::npos
+                                          ? j
+                                          : std::min(j, first_quote_open);
+            if (parser.no_gt_after == std::string_view::npos || bound > parser.no_gt_after) {
+                parser.no_gt_after = bound;
+            }
             return false;
         }
         ++j;
     }
     if (j >= attrs_limit) {
-        parser.no_gt_after = j;
+        if (quote == 0) {
+            // Memoize only when outside quotes so an unclosed attribute quote
+            // cannot poison no_gt_after across following tags (e.g. <script>).
+            const std::size_t bound = first_quote_open == std::string_view::npos
+                                          ? j
+                                          : std::min(j, first_quote_open);
+            if (parser.no_gt_after == std::string_view::npos || bound > parser.no_gt_after) {
+                parser.no_gt_after = bound;
+            }
+        }
         return false;
     }
     const std::size_t attrs_end = j;
@@ -370,9 +389,13 @@ struct Converter {
 
     struct LinkState {
         std::string href;
+        bool has_text = false;
+        bool opened_in_cell = false;
+        std::size_t opened_table_depth = 0;
+        int opened_row_index = -1;  // Matches TableState::row_index (int)
+        std::size_t opened_cell_index = 0;
         std::size_t out_size = 0;
         std::size_t cell_size = 0;
-        bool has_text = false;
     };
     std::vector<LinkState> links;
 
@@ -414,6 +437,10 @@ struct Converter {
     void reserve_title() {
         title = trim_copy(title_buf);
         title_buf.clear();
+        if (title.empty()) {
+            title_prefix.clear();
+            return;
+        }
         title_prefix = "# " + title + "\n\n";
         if (title_prefix.size() > max_length) {
             title_prefix.resize(max_length);
@@ -580,8 +607,16 @@ struct Converter {
             link.href = escape_href_parentheses(get_attr(tag.attrs, "href"));
             links.push_back(std::move(link));
             if (!links.back().href.empty()) markup("[");
-            links.back().out_size = out.size();
-            links.back().cell_size = in_cell() ? tables.back().cell_text.size() : 0;
+            LinkState& current = links.back();
+            current.opened_in_cell = in_cell();
+            if (current.opened_in_cell) {
+                current.opened_table_depth = tables.size();
+                current.opened_row_index = tables.back().row_index;
+                current.opened_cell_index = tables.back().row_cells.size();
+                current.cell_size = tables.back().cell_text.size();
+            } else {
+                current.out_size = out.size();
+            }
             return;
         }
         if (links.empty()) return;
@@ -589,9 +624,20 @@ struct Converter {
         links.pop_back();
         if (link.href.empty()) return;
         if (!link.has_text) {
-            if (in_cell()) {
-                if (tables.back().cell_text.size() == link.cell_size) tables.back().cell_text.pop_back();
-            } else if (!truncated && out.size() == link.out_size) {
+            if (link.opened_in_cell) {
+                if (in_cell() &&
+                    tables.size() == link.opened_table_depth &&
+                    tables.back().row_index == link.opened_row_index &&
+                    tables.back().row_cells.size() == link.opened_cell_index &&
+                    tables.back().cell_text.size() == link.cell_size &&
+                    !tables.back().cell_text.empty() &&
+                    tables.back().cell_text.back() == '[') {
+                    tables.back().cell_text.pop_back();
+                }
+            } else if (!in_cell() && !truncated &&
+                       out.size() == link.out_size &&
+                       !out.empty() &&
+                       out.back() == '[') {
                 out.pop_back();
             }
             return;
@@ -798,6 +844,7 @@ struct Converter {
 
     void finish() {
         if (in_pre) finish_pre();
+        while (!tables.empty()) finish_table();
         while (!out.empty() && is_space_char(out.back())) out.pop_back();
         if (!title_prefix.empty() && out.rfind("# " + title, 0) != 0) out = title_prefix + out;
         fix_utf8_tail(out);

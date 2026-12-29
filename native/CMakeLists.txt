@@ -329,7 +329,7 @@ if(NOT EXISTS "${_vz_skill_md}")
 endif()
 file(READ "${_vz_skill_md}" _vz_skill_text)
 file(SHA256 "${_vz_skill_md}" _vz_skill_hash)
-if(NOT _vz_skill_hash STREQUAL "33e1665cd5ebfaa6ffa099e612cbdbae3973a73f049150c39eab988dcf98107b")
+if(NOT _vz_skill_hash STREQUAL "45bbf78653c666ea00d68df448fa444fd851379d53b1065c80b8c048d13c6061")
   message(FATAL_ERROR "search-tool-discipline SKILL.md SHA-256 drifted (${_vz_skill_hash}); update the pinned hash and re-verify")
 endif()
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/mcp/skill_embedded.hpp" _vz_skill_embedded)
@@ -384,7 +384,7 @@ target_link_libraries(vibezoo PRIVATE
   vibezoo_miniz)
 
 if(WIN32)
-  target_link_libraries(vibezoo PRIVATE winhttp ws2_32 advapi32 shell32 gdi32 user32 crypt32)
+  target_link_libraries(vibezoo PRIVATE winhttp ws2_32 advapi32 shell32 gdi32 user32 crypt32 bcrypt)
 elseif(APPLE)
   find_library(_curl_lib curl REQUIRED)
   target_link_libraries(vibezoo PRIVATE ${_curl_lib}

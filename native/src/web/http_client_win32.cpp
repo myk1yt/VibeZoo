@@ -229,12 +229,197 @@ WebProxyConfig web_proxy_config(bool api_opt_in) {
 }
 
 // ---------------------------------------------------------------------------
-// Pre-connect peer guard (FIX-002)
+// Automatic proxy resolution (FUP-026)
+// ---------------------------------------------------------------------------
+bool host_matches_bypass_pattern(std::string_view host, std::string_view pattern) {
+    std::size_t hi = 0;
+    std::size_t pi = 0;
+    std::size_t star = std::string_view::npos;
+    std::size_t match = 0;
+    while (hi < host.size()) {
+        if (pi < pattern.size() &&
+            std::tolower(static_cast<unsigned char>(pattern[pi])) ==
+                std::tolower(static_cast<unsigned char>(host[hi]))) {
+            ++hi;
+            ++pi;
+        } else if (pi < pattern.size() && pattern[pi] == '*') {
+            star = pi++;
+            match = hi;
+        } else if (star != std::string_view::npos) {
+            pi = star + 1;
+            hi = ++match;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.size() && pattern[pi] == '*') ++pi;
+    return pi == pattern.size();
+}
+
+bool url_matches_proxy_bypass(std::string_view host, std::string_view bypass) {
+    std::size_t i = 0;
+    while (i < bypass.size()) {
+        while (i < bypass.size() &&
+               (bypass[i] == ';' || bypass[i] == ' ' || bypass[i] == '\t')) {
+            ++i;
+        }
+        const std::size_t start = i;
+        while (i < bypass.size() && bypass[i] != ';' && bypass[i] != ' ' &&
+               bypass[i] != '\t') {
+            ++i;
+        }
+        const std::string_view entry = bypass.substr(start, i - start);
+        if (entry.empty()) continue;
+        if (lower_ascii(entry) == "<local>") {
+            if (host.find('.') == std::string_view::npos) return true;
+            continue;
+        }
+        if (host_matches_bypass_pattern(host, entry)) return true;
+    }
+    return false;
+}
+
+bool static_proxy_covers_scheme(std::string_view proxy_list, std::string_view scheme) {
+    if (proxy_list.empty()) return false;
+    if (proxy_list.find('=') == std::string_view::npos) return true;
+    const std::string want = lower_ascii(scheme);
+    std::size_t i = 0;
+    while (i < proxy_list.size()) {
+        while (i < proxy_list.size() &&
+               (proxy_list[i] == ';' || proxy_list[i] == ' ' || proxy_list[i] == '\t')) {
+            ++i;
+        }
+        const std::size_t start = i;
+        while (i < proxy_list.size() && proxy_list[i] != ';' && proxy_list[i] != ' ' &&
+               proxy_list[i] != '\t') {
+            ++i;
+        }
+        const std::string_view entry = proxy_list.substr(start, i - start);
+        const std::size_t eq = entry.find('=');
+        if (eq == std::string_view::npos) continue;
+        if (lower_ascii(entry.substr(0, eq)) == want && eq + 1 < entry.size()) return true;
+    }
+    return false;
+}
+
+std::string build_canonical_url(const ParsedUrl& parsed) {
+    std::string url = parsed.scheme + "://";
+    if (parsed.is_ipv6_literal) {
+        url += "[" + parsed.host + "]";
+    } else {
+        url += parsed.host;
+    }
+    url += ":" + std::to_string(parsed.port);
+    url += parsed.path_query;
+    return url;
+}
+
+struct AutoProxyResolution {
+    bool uses_proxy = false;
+    std::wstring proxy_list;
+    std::wstring proxy_bypass;
+};
+
+AutoProxyResolution resolve_auto_proxy_for_url(const ParsedUrl& parsed, int timeout_ms) {
+    AutoProxyResolution out;
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (!::WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        return out;  // Fall back to DIRECT so SSRF peer checks stay enabled.
+    }
+    struct IeConfigGuard {
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG& c;
+        ~IeConfigGuard() {
+            if (c.lpszAutoConfigUrl != nullptr) ::GlobalFree(c.lpszAutoConfigUrl);
+            if (c.lpszProxy != nullptr) ::GlobalFree(c.lpszProxy);
+            if (c.lpszProxyBypass != nullptr) ::GlobalFree(c.lpszProxyBypass);
+        }
+    } ie_guard{ie};
+
+    const bool has_auto =
+        ie.fAutoDetect || (ie.lpszAutoConfigUrl != nullptr && *ie.lpszAutoConfigUrl != L'\0');
+    if (has_auto) {
+        const std::wstring ua = platform::utf8_to_utf16(kHttpClientUserAgent);
+        InternetHandle probe_session(::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                                                   0));
+        if (probe_session.valid()) {
+            const int probe_timeout = std::clamp(timeout_ms, 500, 10000);
+            ::WinHttpSetTimeouts(probe_session.handle, probe_timeout, probe_timeout, probe_timeout,
+                                 probe_timeout);
+            WINHTTP_AUTOPROXY_OPTIONS auto_opts{};
+            auto_opts.fAutoLogonIfChallenged = FALSE;
+            if (ie.lpszAutoConfigUrl != nullptr && *ie.lpszAutoConfigUrl != L'\0') {
+                auto_opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+                auto_opts.lpszAutoConfigUrl = ie.lpszAutoConfigUrl;
+            } else {
+                auto_opts.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
+                auto_opts.dwAutoDetectFlags =
+                    WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+            }
+            const std::wstring wide_url = platform::utf8_to_utf16(build_canonical_url(parsed));
+            WINHTTP_PROXY_INFO info{};
+            if (::WinHttpGetProxyForUrl(probe_session.handle, wide_url.c_str(), &auto_opts,
+                                        &info) != 0) {
+                struct ProxyInfoGuard {
+                    WINHTTP_PROXY_INFO& p;
+                    ~ProxyInfoGuard() {
+                        if (p.lpszProxy != nullptr) ::GlobalFree(p.lpszProxy);
+                        if (p.lpszProxyBypass != nullptr) ::GlobalFree(p.lpszProxyBypass);
+                    }
+                } info_guard{info};
+                if (info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY &&
+                    info.lpszProxy != nullptr && *info.lpszProxy != L'\0') {
+                    const std::string proxy_utf8 = platform::utf16_to_utf8(info.lpszProxy);
+                    const std::string bypass_utf8 =
+                        info.lpszProxyBypass != nullptr
+                            ? platform::utf16_to_utf8(info.lpszProxyBypass)
+                            : std::string();
+                    if (static_proxy_covers_scheme(proxy_utf8, parsed.scheme) &&
+                        !url_matches_proxy_bypass(parsed.host, bypass_utf8)) {
+                        out.uses_proxy = true;
+                        out.proxy_list = info.lpszProxy;
+                        if (info.lpszProxyBypass != nullptr) {
+                            out.proxy_bypass = info.lpszProxyBypass;
+                        }
+                        return out;
+                    }
+                }
+                return out;  // PAC/WPAD resolved to DIRECT.
+            }
+        }
+    }
+
+    if (ie.lpszProxy != nullptr && *ie.lpszProxy != L'\0') {
+        const std::string proxy_utf8 = platform::utf16_to_utf8(ie.lpszProxy);
+        const std::string bypass_utf8 =
+            ie.lpszProxyBypass != nullptr ? platform::utf16_to_utf8(ie.lpszProxyBypass)
+                                          : std::string();
+        if (static_proxy_covers_scheme(proxy_utf8, parsed.scheme) &&
+            !url_matches_proxy_bypass(parsed.host, bypass_utf8)) {
+            out.uses_proxy = true;
+            out.proxy_list = ie.lpszProxy;
+            if (ie.lpszProxyBypass != nullptr) {
+                out.proxy_bypass = ie.lpszProxyBypass;
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pre-connect peer guard (FIX-002, FUP-025)
 // ---------------------------------------------------------------------------
 struct PreConnectGuard {
     std::atomic<bool> blocked{false};
-    bool handle_closed = false;  // touched only on the WinHTTP caller thread
+    std::atomic<bool> handle_closed{false};
     HINTERNET request = nullptr;
+
+    ~PreConnectGuard() {
+        if (!handle_closed.load() && request != nullptr) {
+            ::WinHttpSetStatusCallback(request, nullptr, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS,
+                                       0);
+        }
+    }
 };
 
 // Parses the wide IP literal that NAME_RESOLVED / CONNECTING_TO_SERVER deliver
@@ -282,8 +467,9 @@ void CALLBACK preconnect_status_callback(HINTERNET /*handle*/, DWORD_PTR context
     // WinHttpSendRequest then fails with ERROR_WINHTTP_OPERATION_CANCELLED and
     // the peer never receives the request). Closing the connection or session
     // handle here does NOT stop the payload, so the request handle is closed.
-    if (!guard->handle_closed && guard->request != nullptr) {
-        guard->handle_closed = true;
+    if (!guard->handle_closed.exchange(true) && guard->request != nullptr) {
+        ::WinHttpSetStatusCallback(guard->request, nullptr, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS,
+                                   0);
         ::WinHttpCloseHandle(guard->request);
     }
 }
@@ -302,7 +488,8 @@ bool parse_web_proxy(std::string_view raw, int& mode_out, std::string& host_port
     error.clear();
     const std::string value = trim_ascii(raw);
     const std::string lower = lower_ascii(value);
-    if (value.empty() || lower == "0" || lower == "false" || lower == "off" || lower == "no") {
+    if (value.empty() || lower == "0" || lower == "false" || lower == "off" || lower == "no" ||
+        lower == "none" || lower == "direct") {
         mode_out = 0;
         return true;
     }
@@ -364,6 +551,16 @@ bool proxy_transport_active(const HttpClientOptions& options) {
     return web_proxy_config(options.use_proxy).mode != ProxyMode::Disabled;
 }
 
+bool proxy_applies_to_url(std::string_view url, const HttpClientOptions& options) {
+    const WebProxyConfig proxy = web_proxy_config(options.use_proxy);
+    if (!proxy.error.empty() || proxy.mode == ProxyMode::Disabled) return false;
+    if (proxy.mode == ProxyMode::Named) return true;
+    const ParsedUrl parsed = parse_url(url);
+    if (!parsed.valid) return false;
+    const int timeout = options.timeout_ms > 0 ? options.timeout_ms : 15000;
+    return resolve_auto_proxy_for_url(parsed, timeout).uses_proxy;
+}
+
 HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptions& options,
                                const ParsedUrl& parsed) {
     HttpResponse response;
@@ -386,25 +583,38 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
         response.error_code = "bad_proxy";
         return response;
     }
-    const bool proxy_active = proxy.mode != ProxyMode::Disabled;
+    const int timeout = options.timeout_ms > 0 ? options.timeout_ms : 15000;
+    bool proxy_active = false;
+    DWORD access_type = WINHTTP_ACCESS_TYPE_NO_PROXY;
+    std::wstring proxy_list;
+    if (proxy.mode == ProxyMode::Named) {
+        proxy_active = true;
+        access_type = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+        proxy_list = platform::utf8_to_utf16(proxy.host_port);
+    } else if (proxy.mode == ProxyMode::Automatic) {
+        // Resolve system proxy / PAC for this URL so DIRECT fallback retains
+        // full pre-connect and post-connect SSRF peer checks (FUP-026).
+        AutoProxyResolution resolved = resolve_auto_proxy_for_url(parsed, timeout);
+        if (resolved.uses_proxy && !resolved.proxy_list.empty()) {
+            proxy_active = true;
+            access_type = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            proxy_list = std::move(resolved.proxy_list);
+        }
+    }
     const std::wstring user_agent = platform::utf8_to_utf16(kHttpClientUserAgent);
-    // SSRF defense: without a proxy the TCP peer must remain the direct target
-    // for the rebinding checks, so the access type is NO_PROXY. Opting into
-    // VIBEZOO_WEB_PROXY is the documented SSRF/proxy trade-off: the proxy
-    // resolves and connects, so local DNS and the peer-IP checks no longer see
-    // the target (literal IPs and local host names are still rejected by URL
-    // validation before the transport is reached).
-    const DWORD access_type =
-        proxy.mode == ProxyMode::Named
-            ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
-            : (proxy.mode == ProxyMode::Automatic ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-                                                  : WINHTTP_ACCESS_TYPE_NO_PROXY);
-    const std::wstring named_proxy =
-        proxy.mode == ProxyMode::Named ? platform::utf8_to_utf16(proxy.host_port) : std::wstring();
-    InternetHandle session(::WinHttpOpen(user_agent.c_str(), access_type,
-                                         proxy.mode == ProxyMode::Named ? named_proxy.c_str()
-                                                                        : WINHTTP_NO_PROXY_NAME,
-                                         WINHTTP_NO_PROXY_BYPASS, 0));
+    // SSRF defense: without a proxy (or when automatic proxy resolves to
+    // DIRECT) the TCP peer must remain the direct target for rebinding checks,
+    // so the access type is NO_PROXY. Opting into a proxy that actually routes
+    // this URL delegates resolution to the proxy (literal IPs and local host
+    // names remain rejected by URL validation before the transport is reached).
+    // Routing is pre-decided per URL above, so never forward a bypass list to
+    // WinHTTP: its own bypass semantics could re-route DIRECT while the SSRF
+    // peer checks are disabled for the proxy path (FUP-026 adjudication).
+    InternetHandle session(
+        ::WinHttpOpen(user_agent.c_str(), access_type,
+                      proxy_active ? proxy_list.c_str() : WINHTTP_NO_PROXY_NAME,
+                      WINHTTP_NO_PROXY_BYPASS,
+                      0));
     if (!session.valid()) {
         response.error = win_error("WinHttpOpen", ::GetLastError());
         response.error_code = "connect";
@@ -420,22 +630,17 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
             ::WinHttpSetOption(session.handle, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols,
                                sizeof(protocols));
         }
-        DWORD revocation = WINHTTP_ENABLE_SSL_REVOCATION;
-        ::WinHttpSetOption(session.handle, WINHTTP_OPTION_ENABLE_FEATURE, &revocation,
-                           sizeof(revocation));
     }
     {
         DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
         ::WinHttpSetOption(session.handle, WINHTTP_OPTION_DECOMPRESSION, &decompression,
                            sizeof(decompression));
     }
-    const int timeout = options.timeout_ms > 0 ? options.timeout_ms : 15000;
     ::WinHttpSetTimeouts(session.handle, timeout, timeout, timeout, timeout);
     // One wall-clock deadline for the whole hop (connect, send, headers, body
-    // stream) so a slow-drip server cannot hold the request open (FIX-081).
+    // stream) honoring caller timeout_ms without a 30s floor (FIX-081, FUP-025).
     const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(std::max(static_cast<long long>(timeout) * 2, 30000LL));
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
 
     const std::wstring host = platform::utf8_to_utf16(parsed.host);
     InternetHandle connection(::WinHttpConnect(session.handle, host.c_str(),
@@ -448,6 +653,9 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
     const std::wstring method = platform::utf8_to_utf16(request.method.empty() ? "GET" : request.method);
     const std::wstring target = platform::utf8_to_utf16(parsed.path_query);
     const DWORD flags = parsed.scheme == "https" ? WINHTTP_FLAG_SECURE : 0;
+    // Declare PreConnectGuard BEFORE InternetHandle handle so `guard` outlives
+    // `handle` across all return paths (FUP-025).
+    PreConnectGuard guard;
     InternetHandle handle(::WinHttpOpenRequest(connection.handle, method.c_str(), target.c_str(),
                                                nullptr, WINHTTP_NO_REFERER,
                                                WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
@@ -456,6 +664,22 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
         response.error_code = "connect";
         return response;
     }
+    // Unregisters the status callback BEFORE `handle` closes on any return path
+    // while keeping `guard` alive until after `~InternetHandle()`.
+    struct CallbackUnregisterGuard {
+        PreConnectGuard& g;
+        bool active = false;
+        CallbackUnregisterGuard(PreConnectGuard& guard_ref) : g(guard_ref) {}
+        CallbackUnregisterGuard(const CallbackUnregisterGuard&) = delete;
+        CallbackUnregisterGuard& operator=(const CallbackUnregisterGuard&) = delete;
+        ~CallbackUnregisterGuard() {
+            if (active && !g.handle_closed.load() && g.request != nullptr) {
+                ::WinHttpSetStatusCallback(g.request, nullptr,
+                                           WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
+                g.request = nullptr;
+            }
+        }
+    } unregister_guard(guard);
     {
         DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         ::WinHttpSetOption(handle.handle, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
@@ -492,17 +716,18 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
     }
 
     const bool check_peer = !options.allow_local_network && !proxy_active;
-    PreConnectGuard guard;
-    guard.request = handle.handle;
     if (check_peer) {
+        guard.request = handle.handle;
         const WINHTTP_STATUS_CALLBACK previous = ::WinHttpSetStatusCallback(
             handle.handle, preconnect_status_callback,
             WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER, 0);
         if (previous == WINHTTP_INVALID_STATUS_CALLBACK) {
+            guard.request = nullptr;
             response.error = win_error("WinHttpSetStatusCallback", ::GetLastError());
             response.error_code = "connect";
             return response;
         }
+        unregister_guard.active = true;
     }
 
     const DWORD body_len = static_cast<DWORD>(request.body.size());
@@ -516,17 +741,20 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
     const DWORD send_error = sent ? 0 : ::GetLastError();
     BOOL received = 0;
     DWORD receive_error = 0;
-    if (sent != 0) {
+    if (sent != 0 && !guard.handle_closed.load() && !guard.blocked.load()) {
         received = ::WinHttpReceiveResponse(handle.handle, nullptr);
         if (received == 0) receive_error = ::GetLastError();
     }
-    if (!guard.handle_closed) {
+    if (unregister_guard.active && !guard.handle_closed.load() && guard.request != nullptr) {
         // Unregister before any WinHttpCloseHandle so no callback can fire
         // against a closed handle (use-after-free guard).
-        ::WinHttpSetStatusCallback(handle.handle, nullptr, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
+        ::WinHttpSetStatusCallback(guard.request, nullptr, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS,
+                                   0);
+        guard.request = nullptr;
+        unregister_guard.active = false;
     }
-    if (guard.handle_closed || guard.blocked.load()) {
-        if (guard.handle_closed) handle.handle = nullptr;  // closed inside the callback
+    if (guard.handle_closed.load() || guard.blocked.load()) {
+        if (guard.handle_closed.load()) handle.handle = nullptr;  // closed inside the callback
         response.error_code = "dns_rebinding";
         response.blocked_by_ssrf = true;
         response.error = "target resolved or connected to a denied private/loopback network "
@@ -604,9 +832,9 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
             return response;
         }
         // Clamp the per-receive timeout to the remaining budget so a stalled
-        // or slow-drip peer cannot hold the stream past the deadline.
+        // or slow-drip peer cannot hold the stream past the deadline (FUP-025).
         const int recv_timeout = static_cast<int>(std::min<long long>(timeout, remaining_ms));
-        ::WinHttpSetTimeouts(session.handle, timeout, timeout, timeout, recv_timeout);
+        ::WinHttpSetTimeouts(handle.handle, timeout, timeout, timeout, recv_timeout);
         DWORD available = 0;
         if (::WinHttpQueryDataAvailable(handle.handle, &available) == 0) {
             const DWORD err = ::GetLastError();

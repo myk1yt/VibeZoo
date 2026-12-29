@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsVi[] = {
     {"serve-stdio", "Chạy MCP stdio server (Zoo Code kết nối tại đây)"},
     {"install", "Cài đặt hoặc nâng cấp binary, mục MCP của Zoo Code và custom modes"},
     {"uninstall", "Xóa mục MCP của vibezoo và custom modes của VibeZoo"},
-    {"doctor", "Kiểm tra sức khỏe chỉ đọc (8 mục kiểm tra; --json, --workspace <dir>)"},
+    {"doctor", "Kiểm tra sức khỏe chỉ đọc (9 mục kiểm tra; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Liệt kê 6 công cụ MCP vz_* (--json)"},
     {"config default", "In config.json mặc định có sẵn"},
     {"config validate", "Kiểm tra %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsVi[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsVi[] = {
-    {"--tools <target>", "Phải là zoo-code (bắt buộc)"},
+    {"--tools <target>",
+     "Đích: all|zoo-code|antigravity|claude-code|cursor|cline (bắt buộc)"},
     {"--zoo-settings <path>",
      "Đường dẫn mcp_settings.json của Zoo Code (hoặc thư mục chứa nó)"},
     {"--json", "In báo cáo JSON ở định dạng máy đọc được"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsVi[] = {
     {"--json", "In báo cáo JSON ở định dạng máy đọc được"},
     {"--workspace <dir>",
      "Thư mục workspace cần kiểm tra (mặc định: thư mục hiện tại)"},
+    {"--zoo-settings <path>",
+     "Đường dẫn mcp_settings.json của Zoo Code (hoặc thư mục chứa nó)"},
     {"-h, --help", "Hiển thị trợ giúp này"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesVi[] = {
     {
         /* command */ "doctor",
         /* usage */ "Cách dùng: vibezoo doctor [flags]",
-        /* summary */ "Kiểm tra sức khỏe chỉ đọc: chạy 8 mục kiểm tra và báo cáo "
+        /* summary */ "Kiểm tra sức khỏe chỉ đọc: chạy 9 mục kiểm tra và báo cáo "
                      "healthy|degraded|critical.\nKhông bao giờ ghi lên đĩa.",
         /* rows_label */ "Cờ",
         /* rows */ kDoctorFlagsVi,

@@ -16,14 +16,10 @@ namespace {
 
 constexpr std::size_t kMaxEntries = 100;
 
-// Canonical registry directory: <VIBEZOO_HOME>\.vibezoo-errors when
-// VIBEZOO_HOME is non-empty, else <USERPROFILE>\.vibezoo-errors (legacy
-// home-level location kept for users without an override).
+// Canonical registry directory: <vibezoo_home>/.vibezoo-errors where
+// vibezoo_home() uses non-empty VIBEZOO_HOME, else <USERPROFILE>/.vibezoo.
 std::filesystem::path registry_dir() {
-    if (const auto v = platform::getenv_utf8("VIBEZOO_HOME"); v && !v->empty()) {
-        return platform::path_from_utf8(*v) / L".vibezoo-errors";
-    }
-    return platform::home_dir() / L".vibezoo-errors";
+    return platform::vibezoo_home() / L".vibezoo-errors";
 }
 
 // Keys whose values carry patches, commands, credentials or request payloads;
@@ -140,38 +136,209 @@ std::string anonymize_text(std::string_view text) {
     return out;
 }
 
-// Recursively anonymizes every string value (keys stay as-is). Sensitive keys
-// are reduced to a byte-count summary; url values keep scheme+host+path only.
-ordered_json anonymize_json(const ordered_json& j) {
-    if (j.is_string()) return ordered_json(anonymize_text(j.get_ref<const std::string&>()));
-    if (j.is_array()) {
-        ordered_json out = ordered_json::array();
-        for (const auto& item : j) out.push_back(anonymize_json(item));
-        return out;
+// Linear-time scrubber for URLs (strips userinfo, query, fragment) and common
+// secret/token formats inside free-form exception messages and tracebacks.
+std::string scrub_secrets_and_urls(std::string_view text) {
+    auto ascii_lower = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    auto starts_with_ci = [&](std::size_t pos, std::string_view prefix) -> bool {
+        if (pos + prefix.size() > text.size()) return false;
+        for (std::size_t k = 0; k < prefix.size(); ++k) {
+            if (ascii_lower(text[pos + k]) != ascii_lower(prefix[k])) return false;
+        }
+        return true;
+    };
+    auto is_ident = [](char c) -> bool {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    };
+    auto is_token_char = [](char c) -> bool {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-' ||
+               c == '.' || c == '~' || c == '+' || c == '/' || c == '=';
+    };
+    auto is_url_end = [](char c) -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' ||
+               c == '<' || c == '>' || c == ')' || c == ']' || c == '}' || c == ',' || c == ';';
+    };
+    auto left_boundary = [&](std::size_t pos) -> bool {
+        return pos == 0 || (!is_ident(text[pos - 1]) && text[pos - 1] != '-');
+    };
+
+    std::string out;
+    out.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        // 1. http:// or https:// URLs -> strip userinfo, ?query, #fragment
+        if (starts_with_ci(i, "http://") || starts_with_ci(i, "https://")) {
+            std::size_t end = i;
+            while (end < text.size() && !is_url_end(text[end])) ++end;
+            out += redact_url(text.substr(i, end - i));
+            i = end;
+            continue;
+        }
+        // 2. Bearer <token>
+        if (left_boundary(i) && starts_with_ci(i, "bearer")) {
+            std::size_t j = i + 6u;
+            if (j < text.size() && (text[j] == ' ' || text[j] == '\t')) {
+                while (j < text.size() && (text[j] == ' ' || text[j] == '\t')) ++j;
+                std::size_t end = j;
+                while (end < text.size() && is_token_char(text[end])) ++end;
+                if (end > j) {
+                    out.append(text.substr(i, j - i));
+                    out += "[redacted]";
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // 3. Common provider secret prefixes
+        if (left_boundary(i)) {
+            struct PrefixRule {
+                std::string_view prefix;
+                std::size_t min_tail;
+                bool uppercase_alnum_only;
+            };
+            static constexpr PrefixRule kRules[] = {
+                {"github_pat_", 8u, false},
+                {"ghp_", 8u, false},
+                {"AKIA", 12u, true},
+                {"AIza", 16u, false},
+                {"sk-", 8u, false},
+                {"xox", 10u, false},
+            };
+            bool matched = false;
+            for (const PrefixRule& rule : kRules) {
+                if (i + rule.prefix.size() > text.size()) continue;
+                if (text.compare(i, rule.prefix.size(), rule.prefix) != 0) continue;
+                std::size_t end = i + rule.prefix.size();
+                if (rule.prefix == "xox") {
+                    if (end + 1u >= text.size() || text[end] < 'a' || text[end] > 'z' ||
+                        text[end + 1u] != '-') {
+                        continue;
+                    }
+                    end += 2u;
+                }
+                const std::size_t tail_start = end;
+                while (end < text.size()) {
+                    const char c = text[end];
+                    const bool ok = rule.uppercase_alnum_only
+                                        ? ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                                        : (std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+                                           c == '_' || c == '-');
+                    if (!ok) break;
+                    ++end;
+                }
+                if (end - tail_start >= rule.min_tail) {
+                    out += "[redacted]";
+                    i = end;
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) continue;
+        }
+        out.push_back(text[i]);
+        ++i;
     }
-    if (j.is_object()) {
-        ordered_json out = ordered_json::object();
-        for (auto it = j.begin(); it != j.end(); ++it) {
-            const std::string key = it.key();
+    return out;
+}
+
+// Iteratively anonymizes every string value (keys stay as-is) using an
+// explicit stack so deeply nested JSON frames cannot overflow the call stack.
+// Sensitive keys are reduced to a byte-count summary; url values keep
+// scheme+host+path only; depths beyond 1024 are replaced with "[depth_limit]".
+ordered_json anonymize_json(const ordered_json& root) {
+    constexpr std::size_t kMaxDepth = 1024u;
+    if (!root.is_structured()) {
+        if (root.is_string()) {
+            return ordered_json(anonymize_text(root.get_ref<const std::string&>()));
+        }
+        return root;
+    }
+
+    struct Frame {
+        const ordered_json* src = nullptr;
+        ordered_json* dst = nullptr;
+        std::size_t depth = 0;
+        std::size_t index = 0;
+        ordered_json::const_iterator obj_it{};
+        bool is_object = false;
+    };
+
+    ordered_json result = root.is_object() ? ordered_json::object() : ordered_json::array();
+    std::vector<Frame> stack;
+    stack.push_back(Frame{&root, &result, 0u, 0u, root.begin(), root.is_object()});
+
+    while (!stack.empty()) {
+        Frame& frame = stack.back();
+        if (frame.is_object) {
+            if (frame.obj_it == frame.src->end()) {
+                stack.pop_back();
+                continue;
+            }
+            const std::string key = frame.obj_it.key();
+            const ordered_json& val = frame.obj_it.value();
+            const std::size_t next_depth = frame.depth + 1u;
+            ++frame.obj_it;
+
             std::string lower = key;
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
             if (is_sensitive_key(lower)) {
-                out[key] = "[redacted: " + std::to_string(json_payload_bytes(it.value())) +
-                           " bytes]";
+                (*frame.dst)[key] =
+                    "[redacted: " + std::to_string(json_payload_bytes(val)) + " bytes]";
                 continue;
             }
-            if (lower == "url" && it.value().is_string()) {
-                out[key] =
-                    anonymize_text(redact_url(it.value().get_ref<const std::string&>()));
+            if (lower == "url" && val.is_string()) {
+                (*frame.dst)[key] =
+                    anonymize_text(redact_url(val.get_ref<const std::string&>()));
                 continue;
             }
-            out[key] = anonymize_json(it.value());
+            if (val.is_string()) {
+                (*frame.dst)[key] = anonymize_text(val.get_ref<const std::string&>());
+                continue;
+            }
+            if (val.is_structured()) {
+                if (next_depth > kMaxDepth) {
+                    (*frame.dst)[key] = "[depth_limit]";
+                    continue;
+                }
+                (*frame.dst)[key] =
+                    val.is_object() ? ordered_json::object() : ordered_json::array();
+                ordered_json* child_dst = &((*frame.dst)[key]);
+                stack.push_back(Frame{&val, child_dst, next_depth, 0u, val.begin(),
+                                      val.is_object()});
+                continue;
+            }
+            (*frame.dst)[key] = val;
+        } else {
+            if (frame.index >= frame.src->size()) {
+                stack.pop_back();
+                continue;
+            }
+            const ordered_json& val = (*frame.src)[frame.index++];
+            const std::size_t next_depth = frame.depth + 1u;
+            if (val.is_string()) {
+                frame.dst->push_back(anonymize_text(val.get_ref<const std::string&>()));
+                continue;
+            }
+            if (val.is_structured()) {
+                if (next_depth > kMaxDepth) {
+                    frame.dst->push_back("[depth_limit]");
+                    continue;
+                }
+                frame.dst->push_back(
+                    val.is_object() ? ordered_json::object() : ordered_json::array());
+                ordered_json* child_dst = &(frame.dst->back());
+                stack.push_back(Frame{&val, child_dst, next_depth, 0u, val.begin(),
+                                      val.is_object()});
+                continue;
+            }
+            frame.dst->push_back(val);
         }
-        return out;
     }
-    return j;
+    return result;
 }
 
 // Tolerant read: missing/corrupt/partial -> empty array. A registry larger
@@ -249,8 +416,8 @@ std::string ErrorRegistry::record(const std::string& tool, const ordered_json& a
     entry["tool"] = anonymize_text(tool);
     entry["parameters"] = anonymize_json(args.is_object() ? args : ordered_json::object());
     entry["exception_type"] = anonymize_text(exception_type);
-    entry["exception_message"] = anonymize_text(exception_message);
-    entry["traceback"] = anonymize_text(traceback);
+    entry["exception_message"] = anonymize_text(scrub_secrets_and_urls(exception_message));
+    entry["traceback"] = anonymize_text(scrub_secrets_and_urls(traceback));
     entry["file_line"] = anonymize_text(file_line);
     entry["auto_fix_attempted"] = false;
     entry["auto_fix_success"] = nullptr;  // bool | null

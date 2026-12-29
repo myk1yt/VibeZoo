@@ -1,6 +1,7 @@
 #include "tools/tool_code_graph.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <deque>
 #include <functional>
 #include <map>
@@ -8,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -114,7 +116,67 @@ std::string bare_name(const std::string& key) {
     return sep == std::string::npos ? key : key.substr(sep + 2);
 }
 
-fs::path resolve_import(const fs::path& root, const fs::path& from, std::string spec);
+std::string lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+bool is_forbidden_code_graph_root(const fs::path& root) {
+    const fs::path canon = platform::canonical_or_lexical(root);
+    for (const char* name : {"ProgramFiles", "ProgramFiles(x86)", "SystemRoot"}) {
+        if (const auto v = platform::getenv_utf8(name); v && !v->empty()) {
+            const fs::path f = platform::canonical_or_lexical(platform::path_from_utf8(*v));
+            if (path_is_within(f, canon)) return true;
+        }
+    }
+#ifdef _WIN32
+    if (canon.has_root_path() && canon.root_path() == canon) return true;
+#else
+    for (const char* p : {"/usr", "/System", "/Applications"}) {
+        if (path_is_within(fs::path(p), canon)) return true;
+    }
+#endif
+    const fs::path home = platform::home_dir();
+    if (path_is_within(platform::vibezoo_home(), canon)) return true;
+    if (path_is_within(home / "mcp-servers", canon)) return true;
+    if (path_is_within(platform::executable_dir(), canon)) return true;
+    return false;
+}
+
+std::string read_go_module_path(const fs::path& root) {
+    const fs::path go_mod = root / "go.mod";
+    std::error_code ec;
+    if (!fs::is_regular_file(platform::path_for_io(go_mod), ec) || ec) return {};
+    const auto text = platform::read_file_text(go_mod, 256 * 1024);
+    if (!text) return {};
+    std::istringstream in(*text);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) continue;
+        std::string_view sv(line.data() + start, line.size() - start);
+        if (!sv.starts_with("module")) continue;
+        sv.remove_prefix(6);
+        if (sv.empty() || (sv.front() != ' ' && sv.front() != '\t')) continue;
+        const auto mod_start = sv.find_first_not_of(" \t");
+        if (mod_start == std::string_view::npos) continue;
+        sv.remove_prefix(mod_start);
+        const auto ws_end = sv.find_first_of(" \t\r\n");
+        std::string mod = std::string(sv.substr(0, ws_end));
+        if (const auto comment = mod.find("//"); comment != std::string::npos) {
+            mod.resize(comment);
+        }
+        if (mod.size() >= 2 && mod.front() == '"' && mod.back() == '"') {
+            mod = mod.substr(1, mod.size() - 2);
+        }
+        return mod;
+    }
+    return {};
+}
+
+fs::path resolve_import(const fs::path& root, const fs::path& from, std::string spec,
+                        std::string_view go_module = {});
 
 // One resolved function symbol inside a file: `qualified` is the raw name for
 // top-level functions and `Type::method` for methods (FIX-034 node_key with
@@ -228,6 +290,7 @@ void collect_graph(Graph& graph, const std::vector<fs::path>& files) {
     }
     // Memoized import resolution: exactly one resolve_import pass per file
     // (FIX-034), computed once and shared by dependencies/impact/cycles/calls.
+    const std::string go_module = read_go_module_path(graph.root);
     for (const auto& path : files) {
         const std::string fk = file_key(graph.root, path);
         const auto specs_it = graph.imports.find(fk);
@@ -235,7 +298,8 @@ void collect_graph(Graph& graph, const std::vector<fs::path>& files) {
         auto& resolved = graph.resolved_imports[fk];
         resolved.resize(specs_it->second.size());
         for (std::size_t i = 0; i < specs_it->second.size(); ++i) {
-            const fs::path target = resolve_import(graph.root, path, specs_it->second[i]);
+            const fs::path target =
+                resolve_import(graph.root, path, specs_it->second[i], go_module);
             if (!target.empty() && graph.files.contains(target)) {
                 resolved[i] = file_key(graph.root, target);
             }
@@ -337,67 +401,248 @@ void collect_graph(Graph& graph, const std::vector<fs::path>& files) {
     }
 }
 
-fs::path resolve_import(const fs::path& root, const fs::path& from, std::string spec) {
-    namespace fs = std::filesystem;
-    if (spec.empty() || spec.starts_with('@') || spec.starts_with("node:")) return {};
-    if (spec.starts_with('.') || spec.starts_with('/') || spec.starts_with('<')) {
-        while (!spec.empty() && (spec.front() == '<' || spec.front() == '"' || spec.front() == '\'')) {
-            spec.erase(spec.begin());
+// Existence-independent candidates of an import spec across all 7 languages,
+// shared as the single source of truth by resolve_import() and impact_text().
+std::vector<fs::path> import_candidates(const fs::path& root, const fs::path& from,
+                                        std::string spec, std::string_view go_module = {}) {
+    std::vector<fs::path> out;
+    if (spec.empty() || spec.starts_with('@') || spec.starts_with("node:")) return out;
+
+    const auto strip_spec_delims = [](std::string& s) {
+        while (!s.empty() && (s.front() == '<' || s.front() == '"' || s.front() == '\'')) {
+            s.erase(s.begin());
         }
-        while (!spec.empty() && (spec.back() == '>' || spec.back() == '"' || spec.back() == '\'')) {
-            spec.pop_back();
+        while (!s.empty() && (s.back() == '>' || s.back() == '"' || s.back() == '\'')) {
+            s.pop_back();
         }
-        fs::path base = spec.starts_with('/') ? root / platform::path_from_utf8(spec.substr(1))
-                                             : from.parent_path() / platform::path_from_utf8(spec);
-        if (base.extension().empty()) {
-            for (const char* ext : {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go",
-                                    ".rs", ".cpp", ".hpp", ".h", ".cc", ".cxx"}) {
-                const fs::path candidate =
-                    platform::path_from_utf8(platform::path_to_utf8(base) + ext);
-                if (fs::is_regular_file(candidate)) return fs::weakly_canonical(candidate);
+    };
+    const auto push_relative_js_ts = [&](const fs::path& base) {
+        const std::string base_ext = lower_ascii(platform::path_to_utf8(base.extension()));
+        if (base_ext.empty()) {
+            const std::string base_utf8 = platform::path_to_utf8(base);
+            for (const char* ext : {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}) {
+                out.push_back(platform::path_from_utf8(base_utf8 + ext));
             }
-            if (fs::is_regular_file(base)) return fs::weakly_canonical(base);
-            for (const char* ext : {".ts", ".tsx", ".js", ".py"}) {
-                const fs::path candidate = base / platform::path_from_utf8(std::string("index") + ext);
-                if (fs::is_regular_file(candidate)) {
-                    return fs::weakly_canonical(candidate);
+            out.push_back(base);
+            for (const char* ext : {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}) {
+                out.push_back(base / platform::path_from_utf8(std::string("index") + ext));
+            }
+            return;
+        }
+        if (base_ext == ".js" || base_ext == ".jsx" || base_ext == ".mjs" || base_ext == ".cjs") {
+            const std::string stem_utf8 =
+                platform::path_to_utf8(base.parent_path() / base.stem());
+            if (base_ext == ".js") {
+                for (const char* ext : {".ts", ".tsx", ".mts", ".cts"}) {
+                    out.push_back(platform::path_from_utf8(stem_utf8 + ext));
+                }
+            } else if (base_ext == ".jsx") {
+                for (const char* ext : {".tsx", ".ts"}) {
+                    out.push_back(platform::path_from_utf8(stem_utf8 + ext));
+                }
+            } else if (base_ext == ".mjs") {
+                for (const char* ext : {".mts", ".ts"}) {
+                    out.push_back(platform::path_from_utf8(stem_utf8 + ext));
+                }
+            } else if (base_ext == ".cjs") {
+                for (const char* ext : {".cts", ".ts"}) {
+                    out.push_back(platform::path_from_utf8(stem_utf8 + ext));
                 }
             }
         }
-        return fs::is_regular_file(base) ? fs::weakly_canonical(base) : fs::path{};
-    }
-    if (from.extension() == ".py") {
-        std::replace(spec.begin(), spec.end(), '.', '/');
-        fs::path base = root / platform::path_from_utf8(spec);
-        for (const char* ext : {".py", "/__init__.py"}) {
-            const fs::path candidate =
-                platform::path_from_utf8(platform::path_to_utf8(base) + ext);
-            if (fs::is_regular_file(candidate)) return fs::weakly_canonical(candidate);
-        }
-    }
-    return {};
-}
+        out.push_back(base);
+    };
 
-// Existence-independent candidates of an import spec, mirroring
-// resolve_import's candidate order. Used to attribute broken importers of
-// deleted/renamed-away files (FIX-077).
-std::vector<fs::path> import_candidates(const fs::path& root, const fs::path& from,
-                                        std::string spec) {
-    std::vector<fs::path> out;
-    if (spec.empty() || spec.starts_with('@') || spec.starts_with("node:")) return out;
+    const std::string from_ext = lower_ascii(platform::path_to_utf8(from.extension()));
+
+    // JS / TS
+    if (from_ext == ".ts" || from_ext == ".tsx" || from_ext == ".mts" || from_ext == ".cts" ||
+        from_ext == ".js" || from_ext == ".jsx" || from_ext == ".mjs" || from_ext == ".cjs") {
+        if (!spec.starts_with('.') && !spec.starts_with('/')) return out;
+        strip_spec_delims(spec);
+        if (spec.empty()) return out;
+        const fs::path base = spec.starts_with('/')
+                                  ? root / platform::path_from_utf8(spec.substr(1))
+                                  : from.parent_path() / platform::path_from_utf8(spec);
+        push_relative_js_ts(base);
+        return out;
+    }
+
+    // Python (.py / .pyi)
+    if (from_ext == ".py" || from_ext == ".pyi") {
+        strip_spec_delims(spec);
+        if (spec.empty()) return out;
+        std::size_t dots = 0;
+        while (dots < spec.size() && spec[dots] == '.') ++dots;
+        if (dots >= 1) {
+            fs::path dir = from.parent_path();
+            for (std::size_t i = 1; i < dots; ++i) {
+                const fs::path parent = dir.parent_path();
+                if (parent.empty() || parent == dir || !path_is_within(root, parent)) {
+                    return out;
+                }
+                dir = parent;
+            }
+            std::string rest = spec.substr(dots);
+            std::replace(rest.begin(), rest.end(), '.', '/');
+            if (rest.empty()) {
+                out.push_back(dir / "__init__.py");
+            } else {
+                const fs::path base = dir / platform::path_from_utf8(rest);
+                out.push_back(platform::path_from_utf8(platform::path_to_utf8(base) + ".py"));
+                out.push_back(base / "__init__.py");
+            }
+            return out;
+        }
+        std::replace(spec.begin(), spec.end(), '.', '/');
+        const fs::path rel = platform::path_from_utf8(spec);
+        for (const fs::path& origin : {from.parent_path(), root}) {
+            const fs::path base = origin / rel;
+            out.push_back(platform::path_from_utf8(platform::path_to_utf8(base) + ".py"));
+            out.push_back(base / "__init__.py");
+        }
+        return out;
+    }
+
+    // C / C++
+    if (from_ext == ".c" || from_ext == ".h" || from_ext == ".cpp" || from_ext == ".hpp" ||
+        from_ext == ".cc" || from_ext == ".cxx" || from_ext == ".hh") {
+        if (spec.starts_with('<')) return out;
+        strip_spec_delims(spec);
+        if (spec.empty()) return out;
+        const fs::path rel = platform::path_from_utf8(spec);
+        out.push_back(from.parent_path() / rel);
+        out.push_back(root / rel);
+        out.push_back(root / "include" / rel);
+        out.push_back(root / "src" / rel);
+        return out;
+    }
+
+    // Rust
+    if (from_ext == ".rs") {
+        const auto is_mod_name = [](std::string_view name) {
+            if (name.empty() || name == "." || name == "..") return false;
+            return name.find_first_of("/\\: \t\r\n") == std::string_view::npos;
+        };
+        if (spec.starts_with("mod:")) {
+            const std::string mod = spec.substr(4);
+            if (!is_mod_name(mod)) return out;
+            out.push_back(from.parent_path() / platform::path_from_utf8(mod + ".rs"));
+            out.push_back(from.parent_path() / platform::path_from_utf8(mod) / "mod.rs");
+            const std::string fname = lower_ascii(platform::path_to_utf8(from.filename()));
+            if (fname != "mod.rs" && fname != "lib.rs" && fname != "main.rs") {
+                const fs::path sub = from.parent_path() / from.stem();
+                out.push_back(sub / platform::path_from_utf8(mod + ".rs"));
+                out.push_back(sub / platform::path_from_utf8(mod) / "mod.rs");
+            }
+            return out;
+        }
+        if (spec.starts_with("crate::") || spec.starts_with("self::") ||
+            spec.starts_with("super::")) {
+            std::vector<fs::path> bases;
+            std::string_view rest = spec;
+            if (rest.starts_with("crate::")) {
+                rest.remove_prefix(7);
+                bases.push_back(root / "src");
+                bases.push_back(root);
+            } else if (rest.starts_with("self::")) {
+                rest.remove_prefix(6);
+                bases.push_back(from.parent_path());
+                const std::string fname = lower_ascii(platform::path_to_utf8(from.filename()));
+                if (fname != "mod.rs" && fname != "lib.rs" && fname != "main.rs") {
+                    bases.push_back(from.parent_path() / from.stem());
+                }
+            } else {
+                fs::path dir = from.parent_path();
+                while (rest.starts_with("super::")) {
+                    rest.remove_prefix(7);
+                    const fs::path parent = dir.parent_path();
+                    if (parent.empty() || parent == dir || !path_is_within(root, parent)) {
+                        return out;
+                    }
+                    dir = parent;
+                }
+                bases.push_back(std::move(dir));
+            }
+            // Extract up to two leading module path segments before `{`, `*`, or ` as `.
+            const auto stop = rest.find_first_of("{* \t\r\n");
+            if (stop != std::string_view::npos) rest = rest.substr(0, stop);
+            std::vector<std::string> segs;
+            while (!rest.empty() && segs.size() < 2) {
+                const auto sep = rest.find("::");
+                const std::string_view seg =
+                    sep == std::string_view::npos ? rest : rest.substr(0, sep);
+                if (!is_mod_name(seg)) break;
+                segs.emplace_back(seg);
+                if (sep == std::string_view::npos) break;
+                rest.remove_prefix(sep + 2);
+            }
+            for (const fs::path& base : bases) {
+                if (segs.size() >= 2) {
+                    const fs::path s1 = base / platform::path_from_utf8(segs[0]);
+                    out.push_back(s1 / platform::path_from_utf8(segs[1] + ".rs"));
+                    out.push_back(s1 / platform::path_from_utf8(segs[1]) / "mod.rs");
+                }
+                if (!segs.empty()) {
+                    out.push_back(base / platform::path_from_utf8(segs[0] + ".rs"));
+                    out.push_back(base / platform::path_from_utf8(segs[0]) / "mod.rs");
+                }
+            }
+            return out;
+        }
+        return out;
+    }
+
+    // Go internal module imports (via go.mod)
+    if (from_ext == ".go") {
+        strip_spec_delims(spec);
+        if (spec.empty() || go_module.empty()) return out;
+        const std::string mod_prefix = std::string(go_module) + "/";
+        if (spec != go_module && !spec.starts_with(mod_prefix)) return out;
+        const std::string sub =
+            spec.size() == go_module.size() ? std::string{} : spec.substr(mod_prefix.size());
+        const fs::path pkg_dir = sub.empty() ? root : root / platform::path_from_utf8(sub);
+        if (!path_is_within(root, platform::canonical_or_lexical(pkg_dir))) return out;
+        std::error_code ec;
+        const fs::path io_dir = platform::path_for_io(pkg_dir);
+        if (!fs::is_directory(io_dir, ec) || ec) return out;
+        std::vector<fs::path> non_test;
+        std::vector<fs::path> test_files;
+        fs::directory_iterator it(io_dir, fs::directory_options::skip_permission_denied, ec);
+        for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::error_code entry_ec;
+            if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+            const fs::path p = it->path();
+            const std::string name = lower_ascii(platform::path_to_utf8(p.filename()));
+            if (!name.ends_with(".go")) continue;
+            if (name.ends_with("_test.go")) {
+                test_files.push_back(pkg_dir / p.filename());
+            } else {
+                non_test.push_back(pkg_dir / p.filename());
+            }
+        }
+        std::sort(non_test.begin(), non_test.end());
+        if (!non_test.empty()) {
+            out.push_back(non_test.front());
+        } else {
+            std::sort(test_files.begin(), test_files.end());
+            if (!test_files.empty()) out.push_back(test_files.front());
+        }
+        return out;
+    }
+
+    // Fallback for other extensions using relative or workspace-root paths
     if (spec.starts_with('.') || spec.starts_with('/') || spec.starts_with('<')) {
-        while (!spec.empty() && (spec.front() == '<' || spec.front() == '"' || spec.front() == '\'')) {
-            spec.erase(spec.begin());
-        }
-        while (!spec.empty() && (spec.back() == '>' || spec.back() == '"' || spec.back() == '\'')) {
-            spec.pop_back();
-        }
-        fs::path base = spec.starts_with('/') ? root / platform::path_from_utf8(spec.substr(1))
-                                             : from.parent_path() / platform::path_from_utf8(spec);
+        strip_spec_delims(spec);
+        if (spec.empty()) return out;
+        const fs::path base = spec.starts_with('/')
+                                  ? root / platform::path_from_utf8(spec.substr(1))
+                                  : from.parent_path() / platform::path_from_utf8(spec);
         if (base.extension().empty()) {
+            const std::string base_utf8 = platform::path_to_utf8(base);
             for (const char* ext : {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go",
                                     ".rs", ".cpp", ".hpp", ".h", ".cc", ".cxx"}) {
-                out.push_back(platform::path_from_utf8(platform::path_to_utf8(base) + ext));
+                out.push_back(platform::path_from_utf8(base_utf8 + ext));
             }
             out.push_back(base);
             for (const char* ext : {".ts", ".tsx", ".js", ".py"}) {
@@ -406,15 +651,25 @@ std::vector<fs::path> import_candidates(const fs::path& root, const fs::path& fr
         } else {
             out.push_back(base);
         }
-        return out;
-    }
-    if (from.extension() == ".py") {
-        std::replace(spec.begin(), spec.end(), '.', '/');
-        fs::path base = root / platform::path_from_utf8(spec);
-        out.push_back(platform::path_from_utf8(platform::path_to_utf8(base) + ".py"));
-        out.push_back(base / "__init__.py");
     }
     return out;
+}
+
+fs::path resolve_import(const fs::path& root, const fs::path& from, std::string spec,
+                        std::string_view go_module) {
+    const auto try_confined_file = [&](const fs::path& cand) -> fs::path {
+        const fs::path canon = platform::canonical_or_lexical(cand);
+        if (!path_is_within(root, canon)) return {};
+        std::error_code ec;
+        const fs::path io_p = platform::path_for_io(canon);
+        if (!fs::is_regular_file(io_p, ec) || ec) return {};
+        return canon;
+    };
+    for (const fs::path& cand : import_candidates(root, from, std::move(spec), go_module)) {
+        const fs::path resolved = try_confined_file(cand);
+        if (!resolved.empty()) return resolved;
+    }
+    return {};
 }
 
 // Tarjan SCC over the memoized import graph. Components larger than one member
@@ -865,6 +1120,7 @@ std::string impact_text(const fs::path& root, const Graph& graph, const std::str
     // Changed files that are no longer part of the graph (deleted or renamed
     // away): report importers whose spec would have pointed at them (FIX-077
     // broken importers).
+    const std::string go_module = read_go_module_path(root);
     for (const auto& missing : changed) {
         if (file_keys.contains(missing)) continue;
         for (const auto& file : graph.files) {
@@ -873,8 +1129,7 @@ std::string impact_text(const fs::path& root, const Graph& graph, const std::str
             if (specs_it == graph.imports.end()) continue;
             for (const auto& spec : specs_it->second) {
                 bool matched = false;
-                for (const fs::path& candidate : import_candidates(root, file, spec)) {
-                    std::error_code ec;
+                for (const fs::path& candidate : import_candidates(root, file, spec, go_module)) {
                     if (!path_is_within(root, candidate)) continue;
                     if (file_key(root, platform::canonical_or_lexical(candidate)) != missing) {
                         continue;
@@ -911,6 +1166,9 @@ mcp::ToolResult run(const mcp::json& args, mcp::ServerContext& ctx) {
     } else if (!ctx.workspace_root.empty()) {
         root = platform::canonical_or_lexical(platform::path_from_utf8(ctx.workspace_root));
         if (root.empty()) throw ToolError("workspace root is empty");
+        if (is_forbidden_code_graph_root(root)) {
+            throw ToolError("forbidden workspace root: " + platform::path_to_utf8(root));
+        }
     } else {
         root = resolve_workspace_root(std::nullopt);
     }
@@ -928,12 +1186,6 @@ mcp::ToolResult run(const mcp::json& args, mcp::ServerContext& ctx) {
             throw ToolError("file not found: " + platform::path_to_utf8(confined));
         }
     }
-    const bool target_is_file = [&] {
-        if (target_path.empty()) return false;
-        std::error_code ec;
-        return fs::is_regular_file(
-            platform::path_for_io(confine_to_directory(root, target_path)), ec);
-    }();
 
     std::size_t skipped_oversized = 0;
     ast::WalkOptions walk_options;
@@ -943,7 +1195,7 @@ mcp::ToolResult run(const mcp::json& args, mcp::ServerContext& ctx) {
 
     std::vector<fs::path> files;
     if (action == "dependencies" || action == "impact" ||
-        (action == "call_graph" && !target_is_file)) {
+        (action == "call_graph" && target_path.empty())) {
         // Workspace-wide actions walk the workspace exactly once and never
         // route through target_files() (FIX-026 step 2).
         files = ast::walk_workspace(root, "", true, {}, &walk_options);

@@ -2,6 +2,25 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { vibezooHome as resolveVibezooHome } from '../shared/workspaceKey';
+
+/**
+ * Canonical VibeZoo home directory: `VIBEZOO_HOME` (if non-empty after trim),
+ * otherwise `<homedir>/.vibezoo`. Matches native `platform::vibezoo_home()`.
+ */
+export function vibezooHome(): string {
+  return resolveVibezooHome();
+}
+
+/** Canonical error registry path: `<vibezooHome>/.vibezoo-errors/registry.json`. */
+export function vibezooErrorsRegistryPath(): string {
+  return path.join(vibezooHome(), '.vibezoo-errors', 'registry.json');
+}
+
+/** Canonical backup root path: `<vibezooHome>/.vibezoo-backup`. */
+export function vibezooBackupDir(): string {
+  return path.join(vibezooHome(), '.vibezoo-backup');
+}
 
 /**
  * VS Code distribution flavor enum.

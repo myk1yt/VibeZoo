@@ -57,7 +57,7 @@ std::string truncate_utf8_bytes(std::string_view text, std::size_t max_bytes) {
 json make_error_response(const json& id, int code, std::string_view message) {
     json err = json::object();
     err["jsonrpc"] = "2.0";
-    err["id"] = id.is_null() || id.is_number() || id.is_string() ? id : json(nullptr);
+    err["id"] = id.is_null() || id.is_number_integer() || id.is_string() ? id : json(nullptr);
     json e = json::object();
     e["code"] = code;
     e["message"] = message;
@@ -76,7 +76,7 @@ json make_result_response(const json& id, json result) {
 json id_of(const json& msg) {
     const auto it = msg.find("id");
     if (it == msg.end()) return json(nullptr);
-    if (it->is_number() || it->is_string() || it->is_null()) return *it;
+    if (it->is_number_integer() || it->is_string() || it->is_null()) return *it;
     return json(nullptr);
 }
 

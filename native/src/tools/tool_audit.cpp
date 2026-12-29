@@ -170,13 +170,14 @@ bool looks_like_identifier(std::string_view token) {
     return transitions >= 2;
 }
 
+constexpr std::string_view kCredentialKeywords[] = {
+    "api_key",     "api-key",      "apikey",       "secret",
+    "token",       "password",     "passwd",       "credential",
+    "access_key",  "access-key",   "accesskey",    "private_key",
+    "private-key", "privatekey",   "authorization", "client_secret"};
+
 bool in_credential_context(std::string_view line_lower) {
-    static constexpr std::string_view keys[] = {
-        "api_key",  "api-key",      "apikey",       "secret",        "token",
-        "password", "passwd",       "credential",   "access_key",    "access-key",
-        "accesskey", "private_key", "private-key",  "privatekey",    "authorization",
-        "client_secret"};
-    for (const auto key : keys) {
+    for (const auto key : kCredentialKeywords) {
         if (line_lower.find(key) != std::string_view::npos) return true;
     }
     return false;
@@ -216,21 +217,26 @@ struct SecretRule {
     // Cheap literal prefilter: the regex only runs when the chunk contains at
     // least one of these strings.
     std::vector<std::string> required_any;
+    bool case_insensitive = false;
 };
 
 std::vector<SecretRule> builtin_secret_rules() {
     std::vector<SecretRule> rules;
     const auto add = [&rules](std::string label, const char* pattern,
                               std::vector<std::string> required_any,
-                              SecretRule::Kind kind = SecretRule::Kind::kPlain) {
-        rules.push_back(
-            SecretRule{std::move(label), std::regex(pattern), kind, std::move(required_any)});
+                              SecretRule::Kind kind = SecretRule::Kind::kPlain,
+                              bool case_insensitive = false) {
+        const auto flags = case_insensitive
+                               ? (std::regex::ECMAScript | std::regex::icase)
+                               : std::regex::ECMAScript;
+        rules.push_back(SecretRule{std::move(label), std::regex(pattern, flags), kind,
+                                   std::move(required_any), case_insensitive});
     };
     add("AWS access key", R"((?:AKIA|ASIA)[0-9A-Z]{16})", {"AKIA", "ASIA"});
     add("GitHub fine-grained token", R"(github_pat_[A-Za-z0-9_]{22,})", {"github_pat_"});
     add("AWS secret access key",
-        R"((?:aws_secret_access_key|aws_session_token)\s*[:=]\s*["']?[A-Za-z0-9/+=]{40})",
-        {"aws_secret_access_key", "aws_session_token"});
+        R"((?:aws_secret_access_key|aws_session_token)["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40})",
+        {"aws_secret_access_key", "aws_session_token"}, SecretRule::Kind::kPlain, true);
     add("GitHub token", R"(gh[pousr]_[A-Za-z0-9]{36})", {"gh"});
     add("Anthropic key", R"(\bsk-ant-[A-Za-z0-9_-]{20,})", {"sk-ant-"});
     add("OpenAI key", R"(\bsk-[A-Za-z0-9_-]{20,})", {"sk-"}, SecretRule::Kind::kOpenAiKey);
@@ -292,9 +298,7 @@ bool chunk_has_db_uri_credentials(std::string_view chunk) {
 }
 
 bool chunk_has_credential_keyword(std::string_view chunk_lower) {
-    static constexpr std::string_view keywords[] = {"api_key", "api-key", "apikey",
-                                                    "secret", "token",  "password"};
-    for (const auto keyword : keywords) {
+    for (const auto keyword : kCredentialKeywords) {
         if (chunk_lower.find(keyword) != std::string_view::npos) return true;
     }
     return false;
@@ -346,8 +350,6 @@ std::vector<Finding> scan_secrets(const std::string& text) {
     const double base_threshold = settings::instance().audit.entropy_threshold;
     constexpr std::size_t kChunkSize = 8192;
     constexpr std::size_t kChunkOverlap = 256;
-    static constexpr std::string_view credential_keywords[] = {
-        "api_key", "api-key", "apikey", "secret", "token", "password"};
     const auto is_token_char = [](unsigned char c) {
         return std::isalnum(c) || c == '+' || c == '/' || c == '=' || c == '_' || c == '-';
     };
@@ -400,8 +402,9 @@ std::vector<Finding> scan_secrets(const std::string& text) {
                 for (const auto& rule : rules) {
                     if (seen.contains({number, rule.label})) continue;
                     bool needed = false;
+                    const std::string_view haystack = rule.case_insensitive ? chunk_lower : chunk;
                     for (const auto& literal : rule.required_any) {
-                        if (chunk.find(literal) != std::string_view::npos) {
+                        if (haystack.find(literal) != std::string_view::npos) {
                             needed = true;
                             break;
                         }
@@ -432,15 +435,29 @@ std::vector<Finding> scan_secrets(const std::string& text) {
                     }
                 }
                 if (credential_keyword) {
-                    for (const auto keyword : credential_keywords) {
+                    for (const auto keyword : kCredentialKeywords) {
                         std::size_t search_from = 0;
                         while (true) {
                             const std::size_t pos = chunk_lower.find(keyword, search_from);
                             if (pos == std::string_view::npos) break;
                             search_from = pos + keyword.size();
                             std::size_t i = pos + keyword.size();
+                            // Skip trailing key identifier chars (e.g. "api_key_live", "db.password").
+                            std::size_t suffix_skipped = 0;
+                            while (i < len && suffix_skipped < 32) {
+                                const unsigned char kc = static_cast<unsigned char>(chunk[i]);
+                                if (!(std::isalnum(kc) || kc == '_' || kc == '.' || kc == '-')) {
+                                    break;
+                                }
+                                ++i;
+                                ++suffix_skipped;
+                            }
+                            // Skip optional closing quote for JSON / dict keys (e.g. "api_key":).
+                            if (i < len && (chunk[i] == '"' || chunk[i] == '\'')) {
+                                ++i;
+                            }
                             while (i < len &&
-                                   std::isspace(static_cast<unsigned char>(chunk[i]))) {
+                                   (chunk[i] == ' ' || chunk[i] == '\t')) {
                                 ++i;
                             }
                             if (i >= len || (chunk[i] != ':' && chunk[i] != '=')) continue;
@@ -610,6 +627,13 @@ std::vector<FunctionMetric> function_metrics(const fs::path& path, std::string_v
     return function_metrics_with(path, text, functions, max_nesting_depth);
 }
 
+bool is_minified_source(const fs::path& path) {
+    const std::string name = lower(platform::path_to_utf8(path.filename()));
+    return name.ends_with(".min.js") || name.ends_with(".min.mjs") ||
+           name.ends_with(".min.cjs") || name.ends_with(".min.css") ||
+           name.ends_with(".bundle.js");
+}
+
 std::vector<Finding> audit_text(const fs::path& path, const std::string& text,
                                 const std::set<std::size_t>& changed_lines = {},
                                 bool diff_scoped = false) {
@@ -642,8 +666,8 @@ std::vector<Finding> audit_text(const fs::path& path, const std::string& text,
     const bool has_changes = !diff_scoped || !changed_lines.empty();
     if (!has_changes) return findings;
     // Secret scanning covers every text file; AST findings only apply to
-    // grammars the AST engine can parse.
-    if (!ast::is_supported_source(path)) return findings;
+    // non-minified grammars the AST engine can parse cleanly.
+    if (!ast::is_supported_source(path) || is_minified_source(path)) return findings;
     auto& engine = ast::AstEngine::instance();
     const auto& audit_settings = settings::instance().audit;
     static const std::regex marker(R"(\b(?:TODO|FIXME|HACK|BUG)\b)");
@@ -1028,7 +1052,8 @@ std::size_t count_dangling(const std::wstring& git, const fs::path& repo_root,
         std::error_code rel_ec;
         const fs::path rel = fs::relative(root, repo_root, rel_ec);
         if (!rel_ec) {
-            const std::string rel_text = rel.generic_string();
+            std::string rel_text = platform::path_to_utf8(rel);
+            std::replace(rel_text.begin(), rel_text.end(), '\\', '/');
             if (!rel_text.empty() && rel_text != ".") scope = rel_text;
         }
     }
@@ -1050,7 +1075,11 @@ std::size_t count_dangling(const std::wstring& git, const fs::path& repo_root,
         const auto colon = line.find(':');
         if (colon == std::string::npos) continue;
         const fs::path relative(platform::path_from_utf8(line.substr(0, colon)));
-        if (ast::is_supported_source(relative)) candidates.insert(relative.generic_string());
+        if (ast::is_supported_source(relative)) {
+            std::string rel_utf8 = platform::path_to_utf8(relative);
+            std::replace(rel_utf8.begin(), rel_utf8.end(), '\\', '/');
+            candidates.insert(std::move(rel_utf8));
+        }
     }
     std::size_t count = 0;
     for (const auto& candidate : candidates) {
@@ -1106,7 +1135,7 @@ bool is_lockfile(const fs::path& path) {
         "bun.lock",          "bun.lockb",          "cargo.lock",  "poetry.lock",
         "pipfile.lock",      "composer.lock",      "gemfile.lock", "go.sum",
         "packages.lock.json", "flake.lock",        "uv.lock",     "pubspec.lock"};
-    return names.contains(lower(path.filename().string()));
+    return names.contains(lower(platform::path_to_utf8(path.filename())));
 }
 
 void require_linter_allowed() {
@@ -1210,7 +1239,8 @@ std::string run_linter(const fs::path& root, const fs::path& path,
         std::error_code rel_ec;
         const fs::path relative = fs::relative(path.parent_path(), root, rel_ec);
         if (!rel_ec) {
-            const std::string text = relative.generic_string();
+            std::string text = platform::path_to_utf8(relative);
+            std::replace(text.begin(), text.end(), '\\', '/');
             if (!text.empty() && text != ".") rel_dir = text;
         }
         const std::string package = rel_dir.empty() ? std::string(".") : "./" + rel_dir;
@@ -1331,11 +1361,34 @@ std::set<std::size_t> all_lines(const std::string& text) {
     return lines;
 }
 
-mcp::ToolResult file_action(const mcp::json& args, const fs::path& root) {
-    std::string raw = arg_string(args, "file_path");
-    if (raw.empty()) raw = arg_string(args, "target_path");
-    if (raw.empty()) throw ToolError("file action requires file_path or target_path");
-    const auto path = confine_to_directory(root, platform::path_from_utf8(raw));
+mcp::ToolResult file_action(const mcp::json& args, const fs::path& ws_root) {
+    const std::string target_arg = arg_string(args, "target_path");
+    const std::string file_arg = arg_string(args, "file_path");
+    if (target_arg.empty() && file_arg.empty()) {
+        throw ToolError("file action requires file_path or target_path");
+    }
+    fs::path scope_root = ws_root;
+    if (!target_arg.empty()) {
+        scope_root = confine_to_directory(ws_root, platform::path_from_utf8(target_arg));
+    }
+    fs::path path;
+    if (file_arg.empty()) {
+        path = scope_root;
+    } else if (target_arg.empty()) {
+        path = confine_to_directory(ws_root, platform::path_from_utf8(file_arg));
+    } else {
+        const fs::path raw_file = platform::path_from_utf8(file_arg);
+        if (raw_file.is_absolute()) {
+            path = confine_to_directory(scope_root, raw_file);
+        } else {
+            const fs::path from_ws = confine_to_directory(ws_root, raw_file);
+            if (path_is_within(scope_root, from_ws)) {
+                path = from_ws;
+            } else {
+                path = confine_to_directory(scope_root, raw_file);
+            }
+        }
+    }
     const auto severity = arg_string(args, "severity", "all");
     if (severity != "all" && severity != "high" && severity != "medium") {
         throw ToolError("severity must be all, high, or medium");
@@ -1350,7 +1403,7 @@ mcp::ToolResult file_action(const mcp::json& args, const fs::path& root) {
         walk_options.max_file_bytes = kReadLimit;
         std::size_t skipped_oversized = 0;
         walk_options.skipped_oversized = &skipped_oversized;
-        const auto files = ast::walk_workspace(root, "", false, path, &walk_options);
+        const auto files = ast::walk_workspace(ws_root, "", false, path, &walk_options);
         std::string body;
         std::size_t audited = 0;
         std::map<std::string, std::string> linter_cache;
@@ -1359,17 +1412,17 @@ mcp::ToolResult file_action(const mcp::json& args, const fs::path& root) {
             const auto text = platform::read_file_text(file, kReadLimit);
             if (!text || is_likely_binary(*text)) continue;
             ++audited;
-            body += "\n" + format_findings(root, file, audit_text(file, *text), severity);
+            body += "\n" + format_findings(ws_root, file, audit_text(file, *text), severity);
             if (run_linter_flag) {
-                body += "\n### Linter for `" + ast::relative_display(root, file) + "`\n";
+                body += "\n### Linter for `" + ast::relative_display(ws_root, file) + "`\n";
                 try {
-                    body += run_linter(root, file, &linter_cache) + "\n";
+                    body += run_linter(ws_root, file, &linter_cache) + "\n";
                 } catch (const std::exception& error) {
                     body += std::string("Warning: linter failed: ") + error.what() + "\n";
                 }
             }
         }
-        std::string output = "## Audit: " + ast::relative_display(root, path) + "/\n";
+        std::string output = "## Audit: " + ast::relative_display(ws_root, path) + "/\n";
         output += truncate_utf8(body, 256 * 1024);
         output += "\nFiles audited: " + std::to_string(audited) + "\n";
         if (skipped_oversized > 0) {
@@ -1383,10 +1436,10 @@ mcp::ToolResult file_action(const mcp::json& args, const fs::path& root) {
         if (!fs::exists(path, ec)) throw ToolError("file not found: " + platform::path_to_utf8(path));
         throw ToolError("cannot read file: " + platform::path_to_utf8(path));
     }
-    std::string output = "## Audit: " + ast::relative_display(root, path) + "\n";
-    output += format_findings(root, path, audit_text(path, *text), severity);
+    std::string output = "## Audit: " + ast::relative_display(ws_root, path) + "\n";
+    output += format_findings(ws_root, path, audit_text(path, *text), severity);
     if (run_linter_flag) {
-        output += "\n### Linter\n" + run_linter(root, path) + "\n";
+        output += "\n### Linter\n" + run_linter(ws_root, path) + "\n";
     }
     return {std::move(output), std::nullopt, "image/jpeg", false};
 }
@@ -1422,8 +1475,10 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
     auto spec = git_spec(git, repo_root, std::move(args_git));
     spec.max_output_bytes = kDiffCap;
     auto result = platform::ProcessRunner::run(spec);
-    if (result.exit_code != 0) throw ToolError("git diff failed: " + result.stderr_text);
     const bool diff_timed_out = result.timed_out;
+    if (result.exit_code != 0 && !diff_timed_out) {
+        throw ToolError("git diff failed: " + result.stderr_text);
+    }
     const bool diff_capped = result.stdout_text.size() >= kDiffCap;
     ParsedDiff parsed = parse_diff(root, repo_root, result.stdout_text);
     std::vector<FileDiff> files = std::move(parsed.files);
@@ -1481,7 +1536,8 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
         }
         if (!have_current || is_likely_binary(current_text)) continue;
         ++audited;
-        const bool supported_source = ast::is_supported_source(file.path);
+        const bool supported_source =
+            ast::is_supported_source(file.path) && !is_minified_source(file.path);
         if (supported_source) ++source_files;
         const auto current_normalized = normalize_for_audit(current_text);
         const auto added_lines =
@@ -1557,9 +1613,10 @@ mcp::ToolResult run(const mcp::json& args, mcp::ServerContext& ctx) {
     if (action != "file" && action != "diff") throw ToolError("invalid action '" + action + "' (expected file, diff)");
     const auto target = arg_string(args, "target_path");
     const auto target_opt = target.empty() ? std::nullopt : std::optional<std::string>(target);
-    const auto root = resolve_workspace_root(target_opt);
-    // A directory target_path means "this subtree" for the file action.
-    mcp::ToolResult result = action == "file" ? file_action(args, root) : diff_action(args, root);
+    const auto ws_root = resolve_workspace_root(std::nullopt);
+    mcp::ToolResult result =
+        action == "file" ? file_action(args, ws_root)
+                         : diff_action(args, resolve_workspace_root(target_opt));
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started).count();
     result.text += "\nElapsed: " + std::to_string(ms) + " ms\n";

@@ -60,6 +60,8 @@ inline constexpr HelpRowL kDoctorFlagsEn[] = {
     {"--json", "Print the machine-readable JSON report"},
     {"--workspace <dir>",
      "Workspace directory to inspect (default: current directory)"},
+    {"--zoo-settings <path>",
+     "Explicit Zoo Code mcp_settings.json path (or its directory)"},
     {"-h, --help", "Show this help"},
 };
 

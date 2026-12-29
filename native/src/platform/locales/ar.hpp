@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsAr[] = {
     {"serve-stdio", "تشغيل خادم MCP عبر stdio (يتصل Zoo Code هنا)"},
     {"install", "تثبيت أو ترقية الملف الثنائي ومدخل MCP في Zoo Code والأوضاع المخصصة"},
     {"uninstall", "إزالة مدخل MCP الخاص بـ vibezoo والأوضاع المخصصة لـ VibeZoo"},
-    {"doctor", "فحص صحة للقراءة فقط (8 فحوصات؛ --json، --workspace <dir>)"},
+    {"doctor", "فحص صحة للقراءة فقط (9 فحوصات؛ --json، --workspace <dir>، --zoo-settings <path>)"},
     {"list-tools", "سرد أدوات MCP الست vz_* (--json)"},
     {"config default", "طباعة config.json الافتراضي المدمج"},
     {"config validate", "التحقق من %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsAr[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsAr[] = {
-    {"--tools <target>", "يجب أن يكون zoo-code (مطلوب)"},
+    {"--tools <target>",
+     "الهدف أو الأهداف: all|zoo-code|antigravity|claude-code|cursor|cline (مطلوب)"},
     {"--zoo-settings <path>",
      "مسار صريح لملف mcp_settings.json الخاص بـ Zoo Code (أو الدليل الذي يقع فيه)"},
     {"--json", "طباعة تقرير JSON القابل للقراءة آليًا"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsAr[] = {
     {"--json", "طباعة تقرير JSON القابل للقراءة آليًا"},
     {"--workspace <dir>",
      "دليل مساحة العمل المراد فحصه (الافتراضي: الدليل الحالي)"},
+    {"--zoo-settings <path>",
+     "مسار صريح لملف mcp_settings.json الخاص بـ Zoo Code (أو الدليل الذي يقع فيه)"},
     {"-h, --help", "عرض هذه المساعدة"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesAr[] = {
     {
         /* command */ "doctor",
         /* usage */ "الاستخدام: vibezoo doctor [flags]",
-        /* summary */ "فحص صحة للقراءة فقط: ينفذ 8 فحوصات ويبلغ عن "
+        /* summary */ "فحص صحة للقراءة فقط: ينفذ 9 فحوصات ويبلغ عن "
                      "healthy|degraded|critical.\nلا يكتب على القرص أبدًا.",
         /* rows_label */ "الخيارات",
         /* rows */ kDoctorFlagsAr,

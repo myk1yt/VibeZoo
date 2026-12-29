@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsBg[] = {
     {"serve-stdio", "Стартира MCP stdio сървъра (Zoo Code се свързва тук)"},
     {"install", "Инсталира или обновява бинарния файл, MCP записа в Zoo Code и custom modes"},
     {"uninstall", "Премахва MCP записа за vibezoo и custom modes на VibeZoo"},
-    {"doctor", "Проверка на състоянието само за четене (8 проверки; --json, --workspace <dir>)"},
+    {"doctor", "Проверка на състоянието само за четене (9 проверки; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Извежда 6-те MCP инструмента vz_* (--json)"},
     {"config default", "Отпечатва вградения config.json по подразбиране"},
     {"config validate", "Проверява %VIBEZOO_HOME%\\config.json"},
@@ -48,7 +48,8 @@ inline constexpr HelpRowL kInstallFlagsBg[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsBg[] = {
-    {"--tools <target>", "Трябва да е zoo-code (задължително)"},
+    {"--tools <target>",
+     "Цел(и): all|zoo-code|antigravity|claude-code|cursor|cline (задължително)"},
     {"--zoo-settings <path>",
      "Изричен път до mcp_settings.json на Zoo Code (или директорията му)"},
     {"--json", "Отпечатва машинно четимия JSON отчет"},
@@ -60,6 +61,8 @@ inline constexpr HelpRowL kDoctorFlagsBg[] = {
     {"--workspace <dir>",
      "Директория на работното пространство за проверка (по подразбиране: текущата "
      "директория)"},
+    {"--zoo-settings <path>",
+     "Изричен път до mcp_settings.json на Zoo Code (или директорията му)"},
     {"-h, --help", "Показва тази помощ"},
 };
 
@@ -129,7 +132,7 @@ inline constexpr HelpPageL kPagesBg[] = {
     {
         /* command */ "doctor",
         /* usage */ "Употреба: vibezoo doctor [flags]",
-        /* summary */ "Проверка само за четене: изпълнява 8 проверки и докладва "
+        /* summary */ "Проверка само за четене: изпълнява 9 проверки и докладва "
                      "healthy|degraded|critical.\nНикога не записва на диска.",
         /* rows_label */ "Флагове",
         /* rows */ kDoctorFlagsBg,

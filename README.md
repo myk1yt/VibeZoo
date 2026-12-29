@@ -26,10 +26,10 @@ VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code c
 ### VS Code companion features
 
 - **Bundled skill resource**: the `search-tool-discipline` skill ships inside the native binary and is exposed as the read-only MCP resource `skill://search-tool-discipline/SKILL.md`. The server `instructions` field tells the model to read it before using any `vz_*` tool, so every install gets the Exa result budget (`max_results: 10`), the untrusted-content guard, and the search discipline rules automatically.
-- **Whiteboard panel**: pen, shapes, text, and image paste on a Fabric.js canvas. The canvas is rasterized to a lossless PNG and `vz_whiteboard(action="read")` saves it to `~/.vibezoo/whiteboard/latest.png` and returns the path, so vision models open the image directly and read your handwriting.
+- **Whiteboard panel**: pen, shapes, text, and image paste on a Fabric.js canvas. The canvas is rasterized to a lossless PNG and `vz_whiteboard(action="read")` saves it to `~/.vibezoo/workspaces/<key>/whiteboard/latest.png` and returns the path, so vision models open the image directly and read your handwriting.
 - **Tools & Status sidebar**: one view listing the native engine, the 6 `vz_*` tools, and their live state.
 - **Yocto snapshot rewind**: saves a snapshot of changed files under `~/.zoo-code/yocto` on save. `VibeZoo: Instant Rewind` (`Ctrl+Shift+Z`) restores them.
-- **Error Dashboard**: collects MCP tool failures into `~/.vibezoo-errors/registry.json` and shows them in a webview panel (`VibeZoo: Open Error Dashboard`).
+- **Error Dashboard**: collects MCP tool failures into `~/.vibezoo/.vibezoo-errors/registry.json` and shows them in a webview panel (`VibeZoo: Open Error Dashboard`).
 - **6 custom modes**: Orchestrator + Crow, Project Research, Architect, Code, Debug, and Ask. `vibezoo install --tools zoo-code` merges them into Zoo Code's `custom_modes.yaml` with VibeZoo tool priority enabled.
 
 ## Requirements

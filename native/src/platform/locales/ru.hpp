@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsRu[] = {
     {"serve-stdio", "Запустить MCP-сервер stdio (Zoo Code подключается сюда)"},
     {"install", "Установить или обновить бинарный файл, запись Zoo Code в MCP, кастомные режимы"},
     {"uninstall", "Удалить запись vibezoo в MCP и кастомные режимы VibeZoo"},
-    {"doctor", "Проверка состояния без изменений (8 проверок; --json, --workspace <dir>)"},
+    {"doctor", "Проверка состояния без изменений (9 проверок; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Вывести список 6 инструментов vz_* MCP (--json)"},
     {"config default", "Вывести встроенный конфиг config.json по умолчанию"},
     {"config validate", "Проверить %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsRu[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsRu[] = {
-    {"--tools <target>", "Должно быть zoo-code (обязательно)"},
+    {"--tools <target>",
+     "Цели: all|zoo-code|antigravity|claude-code|cursor|cline (обязательно)"},
     {"--zoo-settings <path>",
      "Явный путь к mcp_settings.json Zoo Code (или его каталог)"},
     {"--json", "Вывести машиночитаемый отчёт JSON"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsRu[] = {
     {"--json", "Вывести машиночитаемый отчёт JSON"},
     {"--workspace <dir>",
      "Каталог рабочей области для проверки (по умолчанию: текущий каталог)"},
+    {"--zoo-settings <path>",
+     "Явный путь к mcp_settings.json Zoo Code (или его каталог)"},
     {"-h, --help", "Показать эту справку"},
 };
 
@@ -128,7 +131,7 @@ inline constexpr HelpPageL kPagesRu[] = {
     {
         /* command */ "doctor",
         /* usage */ "Использование: vibezoo doctor [flags]",
-        /* summary */ "Проверка состояния без изменений: выполняет 8 проверок и "
+        /* summary */ "Проверка состояния без изменений: выполняет 9 проверок и "
                       "сообщает\nhealthy|degraded|critical. Ничего не записывает на диск.",
         /* rows_label */ "Флаги",
         /* rows */ kDoctorFlagsRu,

@@ -221,17 +221,36 @@ std::string trim_copy(std::string_view s) {
     return std::string(s.substr(begin, end - begin));
 }
 
+// Safe headers permitted across a cross-origin redirect (FUP-026). Everything
+// else (including custom auth headers such as X-Subscription-Token or
+// Ocp-Apim-Subscription-Key) is stripped on cross-origin redirects.
+bool is_safe_cross_origin_header(std::string_view lower_name) {
+    return lower_name == "accept" || lower_name == "accept-encoding" ||
+           lower_name == "accept-language" || lower_name == "cache-control" ||
+           lower_name == "pragma" || lower_name == "user-agent" ||
+           lower_name == "content-type" || lower_name == "content-length" ||
+           lower_name == "if-modified-since" || lower_name == "if-none-match";
+}
+
 // Headers that carry credentials and must never follow a redirect to a
-// different origin (FIX-003).
+// different origin (FIX-003, FUP-026).
 bool is_sensitive_header_name(std::string_view lower_name) {
-    return lower_name == "authorization" || lower_name == "proxy-authorization" ||
-           lower_name == "cookie" || lower_name == "x-api-key" || lower_name == "api-key" ||
-           lower_name == "x-auth-token";
+    if (lower_name == "authorization" || lower_name == "proxy-authorization" ||
+        lower_name == "cookie" || lower_name == "x-api-key" || lower_name == "api-key" ||
+        lower_name == "x-auth-token") {
+        return true;
+    }
+    return lower_name.find("token") != std::string_view::npos ||
+           lower_name.find("key") != std::string_view::npos ||
+           lower_name.find("auth") != std::string_view::npos ||
+           lower_name.find("secret") != std::string_view::npos ||
+           lower_name.find("cookie") != std::string_view::npos;
 }
 
 bool has_sensitive_credentials(const HttpRequest& request) {
     for (const auto& kv : request.headers) {
-        if (is_sensitive_header_name(lower_ascii(kv.first))) return true;
+        const std::string lower = lower_ascii(kv.first);
+        if (!is_safe_cross_origin_header(lower) || is_sensitive_header_name(lower)) return true;
     }
     return false;
 }
@@ -364,11 +383,6 @@ UrlValidation validate_url_impl(std::string_view url, bool allow_local_network, 
 // Transport-facing helpers (defined here; declared in http_client_win32.cpp).
 // ---------------------------------------------------------------------------
 
-#if defined(_WIN32)
-// Defined in http_client_win32.cpp from VIBEZOO_WEB_PROXY / options.use_proxy.
-bool proxy_transport_active(const HttpClientOptions& options);
-#endif
-
 // Rejects header names outside the RFC 9110 token set and header values that
 // carry CR, LF, or NUL (CWE-113 header injection, FIX-048).
 bool validate_http_headers(const std::vector<std::pair<std::string, std::string>>& headers,
@@ -396,6 +410,12 @@ bool validate_http_headers(const std::vector<std::pair<std::string, std::string>
 
 #if !defined(_WIN32)
 bool proxy_transport_active(const HttpClientOptions& options) {
+    (void)options;
+    return false;
+}
+
+bool proxy_applies_to_url(std::string_view url, const HttpClientOptions& options) {
+    (void)url;
     (void)options;
     return false;
 }
@@ -637,6 +657,11 @@ UrlValidation validate_url_and_resolve_ip(std::string_view url, bool allow_local
     return validate_url_impl(url, allow_local_network, true);
 }
 
+UrlValidation validate_url_for_request(std::string_view url, const HttpClientOptions& options) {
+    const bool resolve_dns = !proxy_applies_to_url(url, options);
+    return validate_url_impl(url, options.allow_local_network, resolve_dns);
+}
+
 // ---------------------------------------------------------------------------
 std::string resolve_redirect_url(std::string_view base_url, std::string_view location) {
     const std::string loc = trim_copy(location);
@@ -702,15 +727,15 @@ HttpResponse http_request(const HttpRequest& request, const HttpClientOptions& o
     if (current.method.empty()) current.method = "GET";
     const long long base_timeout_ms = options.timeout_ms > 0 ? options.timeout_ms : 15000;
     // One wall-clock deadline covers every redirect hop plus the body stream
-    // (FIX-081 slow-drip defense); each hop gets the remaining budget.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(std::max(base_timeout_ms * 2, 30000LL));
-    const bool proxy_active = proxy_transport_active(options);
+    // (FIX-081 slow-drip defense); honor caller timeout without a 30s floor (FUP-025).
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(base_timeout_ms * 2);
     std::string current_url = request.url;
     int redirects = 0;
     for (int hop = 0; hop < 200; ++hop) {
+        const bool proxy_for_hop = proxy_applies_to_url(current_url, options);
         const UrlValidation validation =
-            validate_url_impl(current_url, options.allow_local_network, !proxy_active);
+            validate_url_impl(current_url, options.allow_local_network, !proxy_for_hop);
         if (!validation.ok) {
             HttpResponse fail;
             fail.error = validation.error;
@@ -786,7 +811,7 @@ HttpResponse http_request(const HttpRequest& request, const HttpClientOptions& o
                 current.headers.erase(
                     std::remove_if(current.headers.begin(), current.headers.end(),
                                    [](const std::pair<std::string, std::string>& kv) {
-                                       return is_sensitive_header_name(lower_ascii(kv.first));
+                                       return !is_safe_cross_origin_header(lower_ascii(kv.first));
                                    }),
                     current.headers.end());
             }

@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsZhTW[] = {
     {"serve-stdio", "執行 MCP stdio 伺服器（Zoo Code 連線到此處）"},
     {"install", "安裝或升級二進位檔、Zoo Code MCP 項目、自訂模式"},
     {"uninstall", "移除 vibezoo MCP 項目和 VibeZoo 自訂模式"},
-    {"doctor", "唯讀健康檢查（8 項; --json, --workspace <dir>)"},
+    {"doctor", "唯讀健康檢查（9 項; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "列出 6 個 vz_* MCP 工具（--json）"},
     {"config default", "輸出內建預設 config.json"},
     {"config validate", "驗證 %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsZhTW[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsZhTW[] = {
-    {"--tools <target>", "必須是 zoo-code（必填）"},
+    {"--tools <target>",
+     "目標: all|zoo-code|antigravity|claude-code|cursor|cline (必填)"},
     {"--zoo-settings <path>",
      "明確指定 Zoo Code mcp_settings.json 路徑（或其目錄）"},
     {"--json", "輸出機器可讀的 JSON 報告"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsZhTW[] = {
     {"--json", "輸出機器可讀的 JSON 報告"},
     {"--workspace <dir>",
      "要檢查的工作區目錄（預設: 目前目錄）"},
+    {"--zoo-settings <path>",
+     "明確指定 Zoo Code mcp_settings.json 路徑（或其目錄）"},
     {"-h, --help", "顯示此說明"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesZhTW[] = {
     {
         /* command */ "doctor",
         /* usage */ "用法：vibezoo doctor [flags]",
-        /* summary */ "唯讀健康檢查: 執行 8 項檢查並回報 "
+        /* summary */ "唯讀健康檢查: 執行 9 項檢查並回報 "
                       "healthy|degraded|critical。\n絕不寫入磁碟。",
         /* rows_label */ "旗標",
         /* rows */ kDoctorFlagsZhTW,

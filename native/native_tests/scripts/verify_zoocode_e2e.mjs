@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Gate 4 (blueprint §10): real @modelcontextprotocol/sdk@1.32.2 Zoo Code SDK
 // parity smoke against the INSTALLED vibezoo.exe. Zero npm dependencies:
-// the SDK is resolved from the ZooCode pnpm store (or extension/node_modules)
+// the SDK is resolved via VIBEZOO_MCP_SDK_DIR, extension/node_modules,
+// standard Node resolution (NODE_PATH), or a sibling ZooCode pnpm store,
 // and loaded via createRequire. Exit codes: 0 pass, 1 fail, 77 skip.
 //
 // Run from the VibeZoo repo root:
 //   node native/native_tests/scripts/verify_zoocode_e2e.mjs
-// Env overrides: VIBEZOO_E2E_EXE, VIBEZOO_E2E_SETTINGS.
+// Env overrides: VIBEZOO_MCP_SDK_DIR, VIBEZOO_E2E_EXE, VIBEZOO_E2E_SETTINGS,
+//                VIBEZOO_E2E_ALLOW_SKIP=1 (local-only skip when SDK is absent).
 
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
@@ -28,29 +30,51 @@ function skip(message) {
   process.exit(77);
 }
 
-// ---- 1. Resolve @modelcontextprotocol/sdk (no npm install) ----------------
+// ---- 1. Resolve @modelcontextprotocol/sdk (portable, no hardcoded drive) ---
 function resolveSdkDir() {
-  const pnpmRoot = "D:\\OneDrive\\Projects\\ZooCode\\node_modules\\.pnpm";
+  // 1. Explicit env override
+  if (process.env.VIBEZOO_MCP_SDK_DIR) {
+    const explicit = path.resolve(process.env.VIBEZOO_MCP_SDK_DIR);
+    if (fs.existsSync(path.join(explicit, "package.json"))) return explicit;
+  }
+  // 2. Repo extension/node_modules
+  const extSdk = path.join(repoRoot, "extension", "node_modules", "@modelcontextprotocol", "sdk");
+  if (fs.existsSync(path.join(extSdk, "package.json"))) return extSdk;
+  // 3. Standard Node module resolution (supports NODE_PATH)
   try {
-    const entries = fs.readdirSync(pnpmRoot);
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve("@modelcontextprotocol/sdk/package.json");
+    return path.dirname(pkgPath);
+  } catch {
+    // fall through to optional sibling pnpm store
+  }
+  // 4. Optional sibling ZooCode pnpm store (relative, no hardcoded drive letter)
+  const siblingPnpmRoot = path.resolve(repoRoot, "..", "ZooCode", "node_modules", ".pnpm");
+  try {
+    const entries = fs.readdirSync(siblingPnpmRoot);
     const match = entries
       .filter((e) => e.startsWith("@modelcontextprotocol+sdk@1.32.2"))
       .sort()
       .pop();
     if (match) {
-      const dir = path.join(pnpmRoot, match, "node_modules", "@modelcontextprotocol", "sdk");
+      const dir = path.join(siblingPnpmRoot, match, "node_modules", "@modelcontextprotocol", "sdk");
       if (fs.existsSync(path.join(dir, "package.json"))) return dir;
     }
   } catch {
-    // fall through to the extension fallback
+    // sibling store absent
   }
-  const fallback = path.join(repoRoot, "extension", "node_modules", "@modelcontextprotocol", "sdk");
-  if (fs.existsSync(path.join(fallback, "package.json"))) return fallback;
   return null;
 }
 
 const sdkDir = resolveSdkDir();
-if (!sdkDir) skip("@modelcontextprotocol/sdk not found (pnpm store + extension/node_modules)");
+if (!sdkDir) {
+  const msg =
+    "@modelcontextprotocol/sdk not found. Run `npm ci` in extension/, set VIBEZOO_MCP_SDK_DIR, or ensure NODE_PATH includes it.";
+  if (!process.env.CI && process.env.VIBEZOO_E2E_ALLOW_SKIP === "1") {
+    skip(msg);
+  }
+  fail(msg);
+}
 
 let Client;
 let StdioClientTransport;
@@ -110,12 +134,17 @@ const expectedTools = [
   "vz_inspect_file",
   "vz_web",
 ];
+// Least-privilege policy (FUP-008): default alwaysAllow includes only
+// read-only vz_code_graph; any subset of the 6 active tools containing
+// vz_code_graph is accepted, without requiring all 6 tools.
 const alwaysAllow = entry.alwaysAllow;
-if (!Array.isArray(alwaysAllow) || alwaysAllow.length !== 6) {
-  fail(`alwaysAllow must have 6 entries: ${JSON.stringify(alwaysAllow)}`);
+if (!Array.isArray(alwaysAllow) || !alwaysAllow.includes("vz_code_graph")) {
+  fail(`alwaysAllow must include vz_code_graph: ${JSON.stringify(alwaysAllow)}`);
 }
-for (const name of expectedTools) {
-  if (!alwaysAllow.includes(name)) fail(`alwaysAllow missing ${name}`);
+for (const name of alwaysAllow) {
+  if (typeof name !== "string" || !expectedTools.includes(name)) {
+    fail(`alwaysAllow contains unexpected or retired tool: ${JSON.stringify(name)}`);
+  }
 }
 for (const legacy of ["url", "type", "transport", "headers", "oauth"]) {
   if (legacy in entry) fail(`legacy key ${legacy} present in vibezoo entry`);

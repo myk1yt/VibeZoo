@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsEs[] = {
     {"serve-stdio", "Ejecuta el servidor MCP stdio (Zoo Code se conecta aquí)"},
     {"install", "Instala o actualiza el binario, la entrada MCP de Zoo Code y los modos personalizados"},
     {"uninstall", "Elimina la entrada MCP de vibezoo y los modos personalizados de VibeZoo"},
-    {"doctor", "Comprobación de salud de solo lectura (8 comprobaciones; --json, --workspace <dir>)"},
+    {"doctor", "Comprobación de salud de solo lectura (9 comprobaciones; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "Lista las 6 herramientas MCP vz_* (--json)"},
     {"config default", "Imprime el config.json predeterminado integrado"},
     {"config validate", "Valida %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsEs[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsEs[] = {
-    {"--tools <target>", "Debe ser zoo-code (obligatorio)"},
+    {"--tools <target>",
+     "Destino(s): all|zoo-code|antigravity|claude-code|cursor|cline (obligatorio)"},
     {"--zoo-settings <path>",
      "Ruta explícita al mcp_settings.json de Zoo Code (o su directorio)"},
     {"--json", "Imprime el informe JSON legible por máquina"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsEs[] = {
     {"--json", "Imprime el informe JSON legible por máquina"},
     {"--workspace <dir>",
      "Directorio del workspace a inspeccionar (predeterminado: directorio actual)"},
+    {"--zoo-settings <path>",
+     "Ruta explícita al mcp_settings.json de Zoo Code (o su directorio)"},
     {"-h, --help", "Muestra esta ayuda"},
 };
 
@@ -127,7 +130,7 @@ inline constexpr HelpPageL kPagesEs[] = {
     {
         /* command */ "doctor",
         /* usage */ "Uso: vibezoo doctor [flags]",
-        /* summary */ "Comprobación de salud de solo lectura: ejecuta 8 comprobaciones e informa\n"
+        /* summary */ "Comprobación de salud de solo lectura: ejecuta 9 comprobaciones e informa\n"
                       "healthy|degraded|critical. Nunca escribe en disco.",
         /* rows_label */ "Opciones",
         /* rows */ kDoctorFlagsEs,

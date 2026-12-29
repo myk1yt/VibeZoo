@@ -22,7 +22,7 @@ inline constexpr HelpRowL kCommandsHe[] = {
     {"serve-stdio", "הרצת שרת ה-MCP דרך stdio (Zoo Code מתחבר לכאן)"},
     {"install", "התקנה או שדרוג של הקובץ הבינרי, רשומת ה-MCP ב-Zoo Code והמצבים המותאמים"},
     {"uninstall", "הסרת רשומת ה-MCP של vibezoo והמצבים המותאמים של VibeZoo"},
-    {"doctor", "בדיקת תקינות לקריאה בלבד (8 בדיקות; --json, --workspace <dir>)"},
+    {"doctor", "בדיקת תקינות לקריאה בלבד (9 בדיקות; --json, --workspace <dir>, --zoo-settings <path>)"},
     {"list-tools", "הצגת רשימה של 6 כלי ה-MCP מסוג vz_* (--json)"},
     {"config default", "הדפסת config.json ברירת המחדל המובנית"},
     {"config validate", "אימות %VIBEZOO_HOME%\\config.json"},
@@ -47,7 +47,8 @@ inline constexpr HelpRowL kInstallFlagsHe[] = {
 };
 
 inline constexpr HelpRowL kUninstallFlagsHe[] = {
-    {"--tools <target>", "חייב להיות zoo-code (חובה)"},
+    {"--tools <target>",
+     "יעד או יעדים: all|zoo-code|antigravity|claude-code|cursor|cline (חובה)"},
     {"--zoo-settings <path>",
      "נתיב מפורש לקובץ mcp_settings.json של Zoo Code (או התיקייה שבה הוא נמצא)"},
     {"--json", "הדפסת דוח ה-JSON הקריא למכונה"},
@@ -58,6 +59,8 @@ inline constexpr HelpRowL kDoctorFlagsHe[] = {
     {"--json", "הדפסת דוח ה-JSON הקריא למכונה"},
     {"--workspace <dir>",
      "תיקיית סביבת העבודה לבדיקה (ברירת מחדל: התיקייה הנוכחית)"},
+    {"--zoo-settings <path>",
+     "נתיב מפורש לקובץ mcp_settings.json של Zoo Code (או התיקייה שבה הוא נמצא)"},
     {"-h, --help", "הצגת עזרה זו"},
 };
 
@@ -126,7 +129,7 @@ inline constexpr HelpPageL kPagesHe[] = {
     {
         /* command */ "doctor",
         /* usage */ "שימוש: vibezoo doctor [flags]",
-        /* summary */ "בדיקת תקינות לקריאה בלבד: מריץ 8 בדיקות ומדווח "
+        /* summary */ "בדיקת תקינות לקריאה בלבד: מריץ 9 בדיקות ומדווח "
                      "healthy|degraded|critical.\nלעולם אינו כותב לדיסק.",
         /* rows_label */ "אפשרויות",
         /* rows */ kDoctorFlagsHe,

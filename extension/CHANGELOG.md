@@ -17,7 +17,7 @@ VibeZoo is now a single native binary (`vibezoo.exe`, C++20) that speaks MCP ove
   - `vz_web`: `search`, `fetch` (SSRF-hardened; optional Exa key via `EXA_API_KEY`)
 - **6 custom modes** installed into Zoo Code's `custom_modes.yaml`:
   Orchestrator + Crow (`orchestrator-crow`), Project Research (`project-research`), Architect (`architect`), Code (`code`), Debug (`debug`), Ask (`ask`)
-- `vibezoo install --tools zoo-code`: self-copies the binary to `%USERPROFILE%\.vibezoo\bin`, writes the stdio entry into Zoo Code's `mcp_settings.json` (6 tools pre-approved), merges the custom modes, and cleans stale project `.roo/mcp.json` entries
+- `vibezoo install --tools zoo-code`: self-copies the binary to `%USERPROFILE%\.vibezoo\bin`, writes the stdio entry into Zoo Code's `mcp_settings.json` (least-privilege default: vz_code_graph pre-approved), merges the custom modes, and cleans stale project `.roo/mcp.json` entries
 - `vibezoo doctor --json`, `vibezoo list-tools --json`, `vibezoo --version --json` diagnostics used by the extension
 - Workspace starter templates bundled inside the extension (`.yoloignore`, `.zoo/config.json`, `.vscode/settings.json`)
 - `VibeZoo: Help` is now listed in the Command Palette

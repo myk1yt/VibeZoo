@@ -173,13 +173,12 @@ struct WalkFrame {
 
 std::vector<TSNode> named_children(TSNode node) {
     std::vector<TSNode> children;
-    TSTreeCursor cursor = ts_tree_cursor_new(node);
-    if (!ts_tree_cursor_goto_first_child(&cursor)) return children;
-    while (true) {
-        if (ts_node_is_named(ts_tree_cursor_current_node(&cursor))) {
-            children.push_back(ts_tree_cursor_current_node(&cursor));
-        }
-        if (!ts_tree_cursor_goto_next_sibling(&cursor)) break;
+    if (ts_node_is_null(node)) return children;
+    const std::uint32_t count = ts_node_named_child_count(node);
+    children.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const TSNode child = ts_node_named_child(node, i);
+        if (!ts_node_is_null(child)) children.push_back(child);
     }
     return children;
 }
@@ -227,13 +226,13 @@ TSNode child_by_name(TSNode node, std::string_view name) {
     return ts_node_child_by_field_name(node, name.data(), static_cast<std::uint32_t>(name.size()));
 }
 
-TSNode find_declarator_name(TSNode node) {
-    if (ts_node_is_null(node)) return {};
+TSNode find_declarator_name(TSNode node, std::size_t depth = 0) {
+    if (ts_node_is_null(node) || depth >= 64) return {};
     const std::string_view t = node_type(node);
     if (t == "qualified_identifier") {
         TSNode name = child_by_name(node, "name");
         if (!ts_node_is_null(name)) {
-            TSNode found = find_declarator_name(name);
+            TSNode found = find_declarator_name(name, depth + 1);
             if (!ts_node_is_null(found)) return found;
         }
     }
@@ -243,7 +242,7 @@ TSNode find_declarator_name(TSNode node) {
         return name;
     }
     if (TSNode declarator = child_by_name(node, "declarator"); !ts_node_is_null(declarator)) {
-        return find_declarator_name(declarator);
+        return find_declarator_name(declarator, depth + 1);
     }
     const std::uint32_t count = ts_node_named_child_count(node);
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -251,7 +250,7 @@ TSNode find_declarator_name(TSNode node) {
         if (type_in(child, {"function_declarator", "pointer_declarator", "reference_declarator",
                             "parenthesized_declarator", "qualified_identifier", "template_function",
                             "struct_declarator", "array_declarator"})) {
-            if (TSNode name = find_declarator_name(child); !ts_node_is_null(name)) return name;
+            if (TSNode name = find_declarator_name(child, depth + 1); !ts_node_is_null(name)) return name;
         }
     }
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -261,11 +260,11 @@ TSNode find_declarator_name(TSNode node) {
     return {};
 }
 
-TSNode find_declared_name(TSNode node) {
-    if (ts_node_is_null(node)) return {};
+TSNode find_declared_name(TSNode node, std::size_t depth = 0) {
+    if (ts_node_is_null(node) || depth >= 64) return {};
     if (node_type(node) == "impl_item") {
         TSNode type = child_by_name(node, "type");
-        return ts_node_is_null(type) ? TSNode{} : find_declared_name(type);
+        return ts_node_is_null(type) ? TSNode{} : find_declared_name(type, depth + 1);
     }
     if (is_identifier_type(node_type(node))) return node;
     if (TSNode name = child_by_name(node, "name"); !ts_node_is_null(name) &&
@@ -273,7 +272,7 @@ TSNode find_declared_name(TSNode node) {
         return name;
     }
     if (TSNode declarator = child_by_name(node, "declarator"); !ts_node_is_null(declarator)) {
-        return find_declarator_name(declarator);
+        return find_declarator_name(declarator, depth + 1);
     }
     const std::uint32_t count = ts_node_named_child_count(node);
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -285,10 +284,10 @@ TSNode find_declared_name(TSNode node) {
         if (type_in(child, {"declarator", "function_declarator", "pointer_declarator",
                             "reference_declarator", "parenthesized_declarator", "qualified_identifier",
                             "template_function", "struct_declarator", "array_declarator"})) {
-            if (TSNode name = find_declarator_name(child); !ts_node_is_null(name)) return name;
+            if (TSNode name = find_declarator_name(child, depth + 1); !ts_node_is_null(name)) return name;
         }
         if (type_in(child, {"template_declaration", "decorated_definition"})) {
-            if (TSNode name = find_declared_name(child); !ts_node_is_null(name)) return name;
+            if (TSNode name = find_declared_name(child, depth + 1); !ts_node_is_null(name)) return name;
         }
     }
     return {};
@@ -596,7 +595,7 @@ void collect_outline(TSNode root, std::string_view source, Grammar grammar,
         const TSNode node = frame.node;
         std::string scope_for_children = frame.parent_scope;
         bool child_in_type = frame.in_type_scope;
-        [&] {
+        const bool descend = [&]() -> bool {
     const std::string_view t = node_type(node);
     const auto qualify = [&](const std::string& raw) {
         return frame.parent_scope.empty() ? raw : frame.parent_scope + "::" + raw;
@@ -622,7 +621,7 @@ void collect_outline(TSNode root, std::string_view source, Grammar grammar,
             entry.signature = signature_of(declarators == 1 ? node : child, source);
             out.push_back(std::move(entry));
         }
-        return;
+        return false;
     }
 
     if (type_in(node, {"public_field_definition", "field_definition"})) {
@@ -640,7 +639,7 @@ void collect_outline(TSNode root, std::string_view source, Grammar grammar,
             entry.end_line = end_line_inclusive(value);
             entry.signature = signature_of(node, source);
             out.push_back(std::move(entry));
-            return;
+            return false;
         }
     }
 
@@ -668,7 +667,7 @@ void collect_outline(TSNode root, std::string_view source, Grammar grammar,
                 const TSNode own = child_by_name(node, "name");
                 if (is_identifier_type(node_type(own))) name = own;
             }
-            if (ts_node_is_null(name)) return;
+            if (ts_node_is_null(name)) return false;
         } else {
             name = find_declared_name(node);
         }
@@ -694,14 +693,15 @@ void collect_outline(TSNode root, std::string_view source, Grammar grammar,
         } else {
             // Only Python function bodies are descended to surface nested
             // functions; other function bodies carry no outline entries.
-            if (t != "function_definition" || node_type(child_by_name(node, "body")) != "block") return;
+            if (t != "function_definition" || node_type(child_by_name(node, "body")) != "block") return false;
             child_in_type = false;
         }
     } else if (is_container) {
         child_in_type = type_in(node, kMethodContainerTypes);
     }
+    return true;
         }();
-        if (frame.depth >= kMaxTraversalDepth) continue;
+        if (!descend || frame.depth >= kMaxTraversalDepth) continue;
         const auto children = named_children(node);
         for (auto it = children.rbegin(); it != children.rend(); ++it) {
             stack.push_back({*it, frame.depth + 1, scope_for_children, child_in_type});
@@ -886,9 +886,16 @@ void collect_binding_identifiers(TSNode node, std::string_view source, const std
     });
 }
 
-bool function_declares_shadow(TSNode function, std::string_view source, const std::string& symbol) {
+bool function_declares_param_shadow(TSNode function, std::string_view source,
+                                   const std::string& symbol) {
     if (ts_node_is_null(function)) return false;
     bool found = false;
+    // Single-parameter arrow function: `sym => sym + 1` (field name `parameter`).
+    TSNode single_param = child_by_name(function, "parameter");
+    if (!ts_node_is_null(single_param)) {
+        collect_binding_identifiers(single_param, source, symbol, &found);
+        if (found) return true;
+    }
     TSNode parameters = child_by_name(function, "parameters");
     if (ts_node_is_null(parameters)) parameters = child_by_name(function, "formal_parameters");
     if (!ts_node_is_null(parameters)) {
@@ -907,36 +914,317 @@ bool function_declares_shadow(TSNode function, std::string_view source, const st
             collect_binding_identifiers(name, source, symbol, &found);
         });
     }
+    return found;
+}
+
+bool node_declares_binding(TSNode stmt, std::string_view source, const std::string& symbol,
+                           bool hoisted_only) {
+    if (ts_node_is_null(stmt)) return false;
+    const std::string_view t = node_type(stmt);
+    bool found = false;
+    if (hoisted_only) {
+        if (t == "variable_declaration") {
+            const std::uint32_t count = ts_node_named_child_count(stmt);
+            for (std::uint32_t i = 0; i < count && !found; ++i) {
+                const TSNode decl = ts_node_named_child(stmt, i);
+                if (node_type(decl) == "variable_declarator") {
+                    collect_binding_identifiers(child_by_name(decl, "name"), source, symbol, &found);
+                }
+            }
+        } else if (t == "function_declaration") {
+            collect_binding_identifiers(child_by_name(stmt, "name"), source, symbol, &found);
+        }
+        return found;
+    }
+    if (t == "lexical_declaration" || t == "variable_declaration" || t == "var_declaration") {
+        const std::uint32_t count = ts_node_named_child_count(stmt);
+        for (std::uint32_t i = 0; i < count && !found; ++i) {
+            const TSNode decl = ts_node_named_child(stmt, i);
+            if (node_type(decl) == "variable_declarator") {
+                collect_binding_identifiers(child_by_name(decl, "name"), source, symbol, &found);
+            } else if (node_type(decl) == "var_spec") {
+                collect_binding_identifiers(child_by_name(decl, "name"), source, symbol, &found);
+            }
+        }
+        return found;
+    }
+    if (t == "function_declaration" || t == "class_declaration" || t == "function_definition" ||
+        t == "class_definition" || t == "function_item" || t == "struct_item" || t == "enum_item") {
+        collect_binding_identifiers(find_declared_name(stmt), source, symbol, &found);
+        return found;
+    }
+    if (t == "let_declaration") {
+        TSNode pat = child_by_name(stmt, "pattern");
+        if (ts_node_is_null(pat)) pat = child_by_name(stmt, "name");
+        collect_binding_identifiers(pat, source, symbol, &found);
+        return found;
+    }
+    if (t == "short_var_declaration" || t == "range_clause") {
+        collect_binding_identifiers(child_by_name(stmt, "left"), source, symbol, &found);
+        return found;
+    }
+    if (t == "assignment") {
+        collect_binding_identifiers(child_by_name(stmt, "left"), source, symbol, &found);
+        return found;
+    }
+    if (t == "expression_statement") {
+        const std::uint32_t count = ts_node_named_child_count(stmt);
+        for (std::uint32_t i = 0; i < count && !found; ++i) {
+            const TSNode child = ts_node_named_child(stmt, i);
+            if (node_type(child) == "assignment") {
+                collect_binding_identifiers(child_by_name(child, "left"), source, symbol, &found);
+            }
+        }
+        return found;
+    }
+    if (t == "declaration" || t == "init_declarator") {
+        // C/C++ local variable declaration.
+        const std::uint32_t count = ts_node_named_child_count(stmt);
+        if (t == "init_declarator") {
+            collect_binding_identifiers(find_declarator_name(stmt), source, symbol, &found);
+        } else {
+            for (std::uint32_t i = 0; i < count && !found; ++i) {
+                const TSNode child = ts_node_named_child(stmt, i);
+                if (type_in(child, {"init_declarator", "declarator", "pointer_declarator",
+                                    "reference_declarator", "array_declarator",
+                                    "parenthesized_declarator"})) {
+                    collect_binding_identifiers(find_declarator_name(child), source, symbol, &found);
+                }
+            }
+            if (!found) {
+                TSNode decl = child_by_name(stmt, "declarator");
+                if (!ts_node_is_null(decl)) {
+                    collect_binding_identifiers(find_declarator_name(decl), source, symbol, &found);
+                }
+            }
+        }
+        return found;
+    }
+    if (t == "export_statement") {
+        const std::uint32_t count = ts_node_named_child_count(stmt);
+        for (std::uint32_t i = 0; i < count && !found; ++i) {
+            if (node_declares_binding(ts_node_named_child(stmt, i), source, symbol, hoisted_only)) {
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+bool function_declares_hoisted_shadow(TSNode function, std::string_view source,
+                                      const std::string& symbol) {
+    if (ts_node_is_null(function)) return false;
     struct BindFrame {
         TSNode node;
         std::size_t depth;
     };
     std::vector<BindFrame> stack{{function, 0}};
-    while (!stack.empty() && !found) {
+    while (!stack.empty()) {
         const TSNode current = stack.back().node;
         const std::size_t depth = stack.back().depth;
         stack.pop_back();
-        if (current.id != function.id && type_in(current, kFunctionTypes)) continue;
-        if (current.id != function.id && type_in(current, kClassTypes)) continue;
-        TSNode binding{};
-        if (type_in(current, {"variable_declarator", "variable_declaration", "let_declaration",
-                              "short_var_declaration", "range_clause"})) {
-            binding = child_by_name(current, "name");
-            if (ts_node_is_null(binding)) binding = child_by_name(current, "left");
-            if (ts_node_is_null(binding) && node_type(current) == "variable_declaration") {
-                binding = find_declarator_name(current);
-            }
-        } else if (type_in(current, {"init_declarator", "parameter_declaration",
-                                     "variadic_parameter_declaration"})) {
-            binding = find_declarator_name(current);
+        if (current.id != function.id &&
+            (type_in(current, kFunctionTypes) || type_in(current, kClassTypes))) {
+            continue;
         }
-        collect_binding_identifiers(binding, source, symbol, &found);
-        if (found) break;
+        if (current.id != function.id && node_declares_binding(current, source, symbol, true)) {
+            return true;
+        }
         if (depth >= kMaxTraversalDepth) continue;
         const std::uint32_t count = ts_node_named_child_count(current);
-        for (std::uint32_t i = 0; i < count; ++i) stack.push_back({ts_node_named_child(current, i), depth + 1});
+        for (std::uint32_t i = 0; i < count; ++i) {
+            stack.push_back({ts_node_named_child(current, i), depth + 1});
+        }
+    }
+    return false;
+}
+
+bool block_declares_local_shadow(TSNode block, std::uint32_t before_or_at_byte,
+                                 std::string_view source, const std::string& symbol) {
+    if (ts_node_is_null(block)) return false;
+    const std::uint32_t count = ts_node_named_child_count(block);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const TSNode stmt = ts_node_named_child(block, i);
+        if (ts_node_start_byte(stmt) > before_or_at_byte) break;
+        if (node_declares_binding(stmt, source, symbol, false)) return true;
+    }
+    return false;
+}
+
+bool catch_declares_shadow(TSNode catch_node, std::string_view source,
+                           const std::string& symbol) {
+    if (ts_node_is_null(catch_node)) return false;
+    const std::string_view t = node_type(catch_node);
+    bool found = false;
+    if (t == "catch_clause") {
+        TSNode param = child_by_name(catch_node, "parameter");
+        if (!ts_node_is_null(param)) {
+            collect_binding_identifiers(param, source, symbol, &found);
+            if (found) return true;
+        }
+        const std::uint32_t count = ts_node_named_child_count(catch_node);
+        for (std::uint32_t i = 0; i < count && !found; ++i) {
+            const TSNode child = ts_node_named_child(catch_node, i);
+            if (type_in(child, {"parameter_declaration", "parameter_list"})) {
+                collect_binding_identifiers(find_declarator_name(child), source, symbol, &found);
+            }
+        }
+        return found;
+    }
+    if (t == "except_clause") {
+        const std::uint32_t count = ts_node_named_child_count(catch_node);
+        for (std::uint32_t i = 0; i < count && !found; ++i) {
+            const TSNode child = ts_node_named_child(catch_node, i);
+            if (node_type(child) == "as_pattern") {
+                TSNode alias = child_by_name(child, "alias");
+                if (!ts_node_is_null(alias)) {
+                    collect_binding_identifiers(alias, source, symbol, &found);
+                }
+            }
+        }
+        if (!found) {
+            // Fallback for older Python grammar shapes: identifier directly after `as`.
+            const std::uint32_t raw_count = ts_node_child_count(catch_node);
+            bool saw_as = false;
+            for (std::uint32_t i = 0; i < raw_count && !found; ++i) {
+                const TSNode child = ts_node_child(catch_node, i);
+                if (node_type(child) == "as") {
+                    saw_as = true;
+                } else if (saw_as && ts_node_is_named(child)) {
+                    collect_binding_identifiers(child, source, symbol, &found);
+                    break;
+                }
+            }
+        }
     }
     return found;
+}
+
+bool for_clause_declares_shadow(TSNode for_node, std::string_view source,
+                                const std::string& symbol) {
+    if (ts_node_is_null(for_node)) return false;
+    const std::string_view t = node_type(for_node);
+    bool found = false;
+    if (t == "for_in_statement") {
+        TSNode left = child_by_name(for_node, "left");
+        collect_binding_identifiers(left, source, symbol, &found);
+        return found;
+    }
+    if (t == "for_statement") {
+        TSNode init = child_by_name(for_node, "initializer");
+        if (!ts_node_is_null(init) && node_declares_binding(init, source, symbol, false)) {
+            return true;
+        }
+        TSNode left = child_by_name(for_node, "left");
+        if (!ts_node_is_null(left)) {
+            collect_binding_identifiers(left, source, symbol, &found);
+            if (found) return true;
+        }
+        const std::uint32_t count = ts_node_named_child_count(for_node);
+        for (std::uint32_t i = 0; i < count && !found; ++i) {
+            const TSNode child = ts_node_named_child(for_node, i);
+            if (node_type(child) == "range_clause") {
+                collect_binding_identifiers(child_by_name(child, "left"), source, symbol, &found);
+            } else if (node_type(child) == "for_clause") {
+                TSNode fc_init = child_by_name(child, "initializer");
+                if (!ts_node_is_null(fc_init) &&
+                    node_declares_binding(fc_init, source, symbol, false)) {
+                    return true;
+                }
+            }
+        }
+        return found;
+    }
+    if (t == "for_expression") {
+        collect_binding_identifiers(child_by_name(for_node, "pattern"), source, symbol, &found);
+        return found;
+    }
+    if (t == "for_range_loop") {
+        collect_binding_identifiers(find_declarator_name(for_node), source, symbol, &found);
+        return found;
+    }
+    return false;
+}
+
+bool has_enclosing_scope_container(TSNode node) {
+    for (TSNode p = node; !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const std::string_view pt = node_type(p);
+        if (type_in(p, kFunctionTypes) || type_in(p, kClassTypes) ||
+            pt == "statement_block" || pt == "block" || pt == "compound_statement") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_top_level_import_binding(TSNode node) {
+    if (has_enclosing_scope_container(ts_node_parent(node))) return false;
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const std::string_view pt = node_type(p);
+        if (pt == "import_from_statement") {
+            const TSNode mod = child_by_name(p, "module_name");
+            if (!ts_node_is_null(mod) &&
+                ts_node_start_byte(node) >= ts_node_start_byte(mod) &&
+                ts_node_end_byte(node) <= ts_node_end_byte(mod)) {
+                return false;
+            }
+            return true;
+        }
+        if (pt == "import_specifier" || pt == "import_statement" ||
+            pt == "import_declaration" || pt == "use_declaration" || pt == "import_spec") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool node_is_excluded_context(TSNode n) {
+    for (TSNode p = ts_node_parent(n); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const std::string_view pt = node_type(p);
+        if (pt == "template_substitution" || pt == "interpolation") {
+            return false;  // code expression embedded inside template/f-string
+        }
+        if (pt == "comment" || pt == "line_comment" || pt == "block_comment" ||
+            pt == "string" || pt == "template_string" || pt == "string_literal" ||
+            pt == "interpreted_string_literal" || pt == "raw_string_literal" ||
+            pt == "char_literal") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_hit_shadowed(TSNode n, TSNode target_declaration, std::string_view source,
+                     const std::string& needle) {
+    const std::uint32_t hit_start = ts_node_start_byte(n);
+    const std::uint32_t hit_end = ts_node_end_byte(n);
+    const bool has_target = !ts_node_is_null(target_declaration);
+    const std::uint32_t target_start = has_target ? ts_node_start_byte(target_declaration) : 0;
+    const std::uint32_t target_end = has_target ? ts_node_end_byte(target_declaration) : 0;
+
+    for (TSNode ancestor = ts_node_parent(n); !ts_node_is_null(ancestor);
+         ancestor = ts_node_parent(ancestor)) {
+        const std::uint32_t anc_start = ts_node_start_byte(ancestor);
+        const std::uint32_t anc_end = ts_node_end_byte(ancestor);
+        if (has_target && target_start >= anc_start && target_end <= anc_end) {
+            break;
+        }
+        const std::string_view t = node_type(ancestor);
+        if (t == "catch_clause" || t == "except_clause") {
+            if (catch_declares_shadow(ancestor, source, needle)) return true;
+        } else if (t == "for_in_statement" || t == "for_statement" ||
+                   t == "for_expression" || t == "for_range_loop") {
+            if (for_clause_declares_shadow(ancestor, source, needle)) return true;
+        } else if (t == "statement_block" || t == "block" || t == "compound_statement") {
+            if (block_declares_local_shadow(ancestor, hit_start, source, needle)) return true;
+        } else if (type_in(ancestor, kFunctionTypes)) {
+            if (function_declares_param_shadow(ancestor, source, needle)) return true;
+            // Only JS/TS `var` and `function_declaration` hoist across nested blocks.
+            if (function_declares_hoisted_shadow(ancestor, source, needle)) return true;
+        }
+    }
+    (void)hit_end;
+    return false;
 }
 
 }  // namespace
@@ -1003,7 +1291,10 @@ std::shared_ptr<const AstEngine::CacheEntry> AstEngine::entry_for(const std::fil
         const auto cached = cache_.find(cache_key);
         if (cached == cache_.end()) return;
         const auto pos = lru_positions_.find(cache_key);
-        if (pos != lru_positions_.end()) lru_order_.erase(pos->second);
+        if (pos != lru_positions_.end()) {
+            lru_order_.erase(pos->second);
+            lru_positions_.erase(pos);
+        }
         cache_bytes_ -= cached->second->text.size() * 12;
         cache_.erase(cached);
     };
@@ -1107,36 +1398,47 @@ std::vector<SymbolHit> find_identifiers_in(const AstEngine::Snapshot& snap,
     const std::string* text = snap.text;
     const TSNode root = snap.root();
     const std::string needle(symbol);
+    std::vector<TSNode> matches;
     TSNode target_declaration{};
 
+    // Pass 1: collect matching identifier nodes and resolve any top-level
+    // declaration or import binding so hoisted declarations are seen before
+    // earlier functions are checked for shadowing.
     walk_named(root, [&](TSNode n) {
         if (!is_identifier_type(node_type(n))) return;
-        bool excluded = false;
-        for (TSNode p = ts_node_parent(n); !ts_node_is_null(p); p = ts_node_parent(p)) {
-            const std::string_view pt = node_type(p);
-            if (pt == "template_substitution" || pt == "interpolation") {
-                break;  // code expression embedded inside template/f-string
-            }
-            if (pt == "comment" || pt == "line_comment" || pt == "block_comment" ||
-                pt == "string" || pt == "template_string" || pt == "string_literal" ||
-                pt == "interpreted_string_literal" || pt == "raw_string_literal" ||
-                pt == "char_literal") {
-                excluded = true;
+        if (node_is_excluded_context(n)) return;
+        if (node_text(n, *text) != needle) return;
+        matches.push_back(n);
+        if (!ts_node_is_null(target_declaration)) return;
+        if (is_top_level_import_binding(n)) {
+            target_declaration = n;
+            return;
+        }
+        const TSNode parent = ts_node_parent(n);
+        for (TSNode scope = parent; !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+            if (!type_in(scope, kDefinitionNodeTypes)) continue;
+            TSNode declared = find_declared_name(scope);
+            if (!ts_node_is_null(declared) &&
+                ts_node_start_byte(declared) <= ts_node_start_byte(n) &&
+                ts_node_end_byte(declared) >= ts_node_end_byte(n)) {
+                if (!has_enclosing_scope_container(ts_node_parent(scope))) {
+                    target_declaration = declared;
+                }
                 break;
             }
+            if (ts_node_start_byte(scope) < ts_node_start_byte(parent)) break;
         }
-        if (excluded) return;
-        if (node_text(n, *text) != needle) return;
+    });
+
+    // Pass 2: classify each hit and compute lexical-scope shadowing.
+    out.reserve(matches.size());
+    for (const TSNode n : matches) {
         SymbolHit hit;
         hit.name = needle;
         hit.start_byte = ts_node_start_byte(n);
         hit.end_byte = ts_node_end_byte(n);
         hit.line = line_1based(n);
         const TSNode parent = ts_node_parent(n);
-        if (!ts_node_is_null(parent) && node_type(parent) == "import_specifier" &&
-            ts_node_is_null(target_declaration)) {
-            target_declaration = n;
-        }
         hit.kind = "usage";
         if (!ts_node_is_null(parent)) {
             for (TSNode scope = parent; !ts_node_is_null(scope);
@@ -1147,7 +1449,6 @@ std::vector<SymbolHit> find_identifiers_in(const AstEngine::Snapshot& snap,
                     ts_node_start_byte(declared) <= ts_node_start_byte(n) &&
                     ts_node_end_byte(declared) >= ts_node_end_byte(n)) {
                     hit.kind = "definition";
-                    if (ts_node_is_null(target_declaration)) target_declaration = declared;
                     break;
                 }
                 if (ts_node_start_byte(scope) < ts_node_start_byte(parent)) break;
@@ -1200,22 +1501,9 @@ std::vector<SymbolHit> find_identifiers_in(const AstEngine::Snapshot& snap,
         if (!ts_node_is_null(parent) && node_type(parent) == "import_specifier") {
             hit.node_kind = "import_specifier";
         }
-        if (!ts_node_is_null(target_declaration)) {
-            for (TSNode function = parent; !ts_node_is_null(function);
-                 function = ts_node_parent(function)) {
-                if (!type_in(function, kFunctionTypes)) continue;
-                if (ts_node_start_byte(target_declaration) >= ts_node_start_byte(function) &&
-                    ts_node_end_byte(target_declaration) <= ts_node_end_byte(function)) {
-                    break;
-                }
-                if (function_declares_shadow(function, *text, needle)) {
-                    hit.shadowed = true;
-                    break;
-                }
-            }
-        }
+        hit.shadowed = is_hit_shadowed(n, target_declaration, *text, needle);
         out.push_back(std::move(hit));
-    });
+    }
     return out;
 }
 
@@ -1352,19 +1640,46 @@ std::vector<std::string> AstEngine::import_specifiers(const std::filesystem::pat
             }
         } else if (t == "import_from_statement") {
             TSNode src = child_by_name(n, "module_name");
-            if (!ts_node_is_null(src)) out.push_back(strip_quotes(node_text(src, *text)));
+            if (!ts_node_is_null(src)) {
+                const std::string mod = strip_quotes(node_text(src, *text));
+                const bool all_dots = !mod.empty() &&
+                                      mod.find_first_not_of('.') == std::string::npos;
+                if (all_dots) {
+                    bool emitted_member = false;
+                    const std::uint32_t count = ts_node_named_child_count(n);
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        const TSNode child = ts_node_named_child(n, i);
+                        if (child.id == src.id) continue;
+                        if (type_in(child, {"dotted_name", "aliased_import"})) {
+                            TSNode name = child_by_name(child, "name");
+                            if (ts_node_is_null(name)) name = child;
+                            const std::string member = strip_quotes(node_text(name, *text));
+                            if (!member.empty()) {
+                                out.push_back(mod + member);
+                                emitted_member = true;
+                            }
+                        }
+                    }
+                    if (!emitted_member) out.push_back(mod);
+                } else {
+                    out.push_back(mod);
+                }
+            }
         } else if (t == "import_declaration" || t == "export_statement") {
             TSNode src = child_by_name(n, "source");
             if (!ts_node_is_null(src)) out.push_back(strip_quotes(node_text(src, *text)));
         } else if (t == "call_expression") {
             TSNode fn = child_by_name(n, "function");
-            if (ts_node_is_null(fn) || node_text(fn, *text) == "import") {
-                TSNode args = child_by_name(n, "arguments");
-                if (!ts_node_is_null(args)) {
-                    const TSNode first = ts_node_named_child(args, 0);
-                    if (!ts_node_is_null(first) &&
-                        type_in(first, {"string", "string_literal", "interpreted_string_literal"})) {
-                        out.push_back(strip_quotes(node_text(first, *text)));
+            if (!ts_node_is_null(fn)) {
+                const std::string fn_text = node_text(fn, *text);
+                if (fn_text == "import" || fn_text == "require") {
+                    TSNode args = child_by_name(n, "arguments");
+                    if (!ts_node_is_null(args)) {
+                        const TSNode first = ts_node_named_child(args, 0);
+                        if (!ts_node_is_null(first) &&
+                            type_in(first, {"string", "string_literal", "interpreted_string_literal"})) {
+                            out.push_back(strip_quotes(node_text(first, *text)));
+                        }
                     }
                 }
             }
