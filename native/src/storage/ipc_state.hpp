@@ -66,8 +66,7 @@ std::optional<ordered_json> read_whiteboard(
 // ---------------------------------------------------------------------------
 // #2 whiteboard action signal — workspace-scoped like the state file so only
 // the VS Code window of the invoking workspace opens the panel.
-// #3 ~/.vibezoo-ui-action.json
-// #4 ~/.vibezoo-dropzone-action.json
+// #3/#4 UI-preview and dropzone action signals — workspace-scoped the same way.
 // ---------------------------------------------------------------------------
 struct ActionMessage {
     std::string action;                    // open|close|open_file_picker|open_ui
@@ -79,12 +78,13 @@ struct ActionMessage {
 };
 
 std::filesystem::path whiteboard_action_path(const std::string& workspace_root = {});
-std::filesystem::path ui_action_path();
-std::filesystem::path dropzone_action_path();
+std::filesystem::path ui_action_path(const std::string& workspace_root = {});
+std::filesystem::path dropzone_action_path(const std::string& workspace_root = {});
 bool write_action(const std::filesystem::path& path, const ActionMessage& msg);
 
 // ---------------------------------------------------------------------------
-// #5 ~/.vibezoo-uploads/dz_session.json   #6 ~/.vibezoo-uploads/latest.json
+// #5/#6 dropzone uploads + session — workspace-scoped like the whiteboard so
+// each workspace keeps its own upload history.
 // ---------------------------------------------------------------------------
 struct UploadRecord {
     std::string file_path;
@@ -101,13 +101,13 @@ struct DzSession {
     std::vector<UploadRecord> history;     // writer enforces max 10
 };
 
-std::filesystem::path uploads_dir();
-std::filesystem::path dz_session_path();
-std::filesystem::path latest_upload_path();
-bool write_dz_session(const DzSession& session);
-bool write_latest_upload(const UploadRecord& record);
-std::optional<DzSession> read_dz_session();
-std::optional<UploadRecord> read_latest_upload();
+std::filesystem::path uploads_dir(const std::string& workspace_root = {});
+std::filesystem::path dz_session_path(const std::string& workspace_root = {});
+std::filesystem::path latest_upload_path(const std::string& workspace_root = {});
+bool write_dz_session(const DzSession& session, const std::string& workspace_root = {});
+bool write_latest_upload(const UploadRecord& record, const std::string& workspace_root = {});
+std::optional<DzSession> read_dz_session(const std::string& workspace_root = {});
+std::optional<UploadRecord> read_latest_upload(const std::string& workspace_root = {});
 
 // ---------------------------------------------------------------------------
 // #7 ~/.vibezoo-errors/registry.json -- owned by storage::ErrorRegistry;

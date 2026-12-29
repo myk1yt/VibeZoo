@@ -873,31 +873,32 @@ mcp::ToolResult capture_screen(bool analyze, const std::string& workspace_root) 
     return text_result(md);
 }
 
-mcp::ToolResult capture_dropzone() {
+mcp::ToolResult capture_dropzone(const std::string& workspace_root) {
     const std::int64_t now = platform::now_epoch_ms();
     storage::ipc::ActionMessage action;
     action.action = "open";
     action.title = "VibeZoo Drop Zone";
     action.timestamp = now;
-    if (!storage::ipc::write_action(storage::ipc::dropzone_action_path(), action)) {
+    if (!storage::ipc::write_action(storage::ipc::dropzone_action_path(workspace_root),
+                                    action)) {
         return error_result(
-            "vz_whiteboard(capture): failed to write ~/.vibezoo-dropzone-action.json");
+            "vz_whiteboard(capture): failed to write the dropzone action signal");
     }
     storage::ipc::DzSession session;
     bool kept_existing = false;
-    if (const auto existing = storage::ipc::read_dz_session(); existing) {
+    if (const auto existing = storage::ipc::read_dz_session(workspace_root); existing) {
         session = *existing;
         kept_existing = true;
     }
     if (session.started_at <= 0) session.started_at = now;
     session.action = "dropzone_open";
-    if (!storage::ipc::write_dz_session(session)) {
+    if (!storage::ipc::write_dz_session(session, workspace_root)) {
         return error_result(
-            "vz_whiteboard(capture): failed to write ~/.vibezoo-uploads/dz_session.json");
+            "vz_whiteboard(capture): failed to write the dropzone session file");
     }
     std::string md = "### File Drop Zone\n";
-    md += "- Action: open (VibeZoo Drop Zone) via ~/.vibezoo-dropzone-action.json\n";
-    md += format_str("- Session: %s in ~/.vibezoo-uploads/dz_session.json%s\n",
+    md += "- Action: open (VibeZoo Drop Zone) via the workspace action file\n";
+    md += format_str("- Session: %s in the workspace uploads dir%s\n",
                      kept_existing ? "kept existing" : "started",
                      kept_existing ? " (history preserved)" : " (history empty)");
     md += format_str("- History entries: %zu\n", session.history.size());
@@ -918,7 +919,7 @@ mcp::ToolResult capture_file_picker(const std::string& workspace_root) {
     }
     std::string md = "### File Picker\n";
     md += "- Action: open_file_picker (VibeZoo Image File Picker)\n";
-    md += "- Files land in ~/.vibezoo-uploads/<YYYY-MM-DD>/dropped_image.png and are "
+    md += "- Files land in <workspace uploads dir>/<YYYY-MM-DD>/dropped_image.png and are "
           "recorded in dz_session.json.\n";
     md += "- Then call vz_inspect_file(action=\"analyze\", file_path=\"...\").\n";
     return text_result(md);
@@ -939,7 +940,7 @@ mcp::ToolResult handle_whiteboard(const json& args, mcp::ServerContext& ctx) {
         const std::string source = arg_string(args, "source", "screen");
         if (source == "screen") return capture_screen(arg_bool(args, "analyze", false),
                                                       workspace_root);
-        if (source == "dropzone") return capture_dropzone();
+        if (source == "dropzone") return capture_dropzone(workspace_root);
         if (source == "file") return capture_file_picker(workspace_root);
         return error_result("vz_whiteboard(capture): unknown source '" + source +
                             "' (use screen|dropzone|file)");

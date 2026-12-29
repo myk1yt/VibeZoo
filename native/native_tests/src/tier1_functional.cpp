@@ -63,7 +63,7 @@ int main() {
     vztest::write_text(ws / "red.png",
                        std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
 
-    // Seed the dropzone session (home-based IPC file, sandboxed).
+    // Seed the dropzone session (workspace-scoped uploads dir, sandboxed).
     const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())
                                  .count();
@@ -81,7 +81,10 @@ int main() {
                               {"size", 1234},
                               {"mime_type", "image/png"},
                               {"timestamp", now_ms}}})}};
-    vztest::write_text(home / ".vibezoo-uploads" / "dz_session.json", dz.dump());
+    vztest::write_text(
+        vibezoo::storage::ipc::uploads_dir(vibezoo::platform::path_to_utf8(ws)) /
+            "dz_session.json",
+        dz.dump());
 
     // Git repository for vz_audit(diff).
     {

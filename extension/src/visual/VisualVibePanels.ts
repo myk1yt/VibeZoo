@@ -48,9 +48,24 @@ const WB_ACTION_FILE = (): string => {
     ? path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'whiteboard-action.json')
     : path.join(os.homedir(), '.vibezoo-whiteboard-action.json');
 };
-const UI_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-ui-action.json');
-const DZ_ACTION_FILE = () => path.join(os.homedir(), '.vibezoo-dropzone-action.json');
-const UPLOADS_DIR = () => path.join(os.homedir(), '.vibezoo-uploads');
+const UI_ACTION_FILE = (): string => {
+  const ws = workspaceRoot();
+  return ws
+    ? path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'ui-action.json')
+    : path.join(os.homedir(), '.vibezoo-ui-action.json');
+};
+const DZ_ACTION_FILE = (): string => {
+  const ws = workspaceRoot();
+  return ws
+    ? path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'dropzone-action.json')
+    : path.join(os.homedir(), '.vibezoo-dropzone-action.json');
+};
+const UPLOADS_DIR = (): string => {
+  const ws = workspaceRoot();
+  return ws
+    ? path.join(vibezooHome(), 'workspaces', workspaceKey(ws), 'uploads')
+    : path.join(os.homedir(), '.vibezoo-uploads');
+};
 const DZ_SESSION_FILE = () => path.join(UPLOADS_DIR(), 'dz_session.json');
 const LATEST_UPLOAD_FILE = () => path.join(UPLOADS_DIR(), 'latest.json');
 const getDateString = (): string => {
@@ -707,7 +722,7 @@ export class VisualVibePanels {
 
   // ── HTML 템플릿 ──────────────────────────────────────────
 
-  /** open_file_picker: 통합 저장 경로(~/.vibezoo-uploads/<YYYY-MM-DD>/dropped_image.png)로 저장 (B13) */
+  /** open_file_picker: 통합 저장 경로(워크스페이스 uploads/<YYYY-MM-DD>/dropped_image.png)로 저장 (B13) */
   private async handleOpenFilePicker(): Promise<void> {
     try {
       const picked = await vscode.window.showOpenDialog({
@@ -739,8 +754,8 @@ export class VisualVibePanels {
 
   /**
    * 듀얼 드랍 경로 공용 업로드 기록 (B13):
-   * ~/.vibezoo-uploads/dz_session.json(canonical, history 최대 10)과
-   * ~/.vibezoo-uploads/latest.json(레거시 미러)을 모두 원자적으로 기록 (§8.2 #5/#6).
+   * 워크스페이스 uploads/dz_session.json(canonical, history 최대 10)과
+   * uploads/latest.json(레거시 미러)을 모두 원자적으로 기록 (§8.2 #5/#6).
    */
   private recordUpload(destPath: string, fileName: string, size: number, mimeType?: string): void {
     try {

@@ -68,6 +68,13 @@ send({
   },
 });
 await new Promise((r) => setTimeout(r, 800));
+send({
+  jsonrpc: '2.0',
+  id: 4,
+  method: 'tools/call',
+  params: { name: 'vz_whiteboard', arguments: { action: 'capture', source: 'dropzone' } },
+});
+await new Promise((r) => setTimeout(r, 800));
 child.stdin.end();
 await new Promise((r) => setTimeout(r, 300));
 
@@ -98,6 +105,18 @@ const checks = [
   [
     'legacy home action signal untouched',
     !fs.existsSync(path.join(home, '.vibezoo-whiteboard-action.json')),
+  ],
+  [
+    'dropzone action signal scoped to the workspace dir',
+    fs.existsSync(path.join(stateDir, 'dropzone-action.json')),
+  ],
+  [
+    'legacy home dropzone signal untouched',
+    !fs.existsSync(path.join(home, '.vibezoo-dropzone-action.json')),
+  ],
+  [
+    'dropzone session written to workspace uploads',
+    fs.existsSync(path.join(stateDir, 'uploads', 'dz_session.json')),
   ],
 ];
 let fail = 0;

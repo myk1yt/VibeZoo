@@ -214,8 +214,9 @@ std::filesystem::path resolve_inspect_path(const std::string& raw, const mcp::Se
     const std::optional<std::string> ws_hint =
         ctx.workspace_root.empty() ? std::nullopt : std::optional<std::string>(ctx.workspace_root);
     const std::filesystem::path workspace = resolve_workspace_root(ws_hint);
-    const std::vector<std::filesystem::path> roots = {workspace, storage::ipc::uploads_dir(),
-                                                      platform::home_dir() / ".vibezoo-cache"};
+    const std::vector<std::filesystem::path> roots = {
+        workspace, storage::ipc::uploads_dir(ctx.workspace_root),
+        platform::home_dir() / ".vibezoo-cache"};
     std::string last_error = "path escapes the workspace root";
     for (const std::filesystem::path& root : roots) {
         try {
@@ -306,12 +307,12 @@ std::vector<UploadRow> scan_upload_dirs(const std::filesystem::path& root) {
     return rows;
 }
 
-mcp::ToolResult list_uploads() {
+mcp::ToolResult list_uploads(const std::string& workspace_root) {
     std::string md = "### Uploaded Files\n";
     std::vector<UploadRow> rows;
     std::string source_note;
 
-    if (const auto session = storage::ipc::read_dz_session(); session) {
+    if (const auto session = storage::ipc::read_dz_session(workspace_root); session) {
         md += format_str("- Session started: %s (%lld ms)\n",
                          format_time_utc(session->started_at).c_str(),
                          static_cast<long long>(session->started_at));
@@ -322,18 +323,18 @@ mcp::ToolResult list_uploads() {
         if (!rows.empty()) source_note = "dz_session.json";
     }
     if (rows.empty()) {
-        if (const auto latest = storage::ipc::read_latest_upload(); latest) {
+        if (const auto latest = storage::ipc::read_latest_upload(workspace_root); latest) {
             rows.push_back(row_from_record(*latest));
             source_note = "latest.json";
         }
     }
     if (rows.empty()) {
-        rows = scan_upload_dirs(storage::ipc::uploads_dir());
-        if (!rows.empty()) source_note = "~/.vibezoo-uploads/<date>/ folder scan";
+        rows = scan_upload_dirs(storage::ipc::uploads_dir(workspace_root));
+        if (!rows.empty()) source_note = "workspace uploads/<date>/ folder scan";
     }
     if (rows.empty()) {
-        md += "- No uploaded files found (checked dz_session.json, latest.json and date folders "
-              "under ~/.vibezoo-uploads).\n";
+        md += "- No uploaded files found (checked dz_session.json, latest.json and date "
+              "folders under the workspace uploads dir).\n";
         return text_result(md);
     }
     md += "- Source: " + source_note + "\n";
@@ -354,7 +355,8 @@ mcp::ToolResult list_uploads() {
     return text_result(md);
 }
 
-void record_dropzone(const std::filesystem::path& path, std::int64_t size, const std::string& mime) {
+void record_dropzone(const std::filesystem::path& path, std::int64_t size,
+                     const std::string& mime, const std::string& workspace_root) {
     storage::ipc::UploadRecord record;
     record.file_path = path_to_utf8(path);
     record.file_name = path_to_utf8(path.filename());
@@ -363,13 +365,15 @@ void record_dropzone(const std::filesystem::path& path, std::int64_t size, const
     record.timestamp = platform::now_epoch_ms();
 
     storage::ipc::DzSession session;
-    if (const auto existing = storage::ipc::read_dz_session(); existing) session = *existing;
+    if (const auto existing = storage::ipc::read_dz_session(workspace_root); existing) {
+        session = *existing;
+    }
     if (session.started_at <= 0) session.started_at = record.timestamp;
     session.action = "upload";
     session.last_upload = record;
     session.history.insert(session.history.begin(), record);
-    storage::ipc::write_dz_session(session);
-    storage::ipc::write_latest_upload(record);
+    storage::ipc::write_dz_session(session, workspace_root);
+    storage::ipc::write_latest_upload(record, workspace_root);
 }
 
 mcp::ToolResult analyze_image(const std::filesystem::path& path, const std::string& file_name,
@@ -475,7 +479,7 @@ mcp::ToolResult analyze_file(const json& args, mcp::ServerContext& ctx) {
     const std::string mime = mime_for_ext(ext);
 
     if (arg_bool(args, "track_dropzone", false)) {
-        record_dropzone(path, size_i64, mime);
+        record_dropzone(path, size_i64, mime, ctx.workspace_root);
     }
 
     std::string md = "## File Analysis: " + file_name + "\n";
@@ -486,7 +490,8 @@ mcp::ToolResult analyze_file(const json& args, mcp::ServerContext& ctx) {
     md += "- Path: `" + path_to_utf8(path) + "`\n";
     md += "- Modified: " + format_time_utc(mtime_ms(path)) + "\n";
     if (arg_bool(args, "track_dropzone", false)) {
-        md += "- Dropzone tracking: recorded in dz_session.json and latest.json\n";
+        md += "- Dropzone tracking: recorded in the workspace dz_session.json and "
+              "latest.json\n";
     }
 
     if (category == "image") {
@@ -552,7 +557,7 @@ mcp::ToolResult analyze_file(const json& args, mcp::ServerContext& ctx) {
 
 mcp::ToolResult handle_inspect_file(const json& args, mcp::ServerContext& ctx) {
     const std::string action = arg_string(args, "action");
-    if (action == "list_uploads") return list_uploads();
+    if (action == "list_uploads") return list_uploads(ctx.workspace_root);
     if (action == "analyze") return analyze_file(args, ctx);
     return error_result("vz_inspect_file: unknown action '" + action +
                         "' (use list_uploads|analyze)");

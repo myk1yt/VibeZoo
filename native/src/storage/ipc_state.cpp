@@ -226,8 +226,14 @@ std::filesystem::path whiteboard_action_path(const std::string& workspace_root) 
     if (workspace_root.empty()) return home_file(L".vibezoo-whiteboard-action.json");
     return workspace_ipc_dir(workspace_root) / L"whiteboard-action.json";
 }
-std::filesystem::path ui_action_path() { return home_file(L".vibezoo-ui-action.json"); }
-std::filesystem::path dropzone_action_path() { return home_file(L".vibezoo-dropzone-action.json"); }
+std::filesystem::path ui_action_path(const std::string& workspace_root) {
+    if (workspace_root.empty()) return home_file(L".vibezoo-ui-action.json");
+    return workspace_ipc_dir(workspace_root) / L"ui-action.json";
+}
+std::filesystem::path dropzone_action_path(const std::string& workspace_root) {
+    if (workspace_root.empty()) return home_file(L".vibezoo-dropzone-action.json");
+    return workspace_ipc_dir(workspace_root) / L"dropzone-action.json";
+}
 
 bool write_action(const std::filesystem::path& path, const ActionMessage& msg) {
     ordered_json j = ordered_json::object();
@@ -241,11 +247,18 @@ bool write_action(const std::filesystem::path& path, const ActionMessage& msg) {
 }
 
 // ---------------------------------------------------------------------------
-std::filesystem::path uploads_dir() { return home_file(L".vibezoo-uploads"); }
-std::filesystem::path dz_session_path() { return uploads_dir() / L"dz_session.json"; }
-std::filesystem::path latest_upload_path() { return uploads_dir() / L"latest.json"; }
+std::filesystem::path uploads_dir(const std::string& workspace_root) {
+    if (workspace_root.empty()) return home_file(L".vibezoo-uploads");
+    return workspace_ipc_dir(workspace_root) / L"uploads";
+}
+std::filesystem::path dz_session_path(const std::string& workspace_root) {
+    return uploads_dir(workspace_root) / L"dz_session.json";
+}
+std::filesystem::path latest_upload_path(const std::string& workspace_root) {
+    return uploads_dir(workspace_root) / L"latest.json";
+}
 
-bool write_dz_session(const DzSession& session) {
+bool write_dz_session(const DzSession& session, const std::string& workspace_root) {
     constexpr std::size_t kMaxHistory = 10;
     ordered_json j = ordered_json::object();
     j["started_at"] = session.started_at > 0 ? session.started_at : now_ms();
@@ -259,15 +272,15 @@ bool write_dz_session(const DzSession& session) {
         ++kept;
     }
     j["history"] = history;
-    return write_json_file(dz_session_path(), j);
+    return write_json_file(dz_session_path(workspace_root), j);
 }
 
-bool write_latest_upload(const UploadRecord& record) {
-    return write_json_file(latest_upload_path(), upload_to_json(record));
+bool write_latest_upload(const UploadRecord& record, const std::string& workspace_root) {
+    return write_json_file(latest_upload_path(workspace_root), upload_to_json(record));
 }
 
-std::optional<DzSession> read_dz_session() {
-    const auto j = read_json_file(dz_session_path());
+std::optional<DzSession> read_dz_session(const std::string& workspace_root) {
+    const auto j = read_json_file(dz_session_path(workspace_root));
     if (!j || !j->is_object()) return std::nullopt;
     DzSession s;
     if (const auto it = j->find("started_at"); it != j->end()) {
@@ -283,8 +296,8 @@ std::optional<DzSession> read_dz_session() {
     return s;
 }
 
-std::optional<UploadRecord> read_latest_upload() {
-    const auto j = read_json_file(latest_upload_path());
+std::optional<UploadRecord> read_latest_upload(const std::string& workspace_root) {
+    const auto j = read_json_file(latest_upload_path(workspace_root));
     if (!j || !j->is_object()) return std::nullopt;
     return upload_from_json(*j);
 }
