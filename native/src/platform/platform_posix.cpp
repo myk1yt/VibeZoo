@@ -283,6 +283,8 @@ bool path_slot_available(const std::filesystem::path& path) {
 
 struct CfGuard {
     CFTypeRef ref = nullptr;
+    CfGuard() = default;
+    explicit CfGuard(CFTypeRef r) : ref(r) {}
     CfGuard(const CfGuard&) = delete;
     CfGuard& operator=(const CfGuard&) = delete;
     ~CfGuard() {
@@ -292,6 +294,8 @@ struct CfGuard {
 
 struct CgImageGuard {
     CGImageRef image = nullptr;
+    CgImageGuard() = default;
+    explicit CgImageGuard(CGImageRef i) : image(i) {}
     CgImageGuard(const CgImageGuard&) = delete;
     CgImageGuard& operator=(const CgImageGuard&) = delete;
     ~CgImageGuard() {
@@ -348,7 +352,7 @@ bool run_capture_cmd(const std::vector<std::string>& args, std::vector<std::uint
 
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
-    for (auto& arg : args) argv.push_back(arg.data());
+    for (auto& arg : args) argv.push_back(const_cast<char*>(arg.data()));
     argv.push_back(nullptr);
 
     int pipe_fds[2];
@@ -896,23 +900,9 @@ bool capture_screen_png(std::vector<std::uint8_t>& out_png) {
     out_png.clear();
     try {
 #if defined(__APPLE__)
-        CgImageGuard image{::CGDisplayCreateImage(kCGDirectMainDisplay)};
-        if (image.image == nullptr) return false;
-        CFMutableDataRef data = ::CFDataCreateMutable(kCFAllocatorDefault, 0);
-        CfGuard data_guard{data};
-        if (data == nullptr) return false;
-        CGImageDestinationRef destination = ::CGImageDestinationCreateWithData(
-            data, CFSTR("public.png"), 1, nullptr);
-        CfGuard destination_guard{destination};
-        if (destination == nullptr) return false;
-        ::CGImageDestinationAddImage(destination, image.image, nullptr);
-        if (!::CGImageDestinationFinalize(destination)) return false;
-        const CFIndex length = ::CFDataGetLength(data);
-        if (length <= 0 || static_cast<std::uintmax_t>(length) > kMaxCapturePngBytes) return false;
-        const UInt8* bytes = ::CFDataGetBytePtr(data);
-        if (bytes == nullptr) return false;
-        out_png.assign(bytes, bytes + length);
-        return !out_png.empty();
+        // CGDisplayCreateImage is obsoleted on macOS 15; a ScreenCaptureKit
+        // backend is planned for a later release. Report unsupported.
+        return false;
 #elif defined(__linux__)
         if (run_capture_cmd({"grim", "-"}, &out_png)) return true;
         out_png.clear();
@@ -956,7 +946,8 @@ FileLock::FileLock(const std::filesystem::path& lock_path, int timeout_ms) {
             break;
         }
         const auto remaining = deadline - std::chrono::steady_clock::now();
-        const auto delay = std::min(std::chrono::milliseconds(10), remaining);
+        const auto delay =
+            remaining < std::chrono::milliseconds(10) ? remaining : std::chrono::milliseconds(10);
         if (delay > std::chrono::milliseconds(0)) std::this_thread::sleep_for(delay);
     }
     ::close(fd);

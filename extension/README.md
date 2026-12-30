@@ -40,7 +40,7 @@ If the binary cannot be found, run **VibeZoo: Install Native Binary** from the C
 
 ## Requirements
 
-- Windows 10 or 11 (x64), Linux (x64), or macOS (Apple Silicon and Intel). Whiteboard screen capture is available on Windows and macOS only; on Linux, `vz_whiteboard(action="capture")` reports that screen capture is not supported.
+- Windows 10 or 11 (x64), Linux (x64), or macOS (Apple Silicon and Intel). Whiteboard screen capture is available on Windows only; on Linux and macOS, `vz_whiteboard(action="capture")` reports that screen capture is not supported.
 - VS Code 1.90 or newer with the Zoo Code extension
 - `git` on `PATH` (recommended, for diff audits)
 - Optional: `tesseract` and `pdftotext` on `PATH` for OCR and PDF extraction
