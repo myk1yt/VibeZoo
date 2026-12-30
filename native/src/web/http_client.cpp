@@ -118,6 +118,173 @@ bool has_non_ascii(std::string_view s) {
     return false;
 }
 
+#ifndef _WIN32
+constexpr std::uint32_t kPunycodeBase = 36;
+constexpr std::uint32_t kPunycodeTmin = 1;
+constexpr std::uint32_t kPunycodeTmax = 26;
+constexpr std::uint32_t kPunycodeSkew = 38;
+constexpr std::uint32_t kPunycodeDamp = 700;
+constexpr std::uint32_t kPunycodeInitialBias = 72;
+constexpr std::uint32_t kPunycodeInitialN = 128;
+
+char punycode_digit(std::uint32_t digit) {
+    return digit < 26 ? static_cast<char>('a' + digit) : static_cast<char>('0' + (digit - 26));
+}
+
+std::uint32_t punycode_adapt(std::uint32_t delta, std::uint32_t num_points, bool first_time) {
+    delta = first_time ? delta / kPunycodeDamp : delta / 2;
+    delta += delta / num_points;
+    std::uint32_t k = 0;
+    while (delta > ((kPunycodeBase - kPunycodeTmin) * kPunycodeTmax) / 2) {
+        delta /= kPunycodeBase - kPunycodeTmin;
+        k += kPunycodeBase;
+    }
+    return k + ((kPunycodeBase - kPunycodeTmin + 1) * delta) / (delta + kPunycodeSkew);
+}
+
+bool decode_utf8_codepoints(std::string_view text, std::u32string& out) {
+    out.clear();
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::size_t length = 0;
+        std::uint32_t cp = 0;
+        if (lead < 0x80) {
+            length = 1;
+            cp = lead;
+        } else if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+            cp = lead & 0x1F;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+            cp = lead & 0x0F;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+            cp = lead & 0x07;
+        } else {
+            return false;
+        }
+        if (length > text.size() - i) return false;
+        for (std::size_t k = 1; k < length; ++k) {
+            const unsigned char cont = static_cast<unsigned char>(text[i + k]);
+            if ((cont & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cont & 0x3F);
+        }
+        if (length == 2 && cp < 0x80) return false;
+        if (length == 3 && cp < 0x800) return false;
+        if (length == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+        if (cp >= 0xD800 && cp <= 0xDFFF) return false;
+        out.push_back(static_cast<char32_t>(cp));
+        i += length;
+    }
+    return true;
+}
+
+bool punycode_encode_label(std::string_view label, std::string& out) {
+    std::u32string cps;
+    if (!decode_utf8_codepoints(label, cps) || cps.empty()) return false;
+    bool all_ascii = true;
+    for (const char32_t cp : cps) {
+        if (cp < 0x80) {
+            const bool ldh = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+                             (cp >= '0' && cp <= '9') || cp == '-';
+            if (!ldh) return false;
+        } else {
+            all_ascii = false;
+        }
+    }
+    if (all_ascii) {
+        out.assign(label);
+        return true;
+    }
+
+    std::string encoded;
+    std::size_t basic = 0;
+    for (const char32_t cp : cps) {
+        if (cp < 0x80) {
+            encoded.push_back(static_cast<char>(cp));
+            ++basic;
+        }
+    }
+    if (basic > 0) encoded.push_back('-');
+
+    std::uint32_t n = kPunycodeInitialN;
+    std::uint32_t delta = 0;
+    std::uint32_t bias = kPunycodeInitialBias;
+    std::size_t handled = basic;
+    while (handled < cps.size()) {
+        std::uint32_t m = 0xFFFFFFFFu;
+        for (const char32_t cp : cps) {
+            const auto c = static_cast<std::uint32_t>(cp);
+            if (c >= n && c < m) m = c;
+        }
+        if (m == 0xFFFFFFFFu) return false;
+        const std::uint64_t step =
+            static_cast<std::uint64_t>(m - n) * static_cast<std::uint64_t>(handled + 1);
+        if (step > 0xFFFFFFFFull - delta) return false;
+        delta += static_cast<std::uint32_t>(step);
+        n = m;
+        for (const char32_t cp : cps) {
+            const auto c = static_cast<std::uint32_t>(cp);
+            if (c < n) {
+                if (delta == 0xFFFFFFFFu) return false;
+                ++delta;
+            } else if (c == n) {
+                std::uint32_t q = delta;
+                for (std::uint32_t k = kPunycodeBase;; k += kPunycodeBase) {
+                    const std::uint32_t t =
+                        k <= bias ? kPunycodeTmin
+                                  : (k >= bias + kPunycodeTmax ? kPunycodeTmax : k - bias);
+                    if (q < t) break;
+                    encoded.push_back(punycode_digit(t + (q - t) % (kPunycodeBase - t)));
+                    q = (q - t) / (kPunycodeBase - t);
+                }
+                encoded.push_back(punycode_digit(q));
+                bias = punycode_adapt(delta, static_cast<std::uint32_t>(handled + 1),
+                                      handled == basic);
+                delta = 0;
+                ++handled;
+            }
+        }
+        if (delta == 0xFFFFFFFFu) return false;
+        ++delta;
+        ++n;
+    }
+
+    out = "xn--" + encoded;
+    return out.size() <= 63;
+}
+
+bool idn_to_ascii_posix(const std::string& host, std::string& out) {
+    out.clear();
+    std::string_view name(host);
+    bool trailing_dot = false;
+    if (!name.empty() && name.back() == '.') {
+        trailing_dot = true;
+        name.remove_suffix(1);
+    }
+    if (name.empty()) return false;
+    std::string result;
+    std::size_t pos = 0;
+    while (pos <= name.size()) {
+        const std::size_t dot = name.find('.', pos);
+        const std::string_view label =
+            dot == std::string_view::npos ? name.substr(pos) : name.substr(pos, dot - pos);
+        if (label.empty()) return false;
+        std::string encoded;
+        if (!punycode_encode_label(label, encoded)) return false;
+        result += encoded;
+        if (dot == std::string_view::npos) break;
+        result.push_back('.');
+        pos = dot + 1;
+    }
+    if (trailing_dot) result.push_back('.');
+    if (result.empty() || has_non_ascii(result) || result.size() > 253) return false;
+    out = lower_ascii(result);
+    return !out.empty();
+}
+#endif
+
 // Converts an internationalized host name to its Punycode ASCII form so that
 // getaddrinfo() and WinHttpConnect() (which performs its own IDN conversion)
 // always receive the exact same host string (FIX-050).
@@ -144,9 +311,7 @@ bool idn_to_ascii(const std::string& host, std::string& out) {
     out = lower_ascii(ascii);
     return !out.empty();
 #else
-    (void)host;
-    (void)out;
-    return false;
+    return idn_to_ascii_posix(host, out);
 #endif
 }
 

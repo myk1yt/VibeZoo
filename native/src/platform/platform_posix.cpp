@@ -27,6 +27,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <iconv.h>
 #include <pwd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -489,6 +490,55 @@ std::string url_encode_trash_path(const std::filesystem::path& path) {
 
 #endif
 
+// ---------------------------------------------------------------------------
+// FIX-053: Windows codepage -> UTF-8 via iconv. Codepage numbers follow the
+// Windows enumeration; the try-lists fall back to the closest iconv module.
+// ---------------------------------------------------------------------------
+
+struct IconvNameList {
+    const char* const* names = nullptr;
+    std::size_t count = 0;
+};
+
+IconvNameList iconv_names_for_codepage(unsigned codepage) {
+    static constexpr std::array<const char*, 3> kCp949{"CP949", "UHC", "EUC-KR"};
+    static constexpr std::array<const char*, 3> kCp932{"CP932", "SJIS", "SHIFT_JIS"};
+    static constexpr std::array<const char*, 1> kCp51932{"EUC-JP"};
+    static constexpr std::array<const char*, 3> kCp936{"GBK", "CP936", "EUC-CN"};
+    static constexpr std::array<const char*, 1> kCp54936{"GB18030"};
+    static constexpr std::array<const char*, 2> kCp950{"CP950", "BIG5"};
+    static constexpr std::array<const char*, 2> kCp1252{"CP1252", "ISO-8859-1"};
+    switch (codepage) {
+        case 949: return {kCp949.data(), kCp949.size()};
+        case 932: return {kCp932.data(), kCp932.size()};
+        case 51932: return {kCp51932.data(), kCp51932.size()};
+        case 936: return {kCp936.data(), kCp936.size()};
+        case 54936: return {kCp54936.data(), kCp54936.size()};
+        case 950: return {kCp950.data(), kCp950.size()};
+        case 1252: return {kCp1252.data(), kCp1252.size()};
+        default: return {};
+    }
+}
+
+// glibc and Apple code the input buffer as char**; GNU libiconv built as a
+// package codes it as const char**. Pick whichever prototype <iconv.h> has.
+template <typename IconvFn>
+std::size_t iconv_run(IconvFn fn, iconv_t cd, char** in_buf, std::size_t* in_left,
+                      char** out_buf, std::size_t* out_left) {
+    if constexpr (std::is_invocable_r_v<std::size_t, IconvFn, iconv_t, const char**, std::size_t*,
+                                        char**, std::size_t*>) {
+        return fn(cd, const_cast<const char**>(in_buf), in_left, out_buf, out_left);
+    } else {
+        return fn(cd, in_buf, in_left, out_buf, out_left);
+    }
+}
+
+// glibc, musl and macOS all define iconv_t as a pointer type, so -1 has to be
+// produced with reinterpret_cast (static_cast rejects integral-to-pointer).
+iconv_t invalid_iconv() {
+    return reinterpret_cast<iconv_t>(static_cast<std::intptr_t>(-1));
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -530,6 +580,55 @@ std::string utf16_to_utf8(std::wstring_view utf16) {
         return output;
     } catch (...) {
         return {};
+    }
+}
+
+bool legacy_codepage_to_utf8(unsigned codepage, std::string_view input, std::string& out) {
+    out.clear();
+    try {
+        if (input.empty()) return true;
+        const IconvNameList names = iconv_names_for_codepage(codepage);
+        if (names.count == 0) return false;
+        iconv_t cd = invalid_iconv();
+        for (std::size_t i = 0; i < names.count; ++i) {
+            cd = ::iconv_open("UTF-8", names.names[i]);
+            if (cd != invalid_iconv()) break;
+        }
+        if (cd == invalid_iconv()) return false;
+        struct IconvGuard {
+            iconv_t handle;
+            ~IconvGuard() { ::iconv_close(handle); }
+        } guard{cd};
+
+        if (input.size() > (std::numeric_limits<std::size_t>::max() - 16u) / 4u) return false;
+        out.resize(input.size() * 4u + 16u);
+        char* in_ptr = const_cast<char*>(input.data());
+        std::size_t in_left = input.size();
+        char* out_ptr = out.data();
+        std::size_t out_left = out.size();
+        for (;;) {
+            const std::size_t rc = iconv_run(&::iconv, cd, &in_ptr, &in_left, &out_ptr, &out_left);
+            if (rc != static_cast<std::size_t>(-1)) break;
+            if (errno == E2BIG) {
+                const std::size_t used = static_cast<std::size_t>(out_ptr - out.data());
+                if (out.size() > (std::numeric_limits<std::size_t>::max() - 16u) / 2u) {
+                    out.clear();
+                    return false;
+                }
+                out.resize(out.size() * 2u);
+                out_ptr = out.data() + used;
+                out_left = out.size() - used;
+                continue;
+            }
+            out.clear();
+            return false;
+        }
+        (void)::iconv(cd, nullptr, nullptr, &out_ptr, &out_left);
+        out.resize(static_cast<std::size_t>(out_ptr - out.data()));
+        return true;
+    } catch (...) {
+        out.clear();
+        return false;
     }
 }
 

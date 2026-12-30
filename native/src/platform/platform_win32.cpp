@@ -174,6 +174,23 @@ std::filesystem::path path_from_utf8(std::string_view utf8) {
     return std::filesystem::path(utf8_to_utf16(utf8));
 }
 
+bool legacy_codepage_to_utf8(unsigned codepage, std::string_view input, std::string& out) {
+    out.clear();
+    if (input.empty()) return true;
+    if (input.size() > static_cast<std::size_t>(0x7FFFFFFF)) return false;
+    const int size = static_cast<int>(input.size());
+    const int needed = ::MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, input.data(), size,
+                                             nullptr, 0);
+    if (needed <= 0) return false;
+    std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+    if (::MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, input.data(), size, wide.data(),
+                              needed) <= 0) {
+        return false;
+    }
+    out = utf16_to_utf8(wide);
+    return !out.empty();
+}
+
 std::string path_to_utf8(const std::filesystem::path& path) {
     return utf16_to_utf8(path.native());
 }

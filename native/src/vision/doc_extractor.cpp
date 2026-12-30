@@ -439,11 +439,15 @@ bool codepage_to_utf8(unsigned int codepage, const std::uint8_t* data, std::size
     out = platform::utf16_to_utf8(wide);
     return !out.empty();
 #else
-    (void)codepage;
-    (void)data;
-    (void)size;
-    (void)out;
-    return false;
+    if (data == nullptr || size == 0) return false;
+    if (size > static_cast<std::size_t>(std::numeric_limits<int>::max() / 2)) return false;
+    std::string converted;
+    if (!platform::legacy_codepage_to_utf8(
+            codepage, std::string_view(reinterpret_cast<const char*>(data), size), converted)) {
+        return false;
+    }
+    out = std::move(converted);
+    return !out.empty();
 #endif
 }
 
