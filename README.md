@@ -32,6 +32,12 @@ VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code c
 - **Error Dashboard**: collects MCP tool failures into `~/.vibezoo/.vibezoo-errors/registry.json` and shows them in a webview panel (`VibeZoo: Open Error Dashboard`).
 - **6 custom modes**: Orchestrator + Crow, Project Research, Architect, Code, Debug, and Ask. `vibezoo install --tools zoo-code` merges them into Zoo Code's `custom_modes.yaml` with VibeZoo tool priority enabled.
 
+## Example: whiteboard sketch to finished asset
+
+Draw on the VibeZoo whiteboard with your mouse or pen. `vz_whiteboard(action="read")` hands the canvas to the model as a real image file, and Zoo Code can turn the sketch into polished assets. Below, a hand-drawn horse and house became a cute illustration delivered as editable SVG + PNG with a reproducible render script:
+
+![Hand-drawn whiteboard sketch turned into a finished illustration by Zoo Code](assets/example-whiteboard-to-asset.jpg)
+
 ## Requirements
 
 | Item | Notes |
