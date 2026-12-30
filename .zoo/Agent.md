@@ -27,7 +27,7 @@ All VibeZoo tools are served by the native binary over stdio (`vibezoo serve-std
 - `vz_code_graph` — outline, references, call graph, dependencies, impact
 - `vz_refactor` — transactional multi-file patch, AST-safe rename_symbol
 - `vz_audit` — secret/complexity scan of a file or git diff
-- `vz_whiteboard` — draw, read, capture on the shared canvas
+- `vz_whiteboard` — draw, read, capture on the workspace-scoped canvas
 - `vz_inspect_file` — image statistics, OCR, PDF/DOCX/text analysis
 - `vz_web` — SSRF-hardened web search and page fetch
 
