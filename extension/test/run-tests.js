@@ -2106,6 +2106,24 @@ async function main() {
     }
   });
 
+  await test('whiteboard: pen color palette wires brush, rect, and text colors', () => {
+    const panels = new VisualVibePanels();
+    try {
+      const html = panels.whiteboardHtml();
+      assert.ok(html.includes('id="penColor"'), 'color input present in toolbar');
+      assert.ok(html.includes('class="swatch" data-color="#ff6b6b"'), 'preset swatch present');
+      assert.ok(html.includes('var penColor = '), 'pen color state exists');
+      assert.ok(html.includes('function setPenColor'), 'setPenColor helper exists');
+      assert.ok(html.includes('canvas.freeDrawingBrush.color = c;'), 'brush color follows palette');
+      assert.ok(html.includes('stroke: penColor'), 'rect stroke follows palette');
+      assert.ok(html.includes('fill: penColor'), 'text fill follows palette');
+      assert.ok(html.includes("addEventListener('input'"), 'palette input wired');
+      assert.ok(html.includes("querySelectorAll('#toolbar .swatch')"), 'swatch buttons wired');
+    } finally {
+      panels.dispose();
+    }
+  });
+
   await test('FUP-022: uiPreview CSP nonce stamping and localResourceRoots on all webview panels', () => {
     const vm = require('vm');
     const panels = new VisualVibePanels();

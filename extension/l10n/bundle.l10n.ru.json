@@ -1,4 +1,5 @@
 {
+  "Pen color": "Цвет пера",
   "VibeZoo: YOLO safety net is disabled.": "VibeZoo: Сеть безопасности YOLO отключена.",
   "YOLO Rewind complete: {0}/{1} files restored ({2}ms)": "YOLO Rewind завершён: {0}/{1} файлов восстановлено ({2}мс)",
   "Rewind failed: {0}": "Сбой Rewind: {0}",

@@ -1,4 +1,5 @@
 {
+  "Pen color": "لون القلم",
   "VibeZoo: YOLO safety net is disabled.": "VibeZoo: شبكة أمان YOLO معطلة.",
   "YOLO Rewind complete: {0}/{1} files restored ({2}ms)": "اكتمل YOLO Rewind: تم استعادة {0}/{1} ملف ({2}ms)",
   "Rewind failed: {0}": "فشل Rewind: {0}",

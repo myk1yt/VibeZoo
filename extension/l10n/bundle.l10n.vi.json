@@ -1,4 +1,5 @@
 {
+  "Pen color": "Màu bút",
   "VibeZoo: YOLO safety net is disabled.": "VibeZoo: Mạng an toàn YOLO đã bị tắt.",
   "YOLO Rewind complete: {0}/{1} files restored ({2}ms)": "YOLO Rewind hoàn tất: {0}/{1} tệp đã khôi phục ({2}ms)",
   "Rewind failed: {0}": "Rewind thất bại: {0}",

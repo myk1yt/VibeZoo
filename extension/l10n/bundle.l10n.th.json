@@ -1,4 +1,5 @@
 {
+  "Pen color": "สีปากกา",
   "VibeZoo: YOLO safety net is disabled.": "VibeZoo: ตาข่ายนิรภัย YOLO ถูกปิดใช้งาน",
   "YOLO Rewind complete: {0}/{1} files restored ({2}ms)": "YOLO Rewind เสร็จสิ้น: กู้คืน {0}/{1} ไฟล์ ({2}ms)",
   "Rewind failed: {0}": "Rewind ล้มเหลว: {0}",

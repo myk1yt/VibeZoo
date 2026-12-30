@@ -1217,6 +1217,10 @@ export class VisualVibePanels {
   #toolbar { position: fixed; top: 10px; inset-inline-start: 10px; z-index: 10; display: flex; gap: 6px; }
   #toolbar button { padding: 6px 12px; background: #3c3c3c; color: #ccc; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
   #toolbar button:hover { background: #505050; }
+  #toolbar .color-group { display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 8px; }
+  #toolbar .color-label { font-size: 12px; color: #999; }
+  #toolbar #penColor { width: 30px; height: 26px; padding: 0 2px; border: 1px solid #555; border-radius: 4px; background: #3c3c3c; cursor: pointer; }
+  #toolbar .swatch { width: 18px; height: 18px; border: 1px solid #555; border-radius: 3px; cursor: pointer; padding: 0; }
   #error-overlay { display: none; position: fixed; inset: 0; z-index: 100; background: #1e1e1e; color: #f44747; justify-content: center; align-items: center; flex-direction: column; gap: 12px; font-family: sans-serif; }
   #error-overlay.show { display: flex; }
   canvas { display: block; }
@@ -1236,6 +1240,16 @@ export class VisualVibePanels {
   <button id="btnImage">${vscode.l10n.t('📷 Image')}</button>
   <button id="btnDelete">${vscode.l10n.t('🗑️ Delete Selected')}</button>
   <button id="btnClear">${vscode.l10n.t('🧹 Clear All')}</button>
+  <span class="color-group">
+    <span class="color-label">${vscode.l10n.t('Pen color')}</span>
+    <input type="color" id="penColor" value="#ffffff">
+    <button class="swatch" data-color="#ffffff" style="background:#ffffff" title="#ffffff"></button>
+    <button class="swatch" data-color="#ff6b6b" style="background:#ff6b6b" title="#ff6b6b"></button>
+    <button class="swatch" data-color="#ffd700" style="background:#ffd700" title="#ffd700"></button>
+    <button class="swatch" data-color="#6acb6a" style="background:#6acb6a" title="#6acb6a"></button>
+    <button class="swatch" data-color="#4ec9ff" style="background:#4ec9ff" title="#4ec9ff"></button>
+    <button class="swatch" data-color="#000000" style="background:#000000" title="#000000"></button>
+  </span>
   <input type="file" id="imgInput" accept="image/*" style="display:none">
 </div>
 <canvas id="c"></canvas>
@@ -1318,6 +1332,13 @@ export class VisualVibePanels {
     });
     canvas.freeDrawingBrush.color = '#ffffff';
     canvas.freeDrawingBrush.width = 3;
+
+    // ── 펜 색상 (파레트 + 커스텀 색상) ──
+    var penColor = '#ffffff';
+    function setPenColor(c) {
+      penColor = c;
+      canvas.freeDrawingBrush.color = c;
+    }
 
     // ── 디바운스 유틸 ──
     function debounce(fn, delay) {
@@ -1626,11 +1647,11 @@ export class VisualVibePanels {
     }
 
     function addRect() {
-      canvas.add(new fabric.Rect({ left: 100, top: 100, width: 200, height: 150, fill: 'transparent', stroke: '#4ec9ff', strokeWidth: 2 }));
+      canvas.add(new fabric.Rect({ left: 100, top: 100, width: 200, height: 150, fill: 'transparent', stroke: penColor, strokeWidth: 2 }));
     }
 
     function addText() {
-      canvas.add(new fabric.Textbox(${JSON.stringify(vscode.l10n.t('Enter text'))}, { left: 100, top: 100, width: 300, fontSize: 20, fill: '#ffffff', fontFamily: 'sans-serif' }));
+      canvas.add(new fabric.Textbox(${JSON.stringify(vscode.l10n.t('Enter text'))}, { left: 100, top: 100, width: 300, fontSize: 20, fill: penColor, fontFamily: 'sans-serif' }));
     }
 
     function deleteSelected() {
@@ -1672,6 +1693,14 @@ export class VisualVibePanels {
     document.getElementById('btnCapture').addEventListener('click', function () { captureScreenshot(); });
     document.getElementById('btnDelete').addEventListener('click', function () { deleteSelected(); });
     document.getElementById('btnClear').addEventListener('click', function () { clearAll(); });
+    var penColorInput = document.getElementById('penColor');
+    penColorInput.addEventListener('input', function () { setPenColor(penColorInput.value); });
+    document.querySelectorAll('#toolbar .swatch').forEach(function (sw) {
+      sw.addEventListener('click', function () {
+        penColorInput.value = sw.getAttribute('data-color');
+        setPenColor(penColorInput.value);
+      });
+    });
     var imgInput = document.getElementById('imgInput');
     document.getElementById('btnImage').addEventListener('click', function () { imgInput.click(); });
     imgInput.addEventListener('change', function () { addImage(imgInput); });

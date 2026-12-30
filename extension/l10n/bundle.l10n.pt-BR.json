@@ -1,4 +1,5 @@
 {
+  "Pen color": "Cor da caneta",
   "VibeZoo: YOLO safety net is disabled.": "VibeZoo: A rede de segurança YOLO está desativada.",
   "YOLO Rewind complete: {0}/{1} files restored ({2}ms)": "YOLO Rewind concluído: {0}/{1} arquivos restaurados ({2}ms)",
   "Rewind failed: {0}": "Rewind falhou: {0}",
