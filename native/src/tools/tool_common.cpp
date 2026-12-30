@@ -76,12 +76,10 @@ bool path_within(const std::filesystem::path& root, const std::filesystem::path&
     std::wstring rs = win_lower(r.generic_wstring());
     std::wstring cs = win_lower(c.generic_wstring());
     constexpr wchar_t kSep = L'/';
-    using str_t = std::wstring;
 #else
     std::string rs = r.generic_string();
     std::string cs = c.generic_string();
     constexpr char kSep = '/';
-    using str_t = std::string;
 #endif
     if (cs == rs) return true;
     if (!rs.empty() && rs.back() != kSep) rs.push_back(kSep);
