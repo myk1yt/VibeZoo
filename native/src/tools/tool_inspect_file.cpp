@@ -103,7 +103,7 @@ std::string format_time_utc(std::int64_t epoch_ms) {
 #else
     if (gmtime_r(&t, &tm) == nullptr) return std::to_string(epoch_ms);
 #endif
-    char buf[32];
+    char buf[128];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", tm.tm_year + 1900,
                   tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     return buf;

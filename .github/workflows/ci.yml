@@ -62,7 +62,6 @@ jobs:
         run: node native/native_tests/scripts/smoke_whiteboard_file.js
 
       - name: Extension install and compile
-        if: runner.os == 'Windows'
         working-directory: extension
         run: |
           npm ci
@@ -102,6 +101,16 @@ jobs:
         working-directory: extension
         run: npm run package:win32-x64
 
+      - name: Package VSIX linux-x64 (tag builds only)
+        if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: extension
+        run: npm run package:linux-x64
+
+      - name: Package VSIX darwin-arm64 (tag builds only)
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: extension
+        run: npm run package:darwin-arm64
+
       - name: SHA-256 checksum (tag builds only)
         if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -131,10 +140,26 @@ jobs:
           path: native/build/vibezoo
           if-no-files-found: error
 
+      - name: Upload Linux VSIX (tag builds only)
+        if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibezoo-vsix-linux-x64
+          path: extension/*.vsix
+          if-no-files-found: error
+
       - name: Upload macOS binary
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: vibezoo-darwin
           path: native/build/vibezoo
+          if-no-files-found: error
+
+      - name: Upload macOS VSIX (tag builds only)
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibezoo-vsix-darwin-arm64
+          path: extension/*.vsix
           if-no-files-found: error

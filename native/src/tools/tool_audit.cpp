@@ -1216,7 +1216,9 @@ std::string resolve_node_executable() {
 #endif
 
 // Workspace-local ESLint CLI (node_modules/eslint/bin/eslint.js) found by
-// walking from the file up to the workspace root.
+// walking from the file up to the workspace root. Windows-only: the POSIX
+// ESLint path resolves npx on PATH instead.
+#ifdef _WIN32
 std::optional<fs::path> find_workspace_eslint(const fs::path& root, const fs::path& file) {
     fs::path dir = file.parent_path();
     while (!dir.empty() && path_is_within(root, dir)) {
@@ -1229,6 +1231,7 @@ std::optional<fs::path> find_workspace_eslint(const fs::path& root, const fs::pa
     }
     return std::nullopt;
 }
+#endif
 
 std::string run_linter(const fs::path& root, const fs::path& path,
                        std::map<std::string, std::string>* dir_cache = nullptr) {

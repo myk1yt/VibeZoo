@@ -656,8 +656,8 @@ HttpResponse perform_http_once(const HttpRequest& request, const HttpClientOptio
     opts.set(CURLOPT_SSL_VERIFYPEER, 1L);
     opts.set(CURLOPT_SSL_VERIFYHOST, 2L);
     // TLS floor: 1.2, ceiling whatever the linked TLS library supports.
-    opts.set(CURLOPT_SSLVERSION,
-             static_cast<long>(CURL_SSLVERSION_TLSv1_2 | CURL_SSLVERSION_MAX_DEFAULT));
+    opts.set(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2) |
+                                     static_cast<long>(CURL_SSLVERSION_MAX_DEFAULT));
     // "" lets libcurl advertise and decode every encoding its build supports
     // (gzip/deflate always; br/zstd only when linked), never undecoded bytes.
     opts.set(CURLOPT_ACCEPT_ENCODING, "");
