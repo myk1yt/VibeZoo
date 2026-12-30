@@ -18,6 +18,7 @@ import { SelfCheckReport, SelfCheckItem } from '../types';
 import { NativeBinaryManager } from '../native/NativeBinaryManager';
 import { workspaceKey, vibezooHome } from '../shared/workspaceKey';
 import { getGlobalMcpSettingsPath } from '../platform/VscodePaths';
+import { nativeBinaryName } from '../shared/nativeBinary';
 
 // ── AlarmMonitor ──────────────────────────────────────────────
 
@@ -175,7 +176,7 @@ export class SelfChecker {
     const base: SelfCheckItem = {
       name: 'Native Binary',
       status: 'passed',
-      message: vscode.l10n.t('vibezoo.exe OK'),
+      message: vscode.l10n.t('vibezoo.exe OK').replace('vibezoo.exe', nativeBinaryName()),
     };
 
     const mgr = this.nativeBinary ?? _nativeBinaryManager;
@@ -190,7 +191,7 @@ export class SelfChecker {
       const doctor = await mgr.runDoctor(true); // 캐시 강제 갱신
       if (!doctor) {
         base.status = 'failed';
-        base.message = vscode.l10n.t('vibezoo.exe binary not found (install required)');
+        base.message = vscode.l10n.t('vibezoo.exe binary not found (install required)').replace('vibezoo.exe', nativeBinaryName());
         base.autoRecoverable = true;
         return base;
       }
@@ -207,7 +208,7 @@ export class SelfChecker {
       base.detail = `binary=${doctor.binary_path}, tools=${doctor.tool_count}, overall=${doctor.overall}`;
       if (doctor.overall === 'degraded') {
         base.status = 'warning';
-        base.message = vscode.l10n.t('vibezoo.exe running (with warnings)');
+        base.message = vscode.l10n.t('vibezoo.exe running (with warnings)').replace('vibezoo.exe', nativeBinaryName());
       }
       return base;
     } catch (err: any) {

@@ -24,6 +24,7 @@ import { activateErrorCollection, markErrorsAsSeen, resetErrorRegistry } from '.
 import { McpConfigService, setMcpBinaryPathResolver, setMcpUiLanguage } from './mcp/McpConfigService';
 import { ensureWorkspaceTemplates } from './platform/TemplateStore';
 import { showFirstRunNotice } from './ui/FirstRunNotice';
+import { nativeBinaryName } from './shared/nativeBinary';
 
 // ── 중복 활성화 방지 ───────────────────────────────────────
 const _activeExtensions = new Set<string>();
@@ -148,7 +149,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           lines.push(vscode.l10n.t('   binary: {0}', doctor.binary_path));
         } else {
           lines.push(vscode.l10n.t('❌ VibeZoo Native: binary not found'));
-          lines.push(vscode.l10n.t('   Run "VibeZoo: Install Native Binary" to install vibezoo.exe'));
+          lines.push(vscode.l10n.t('   Run "VibeZoo: Install Native Binary" to install vibezoo.exe').replace('vibezoo.exe', nativeBinaryName()));
         }
       } catch (err: any) {
         lines.push(vscode.l10n.t('❌ VibeZoo Native: doctor failed — {0}', err.message));
@@ -208,7 +209,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         statusBar.setLastError(undefined);
         subagentsProvider?.startHealthCheck();
       } else {
-        const failure = vscode.l10n.t('❌ VibeZoo: Native install failed. Check that vibezoo.exe is available.');
+        const failure = vscode.l10n.t('❌ VibeZoo: Native install failed. Check that vibezoo.exe is available.').replace('vibezoo.exe', nativeBinaryName());
         vscode.window.showErrorMessage(failure);
         // 스피너 해제 + 마지막 에러 표시 (_refreshDisplay 갱신)
         statusBar.setLastError(failure);
@@ -406,7 +407,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.l10n.t('## Commands (`Ctrl+Shift+P`)'),
         vscode.l10n.t('| Command | Function |'),
         '|:---|:---|',
-        vscode.l10n.t('| `VibeZoo: Install Native Binary` | Install/upgrade vibezoo.exe |'),
+        vscode.l10n.t('| `VibeZoo: Install Native Binary` | Install/upgrade vibezoo.exe |').replace('vibezoo.exe', nativeBinaryName()),
         vscode.l10n.t('| `VibeZoo: Open Whiteboard` | 🎨 Collaborate with AI drawing |'),
         vscode.l10n.t('| `VibeZoo: Open UI Preview` | 🖼️ React/Vue Live Preview |'),
         vscode.l10n.t('| `VibeZoo: Instant Rewind` | ⏪ YOLO Instant Recovery |'),

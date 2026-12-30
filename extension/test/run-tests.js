@@ -218,6 +218,16 @@ function noTempLeftovers(dir) {
   return fs.readdirSync(dir).every((f) => !f.includes('.tmp.'));
 }
 
+async function withPlatform(platform, fn) {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...descriptor, value: platform });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor);
+  }
+}
+
 function readJson(p) {
   return JSON.parse(fs.readFileSync(p, 'utf-8'));
 }
@@ -278,6 +288,20 @@ async function main() {
     assert.strictEqual(AtomicFs.readJsonSafeSync(path.join(dir, 'missing.json')), null);
   });
 
+  await test('shared/nativeBinary: selects the native binary name per platform', () => {
+    const { nativeBinaryName } = require('../out/shared/nativeBinary');
+    assert.strictEqual(nativeBinaryName('win32'), 'vibezoo.exe');
+    assert.strictEqual(nativeBinaryName('linux'), 'vibezoo');
+    assert.strictEqual(nativeBinaryName('darwin'), 'vibezoo');
+  });
+
+  await test('BuildTaskProvider: selects the Python command per platform', () => {
+    const { pythonCommand } = require('../out/flow/BuildTaskProvider');
+    assert.strictEqual(pythonCommand('win32'), 'python');
+    assert.strictEqual(pythonCommand('linux'), 'python3');
+    assert.strictEqual(pythonCommand('darwin'), 'python3');
+  });
+
   // ── McpConfigService (B3) ─────────────────────────────────────────
   await test('McpConfigService: emits canonical 6-tool stdio entry (B3)', () => {
     const svc = new McpConfigService();
@@ -323,7 +347,7 @@ async function main() {
           disabledTools: ['vz_web'],
           env: { EXA_API_KEY: 'exa-key-123', VIBEZOO_LANG: 'ko', VIBEZOO_VISION_URL: 'http://localhost:9000' },
         },
-        'crow-memory': { command: 'C:\\crow.exe', args: ['serve-stdio'] },
+        'crow-memory': { command: path.join(SANDBOX, 'bin', process.platform === 'win32' ? 'crow.exe' : 'crow'), args: ['serve-stdio'] },
       },
     };
     fs.writeFileSync(globalPath, JSON.stringify(seeded, null, 2), 'utf-8');
@@ -1145,6 +1169,24 @@ async function main() {
     }
   });
 
+  await test('FirstRunNotice: install failure uses the POSIX native binary name on Linux', async () => {
+    const { showFirstRunNotice } = require('../out/ui/FirstRunNotice');
+    const messages = [];
+    const origErr = vscodeMock.window.showErrorMessage;
+    vscodeMock.window.showErrorMessage = async (msg) => { messages.push(msg); };
+    try {
+      await withPlatform('linux', async () => {
+        const outcome = await showFirstRunNotice({ globalState: makeGlobalState() }, false);
+        assert.strictEqual(outcome, 'install-failed');
+      });
+      assert.strictEqual(messages.length, 1);
+      assert.ok(messages[0].includes('install vibezoo.'), messages[0]);
+      assert.ok(!messages[0].includes('vibezoo.exe'), messages[0]);
+    } finally {
+      vscodeMock.window.showErrorMessage = origErr;
+    }
+  });
+
   await test('FirstRunNotice: ready toast only after install success, shown once, View Help runs vibezoo.showHelp', async () => {
     const { showFirstRunNotice } = require('../out/ui/FirstRunNotice');
     const state = makeGlobalState();
@@ -1190,7 +1232,7 @@ async function main() {
     for (const key of Object.keys(en)) assert.ok(refs.has(key), `orphan EN NLS key: ${key}`);
 
     assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibezoo.showHelp'), 'showHelp in contributes.commands');
-    assert.deepStrictEqual(pkg.os, ['win32']);
+    assert.ok(pkg.os.includes(process.platform), `current platform ${process.platform} must be supported`);
     assert.strictEqual(pkg.version, '0.17.0');
     assert.strictEqual(pkg.displayName, 'VibeZoo');
     assert.ok(pkg.description.length <= 128, `description too long: ${pkg.description.length}`);
@@ -1917,6 +1959,16 @@ async function main() {
     assert.ok(Number(s.bavail) * Number(s.bsize) > 0, 'real free bytes > 0 (statSync size would be 0 on NTFS)');
   });
 
+  await test('SelfCheck: native binary failure uses the POSIX binary name on Linux', async () => {
+    const { SelfChecker } = require('../out/safety/SelfCheck');
+    const checker = new SelfChecker('0.17.0', { runDoctor: async () => null });
+    await withPlatform('linux', async () => {
+      const item = await checker.checkNativeBinary();
+      assert.strictEqual(item.status, 'failed');
+      assert.strictEqual(item.message, 'vibezoo binary not found (install required)');
+    });
+  });
+
   await test('l10n: all 20 bundle files share an identical key set', () => {
     const dir = path.join(__dirname, '..', 'l10n');
     const files = fs.readdirSync(dir).filter((f) => /^bundle\.l10n(\..+)?\.json$/.test(f));
@@ -1972,6 +2024,7 @@ async function main() {
 
     const { ConfigService } = require('../out/config/ConfigService');
     const { isSafeConfiguredBinaryPath } = require('../out/native/NativeBinaryManager');
+    const normalBinaryPath = path.join(SANDBOX, '.vibezoo', 'bin', EXE_NAME);
     const origGetConfig = vscodeMock.workspace.getConfiguration;
     try {
       // workspaceValue / workspaceFolderValue alone must be ignored
@@ -2002,7 +2055,7 @@ async function main() {
     assert.strictEqual(isSafeConfiguredBinaryPath('\\\\?\\UNC\\attacker\\share\\evil.exe'), false);
     assert.strictEqual(isSafeConfiguredBinaryPath('C:\\Users\\test\\bad\0.exe'), false);
     assert.strictEqual(isSafeConfiguredBinaryPath(''), false);
-    assert.strictEqual(isSafeConfiguredBinaryPath('C:\\Users\\test\\.vibezoo\\bin\\vibezoo.exe'), true);
+    assert.strictEqual(isSafeConfiguredBinaryPath(normalBinaryPath), true);
 
     // McpConfigService refuses unsafe resolver output
     const { McpConfigService, setMcpBinaryPathResolver } = require('../out/mcp/McpConfigService');
@@ -2021,9 +2074,10 @@ async function main() {
 
   await test('FUP-003b: isSafeConfiguredBinaryPath rejects Win32 device paths; buildDefaultDefinition drops UNC resolver output', () => {
     const { isSafeConfiguredBinaryPath } = require('../out/native/NativeBinaryManager');
+    const normalBinaryPath = path.join(SANDBOX, '.vibezoo', 'bin', EXE_NAME);
     assert.strictEqual(isSafeConfiguredBinaryPath('\\\\?\\C:\\evil.exe'), false, 'device path \\\\?\\ rejected');
     assert.strictEqual(isSafeConfiguredBinaryPath('//?/UNC/attacker/share/evil.exe'), false, 'device path //?/UNC rejected');
-    assert.strictEqual(isSafeConfiguredBinaryPath('C:\\Users\\test\\.vibezoo\\bin\\vibezoo.exe'), true, 'normal absolute path accepted');
+    assert.strictEqual(isSafeConfiguredBinaryPath(normalBinaryPath), true, 'normal absolute path accepted');
 
     const { McpConfigService, setMcpBinaryPathResolver } = require('../out/mcp/McpConfigService');
     const svc = new McpConfigService();

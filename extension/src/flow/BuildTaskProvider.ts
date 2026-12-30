@@ -6,11 +6,15 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 
+export function pythonCommand(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'python' : 'python3';
+}
+
 const BUILD_DEFS: Record<string, { command: string; args: string[]; problemMatcher: string }> = {
   node: { command: 'npm', args: ['run', 'build'], problemMatcher: '$tsc-watch' },
   rust: { command: 'cargo', args: ['build'], problemMatcher: '$rustc' },
   go: { command: 'go', args: ['build', './...'], problemMatcher: '$go' },
-  python: { command: 'python', args: ['-m', 'py_compile'], problemMatcher: '$python' },
+  python: { command: pythonCommand(), args: ['-m', 'py_compile'], problemMatcher: '$python' },
   java: { command: 'mvn', args: ['compile'], problemMatcher: '$lessCompile' },
 };
 

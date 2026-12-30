@@ -20,7 +20,9 @@
     "ast"
   ],
   "os": [
-    "win32"
+    "win32",
+    "linux",
+    "darwin"
   ],
   "engines": {
     "vscode": "^1.90.0"
@@ -184,8 +186,11 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "node -e \"console.error('Refusing to package without the native binary. Use: npm run package:win32-x64'); process.exit(1)\"",
+    "package": "node -e \"console.error('Refusing to package without the native binary. Use one of: npm run package:win32-x64, package:linux-x64, package:darwin-arm64, package:darwin-x64'); process.exit(1)\"",
     "package:win32-x64": "node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.copyFileSync('../native/build/vibezoo.exe','bin/vibezoo.exe')\" && vsce package --target win32-x64",
+    "package:linux-x64": "node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.copyFileSync('../native/build/vibezoo','bin/vibezoo');fs.chmodSync('bin/vibezoo',0o755)\" && vsce package --target linux-x64",
+    "package:darwin-arm64": "node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.copyFileSync('../native/build/vibezoo','bin/vibezoo');fs.chmodSync('bin/vibezoo',0o755)\" && vsce package --target darwin-arm64",
+    "package:darwin-x64": "node -e \"const fs=require('fs');fs.mkdirSync('bin',{recursive:true});fs.copyFileSync('../native/build/vibezoo','bin/vibezoo');fs.chmodSync('bin/vibezoo',0o755)\" && vsce package --target darwin-x64",
     "test": "node test/run-tests.js",
     "lint": "eslint src --ext ts",
     "l10n:export": "npx @vscode/l10n-dev export --outDir ./l10n ./src"
