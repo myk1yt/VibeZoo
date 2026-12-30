@@ -38,6 +38,10 @@ Draw on the VibeZoo whiteboard with your mouse or pen. `vz_whiteboard(action="re
 
 ![Hand-drawn whiteboard sketch turned into a finished illustration by Zoo Code](assets/example-whiteboard-to-asset.jpg)
 
+The whiteboard itself has a single shared stroke color (preset palette + custom picker + recents) and a shape family — rectangle, ellipse, triangle, pentagon, hexagon, arrow, line — with drag-to-draw, freehand pen, and text, all read by the AI as one raster image:
+
+![Whiteboard tools: shared stroke color palette and the shape family in action](assets/example-whiteboard-tools.jpg)
+
 ## Requirements
 
 | Item | Notes |
