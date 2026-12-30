@@ -1297,7 +1297,7 @@ int count_processes_named(const std::wstring& exe_name) {
 
 bool pid_alive(unsigned long pid) {
     if (pid == 0) return false;
-    if (::kill(static_cast<pid_t>(pid), 0) != 0) return errno != EPERM;
+    if (::kill(static_cast<pid_t>(pid), 0) != 0) return errno == EPERM;
 #if defined(__linux__)
     std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
     std::string line;

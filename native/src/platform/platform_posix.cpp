@@ -587,10 +587,10 @@ std::filesystem::path executable_dir() {
             buffer.resize(buffer.size() * 2);
         }
 #elif defined(__APPLE__)
+        // The size probe always returns -1 by design; only *size matters.
         std::uint32_t size = 0;
-        if (::_NSGetExecutablePath(nullptr, &size) != 0 || size == 0) {
-            return fallback_executable_dir();
-        }
+        (void)::_NSGetExecutablePath(nullptr, &size);
+        if (size == 0) return fallback_executable_dir();
         std::vector<char> buffer(size);
         while (::_NSGetExecutablePath(buffer.data(), &size) != 0) {
             if (size <= buffer.size() || size > 1024u * 1024u) return fallback_executable_dir();
@@ -845,9 +845,10 @@ bool move_to_recycle_bin(const std::filesystem::path& p) {
         const auto files = trash / "files";
         const auto info = trash / "info";
         std::error_code ec;
-        if (!std::filesystem::is_directory(files, ec) || ec) return false;
-        ec.clear();
-        if (!std::filesystem::is_directory(info, ec) || ec) return false;
+        std::filesystem::create_directories(files, ec);
+        if (ec) return false;
+        std::filesystem::create_directories(info, ec);
+        if (ec) return false;
 
         const auto absolute = std::filesystem::absolute(p, ec);
         if (ec) return false;
