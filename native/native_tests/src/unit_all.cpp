@@ -2737,7 +2737,7 @@ void suite_refactor(const std::filesystem::path& root) {
     {
         const auto file = dir / "ellipsis_errors.ts";
         vztest::write_text(file, "function f() {\n  return 1;\n}\n");
-        for (const std::string& diff : {
+        for (const char* diff : {
                  "<<<<<<< SEARCH\nfunction f() {\n  // ...\n  // ...\n  return 1;\n=======\n"
                  "function f() {\n  // ...\n>>>>>>> REPLACE",
                  "<<<<<<< SEARCH\nfunction f() {\n  // ...\n  return 1;\n=======\n"

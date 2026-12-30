@@ -6,6 +6,7 @@
 
 #include "harness.hpp"
 #include "platform/platform.hpp"
+#include "platform/process.hpp"
 
 namespace {
 
