@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Color del pincel",
+  "Shapes": "Formas",
+  "Choose shape": "Elegir forma",
+  "Ellipse": "Elipse",
+  "Triangle": "Triángulo",
+  "Pentagon": "Pentágono",
+  "Hexagon": "Hexágono",
+  "Arrow": "Flecha",
+  "Line": "Línea",
   "Draw color": "Color de dibujo",
   "Rectangle color": "Color de rectángulo",
   "Text color": "Color de texto",

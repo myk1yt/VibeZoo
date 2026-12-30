@@ -2106,24 +2106,35 @@ async function main() {
     }
   });
 
-  await test('whiteboard: pen color popover wired to tool carets (split tool buttons)', () => {
+  await test('whiteboard: shared color popover and shape dropdown', () => {
     const panels = new VisualVibePanels();
     try {
       const html = panels.whiteboardHtml();
-      assert.ok(html.includes('id="colorPopover"'), 'color popover present');
-      assert.ok(html.includes('class="tool-caret" data-for="draw"'), 'draw caret present');
-      assert.ok(html.includes('class="tool-caret" data-for="rect"'), 'rect caret present');
-      assert.ok(html.includes('class="tool-caret" data-for="text"'), 'text caret present');
-      assert.ok(html.includes('class="chip"'), 'live color chip present on tools');
-      assert.ok(html.includes('id="penColor"'), 'custom color input preserved');
-      assert.ok(html.includes('id="presetGrid"'), 'preset grid mount present');
-      assert.ok(html.includes('#ff6b6b'), 'preset red defined');
-      assert.ok(html.includes('function setPenColor'), 'setPenColor helper exists');
-      assert.ok(html.includes('canvas.freeDrawingBrush.color = c;'), 'brush color follows palette');
-      assert.ok(html.includes('stroke: penColor'), 'rect stroke follows palette');
-      assert.ok(html.includes('fill: penColor'), 'text fill follows palette');
-      assert.ok(html.includes('function openPopover'), 'popover opener exists');
-      assert.ok(html.includes('closePopover(false)'), 'cancel/revert path exists');
+      // ONE shared color control + ONE popover
+      assert.ok(html.includes('id="color-pop"'), 'shared color popover present');
+      assert.ok(html.includes('id="btn-color"'), 'single color control present');
+      assert.ok(!html.includes('id="colorPopover"') && !html.includes('class="tool-caret"'), 'v1 per-tool popovers removed');
+      assert.ok(html.includes('id="color-native"'), 'native custom color input preserved');
+      assert.ok(html.includes('id="preset-grid"'), 'preset grid mount present');
+      assert.ok(html.includes('id="recent-row"'), 'recents mount present');
+      assert.ok(html.includes('#3794ff') && html.includes('#f14c4c'), '12 preset swatches defined');
+      assert.ok(html.includes('function applyColor') && html.includes('function commitColor') && html.includes('function revertColor'), 'preview/commit/revert color helpers exist');
+      assert.ok(html.includes('function setTool'), 'tool state helper exists');
+      assert.ok(html.includes('fill: state.strokeColor'), 'text fill follows the shared color');
+      assert.ok(html.includes('stroke: color'), 'shapes stroke follows the shared color');
+      assert.ok(html.includes('canvas.freeDrawingBrush.color'), 'free-draw brush follows the shared color');
+      // Shape family split-button + 7-member dropdown
+      assert.ok(html.includes('id="shape-split"') && html.includes('id="shape-main"') && html.includes('id="shape-caret"'), 'shape split button present');
+      assert.ok(html.includes('id="shape-menu"') && html.includes('id="shape-grid"'), 'shape dropdown present');
+      assert.ok(html.includes("var SHAPES = ['rect', 'ellipse', 'triangle', 'pentagon', 'hexagon', 'arrow', 'line']"), '7 shape members');
+      assert.ok(html.includes('function buildShapeObject'), 'shape family builder exists');
+      assert.ok(html.includes('fabric.Ellipse') && html.includes('fabric.Polygon') && html.includes('fabric.Line'), 'shape family uses fabric primitives');
+      // No Select button, no vector command extraction for new shapes
+      assert.ok(!html.includes('btnSelect'), 'select button dropped (always-on selection)');
+      assert.ok(!html.includes('canvasState'), 'no new vector commands serialization');
+      // Undo/redo snapshot stack
+      assert.ok(html.includes('function undo') && html.includes('function redo'), 'undo/redo helpers exist');
+      assert.ok(html.includes('loadFromJSON'), 'history restores via loadFromJSON');
     } finally {
       panels.dispose();
     }

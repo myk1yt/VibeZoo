@@ -1207,119 +1207,339 @@ export class VisualVibePanels {
     const nonce = newNonce();
     const csp = whiteboardCsp(cspSourceOf(webview), nonce);
     const fabricUri = escapeHtml(this.fabricScriptUri(webview));
-    const presets = [
-      { c: '#ffffff', n: vscode.l10n.t('White') },
-      { c: '#ff6b6b', n: vscode.l10n.t('Red') },
-      { c: '#ffd700', n: vscode.l10n.t('Yellow') },
-      { c: '#6acb6a', n: vscode.l10n.t('Green') },
-      { c: '#4ec9ff', n: vscode.l10n.t('Blue') },
-      { c: '#000000', n: vscode.l10n.t('Black') },
-    ];
-    const toolColorTitles = {
-      draw: vscode.l10n.t('Draw color'),
-      rect: vscode.l10n.t('Rectangle color'),
-      text: vscode.l10n.t('Text color'),
+    // v2 toolbar: one shared stroke color, one shape-family dropdown.
+    // '⬜ Rectangle' is reused as-is; the leading pictograph is stripped so the
+    // shape button/menu uses the CSS glyph and the label never doubles the emoji.
+    const stripPictograph = (label: string): string => label.replace(/^\P{L}+/u, '');
+    const shapeLabels: Record<string, string> = {
+      rect: stripPictograph(vscode.l10n.t('⬜ Rectangle')),
+      ellipse: vscode.l10n.t('Ellipse'),
+      triangle: vscode.l10n.t('Triangle'),
+      pentagon: vscode.l10n.t('Pentagon'),
+      hexagon: vscode.l10n.t('Hexagon'),
+      arrow: vscode.l10n.t('Arrow'),
+      line: vscode.l10n.t('Line'),
     };
+    const swatches = [
+      '#ffffff', '#c8c8c8', '#8a8a8a', '#525252',
+      '#f14c4c', '#e8a33d', '#e8db49', '#89d185',
+      '#3794ff', '#4ec9b0', '#b180d7', '#e467c6',
+    ];
+    // JSON embedded in an inline <script>: escape '<' so no translation can close the tag.
+    const jsonForScript = (value: unknown): string => JSON.stringify(value).replace(/</g, '\\u003c');
     return `<!DOCTYPE html>
 <html ${webviewRootAttrs()}><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
+  /* ---------- tokens (VS Code dark) ---------- */
   :root{
-    --bg:#1e1e1e; --chrome:#252526; --chrome-2:#2d2d30; --chrome-3:#37373d;
-    --border:#3c3c3c; --border-strong:#454545;
-    --fg:#cccccc; --fg-dim:#9d9d9d; --fg-faint:#808080;
+    --bg-0:#1e1e1e; --bg-1:#252526; --bg-2:#2d2d30; --bg-3:#37373d;
+    --border:#3e3e42; --fg:#cccccc; --fg-dim:#9d9d9d;
     --accent:#3794ff; --danger:#f14c4c;
-    --pen:#ffffff;            /* live stroke color, set from JS */
-    --radius:4px;
+    --stroke:#3794ff;          /* LIVE shared stroke color (JS-updated) */
+    --shp:14px;                /* shape glyph size */
+    --radius:5px;
+    --menu-shadow:0 6px 18px rgb(0 0 0 / .42), 0 0 0 1px rgb(0 0 0 / .18);
+    --ease:cubic-bezier(.2,0,0,1);
   }
-  body { overflow: hidden; background: var(--bg); font-family: sans-serif; }
-  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
-  button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+  html,body{block-size:100%}
+  body{
+    margin:0;
+    background:var(--bg-0);
+    color:var(--fg);
+    font:12px/1.4 "Segoe UI",system-ui,-apple-system,"Noto Sans",sans-serif;
+    overflow:hidden;
+    user-select:none;
+  }
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;-webkit-tap-highlight-color:transparent}
+  button:focus-visible,[tabindex]:focus-visible,input:focus-visible{
+    outline:1px solid var(--accent);
+    outline-offset:1px;
+    border-radius:var(--radius);
+  }
+  canvas { display: block; }
 
-  /* toolbar */
-  #toolbar{position:fixed;inset-block-start:0;inset-inline-start:0;inset-inline-end:0;height:36px;display:flex;align-items:stretch;gap:2px;background:var(--chrome);
-    border-block-end:1px solid var(--border);padding-inline:6px;user-select:none;z-index:10}
-  .cluster{display:flex;align-items:stretch;gap:2px}
-  .spacer{flex:1}
-  .vsep{width:1px;background:var(--border);margin-block:8px;margin-inline:6px}
+  /* ---------- toolbar (fixed, overlays the full-window canvas) ---------- */
+  .toolbar{
+    position:fixed;
+    inset-block-start:0;
+    inset-inline-start:0;
+    inset-inline-end:0;
+    z-index:40;                 /* above the fabric wrapper the canvas creates */
+    display:flex;
+    align-items:center;
+    gap:2px;
+    padding-block:5px;
+    padding-inline:8px;
+    background:var(--bg-1);
+    border-block-end:1px solid var(--border);
+  }
+  .tb-spacer{flex:1}
+  .tb-sep{
+    inline-size:1px;block-size:18px;
+    background:var(--border);
+    margin-inline:6px;
+    flex:none;
+  }
 
-  /* split tool button */
-  .tool{display:flex;align-items:stretch}
-  .tool-main{position:relative;display:flex;align-items:center;gap:6px;
-    padding-block:0;padding-inline:10px 6px;border-radius:var(--radius);color:var(--fg);white-space:nowrap}
-  .tool-main:hover{background:var(--chrome-2)}
-  .tool-main .glyph{font-size:14px;line-height:1}
-  .tool-main .label{font-size:12px;padding-block-end:3px}
-  .tool.is-active .tool-main{background:var(--chrome-3);box-shadow:inset 0 2px 0 0 var(--accent)}
-  .tool-main .chip{position:absolute;inset-inline-start:10px;bottom:3px;inline-size:16px;height:3px;
-    border-radius:2px;background:var(--pen);
-    box-shadow:0 0 0 1px rgba(130,130,130,.55);transition:background-color .1s ease}
-  .tool-caret{display:flex;align-items:center;justify-content:center;inline-size:24px;
-    border-inline-start:1px solid var(--border);border-radius:var(--radius);color:var(--fg-dim)}
-  .tool-caret:hover{background:var(--chrome-2);color:var(--fg)}
-  .tool.is-active .tool-caret{border-inline-start-color:var(--border-strong)}
-  .caret-tri{inline-size:0;block-size:0;border-inline:4px solid transparent;border-block-start:5px solid currentColor;
-    transition:transform .12s ease}
-  .tool-caret[aria-expanded="true"] .caret-tri{transform:rotate(180deg)}
+  .tb-btn{
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    gap:6px;
+    block-size:28px;                    /* >=24px hit target */
+    min-inline-size:28px;
+    padding-inline:8px;
+    border:0;
+    border-radius:var(--radius);
+    background:transparent;
+    color:var(--fg);
+    cursor:pointer;
+    position:relative;
+    flex:none;
+    white-space:nowrap;
+  }
+  .tb-btn:hover{background:var(--bg-2)}
+  .tb-btn:active{background:var(--bg-3)}
+  .tb-btn:disabled{
+    color:#777;
+    cursor:default;
+    background:transparent;
+  }
+  .tb-btn.active{background:var(--bg-3)}
+  .tb-btn.active::after{               /* active-tool ink tab */
+    content:"";
+    position:absolute;
+    inset-inline:6px;
+    inset-block-end:1px;
+    block-size:2px;
+    border-radius:1px;
+    background:var(--accent);
+  }
+  .tb-btn.danger:hover{color:var(--danger)}
 
-  /* plain action buttons */
-  .act{display:flex;align-items:center;gap:6px;padding-inline:10px;border-radius:var(--radius);color:var(--fg);white-space:nowrap}
-  .act:hover{background:var(--chrome-2)}
-  .act.danger:hover{background:rgba(241,76,76,.15);color:#ff9c9c}
+  /* split button: main + caret joined */
+  .split{
+    display:inline-flex;
+    flex:none;
+    border-radius:var(--radius);
+    position:relative;                 /* anchors the shape-family dropdown */
+  }
+  .split .tb-btn{border-radius:0}
+  .split .tb-btn:first-child{
+    border-start-start-radius:var(--radius);
+    border-end-start-radius:var(--radius);
+    padding-inline-end:6px;
+  }
+  .split .tb-btn.caret{
+    border-start-end-radius:var(--radius);
+    border-end-end-radius:var(--radius);
+    min-inline-size:22px;
+    padding-inline:3px;
+    border-inline-start:1px solid var(--border);
+  }
+  .split:hover .tb-btn{background:var(--bg-2)}
+  .split:active .tb-btn{background:var(--bg-3)}
+  .split .tb-btn.active{background:var(--bg-3)}
+  .caret-glyph{font-size:10px;line-height:1;color:var(--fg-dim)}
 
-  /* color popover */
-  #colorPopover{position:fixed;z-index:50;min-inline-size:216px;background:var(--chrome);
-    border:1px solid var(--border-strong);border-radius:6px;
-    box-shadow:0 10px 28px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.45);
-    padding:10px 12px 12px;color:var(--fg);user-select:none}
-  #colorPopover[data-side="down"]{transform-origin:top center;--pop-drift:-3px}
-  #colorPopover[data-side="up"]{transform-origin:bottom center;--pop-drift:3px}
-  #colorPopover.anim-in{animation:pop-in .14s ease-out}
-  @keyframes pop-in{from{opacity:0;transform:scale(.96) translateY(var(--pop-drift))}
-    to{opacity:1;transform:scale(1) translateY(0)}}
-  @media (prefers-reduced-motion:reduce){#colorPopover.anim-in{animation:none}}
+  /* one — and only one — emoji slot per button */
+  .ic{
+    font-size:14px;
+    line-height:1;
+    flex:none;
+    font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif;
+  }
 
-  .pop-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-block-end:8px}
-  .pop-title{font-size:12px;font-weight:600;color:var(--fg)}
-  .pop-close{inline-size:24px;block-size:24px;flex:none;display:flex;align-items:center;justify-content:center;
-    border-radius:var(--radius);color:var(--fg-dim);font-size:14px;line-height:1}
-  .pop-close:hover{background:var(--chrome-2);color:var(--fg)}
+  /* ---------- pure-CSS shape glyphs (tinted live with --stroke) ---------- */
+  .shp{
+    inline-size:var(--shp);
+    block-size:var(--shp);
+    background:var(--stroke);
+    flex:none;
+    transition:transform .12s var(--ease);
+  }
+  .shp[data-sh=rect]{border-radius:2px}
+  .shp[data-sh=ellipse]{border-radius:50%}
+  .shp[data-sh=triangle]{clip-path:polygon(50% 4%,97% 96%,3% 96%)}
+  .shp[data-sh=pentagon]{clip-path:polygon(50% 0,100% 38%,81% 100%,19% 100%,0 38%)}
+  .shp[data-sh=hexagon]{clip-path:polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%)}
+  .shp[data-sh=arrow]{clip-path:polygon(0 36%,60% 36%,60% 6%,100% 50%,60% 94%,60% 64%,0 64%)}
+  .shp[data-sh=line]{block-size:3px;border-radius:2px}
 
-  .swatches{display:grid;grid-template-columns:repeat(6,24px);gap:6px}
-  .swatch{inline-size:24px;block-size:24px;border-radius:var(--radius);background:var(--c);
-    box-shadow:inset 0 0 0 1px rgba(255,255,255,.28)}
-  .swatch:hover{box-shadow:inset 0 0 0 1px rgba(255,255,255,.55)}
-  .swatch.is-sel{box-shadow:0 0 0 2px var(--accent),inset 0 0 0 1px rgba(0,0,0,.45)}
-  .swatch:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
+  /* ---------- transient surfaces (menus / popovers) ---------- */
+  .anchor{position:relative;display:inline-flex;flex:none}   /* popover anchor points */
+  .surface{
+    position:absolute;
+    z-index:60;
+    background:var(--bg-2);
+    border:1px solid var(--border);
+    border-radius:6px;
+    box-shadow:var(--menu-shadow);
+    opacity:0;
+    transform:translateY(-4px) scale(.98);
+    transform-origin:top;
+    pointer-events:none;
+    transition:opacity .14s var(--ease),transform .14s var(--ease);
+    color:var(--fg);
+  }
+  .surface.open{
+    opacity:1;
+    transform:none;
+    pointer-events:auto;
+  }
+  @media (prefers-reduced-motion:reduce){
+    .surface,.shp,.swatch::before{transition:none}
+  }
 
-  .pop-divider{block-size:1px;background:var(--border);margin-block:10px}
+  /* shape dropdown — compact grid, anchored to the split button */
+  .shape-menu{
+    inset-block-start:calc(100% + 6px);
+    inset-inline-start:0;
+    padding:6px;
+    inline-size:max-content;
+  }
+  .shape-grid{
+    display:grid;
+    grid-template-columns:repeat(4,46px);
+    gap:2px;
+  }
+  .shape-cell{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:flex-end;
+    gap:5px;
+    padding-block:6px 4px;
+    padding-inline:0;
+    border:0;
+    border-radius:4px;
+    background:transparent;
+    color:var(--fg-dim);
+    cursor:pointer;
+    block-size:52px;
+  }
+  .shape-cell:hover{background:var(--bg-3);color:var(--fg)}
+  .shape-cell:hover .shp{transform:scale(1.12)}
+  .shape-cell[aria-checked=true]{
+    outline:1px solid var(--accent);
+    outline-offset:-1px;
+    color:var(--fg);
+    background:var(--bg-3);
+  }
+  .shape-cell .shp{--shp:20px}
+  .shape-cell .nm{font-size:10px;line-height:1;white-space:nowrap}
 
-  .custom-row{display:flex;align-items:center;gap:8px;padding:4px 6px;margin-inline:-6px;
-    border-radius:var(--radius);cursor:pointer}
-  .custom-row:hover{background:var(--chrome-2)}
-  .custom-swatch{position:relative;inline-size:24px;block-size:24px;flex:none;border-radius:var(--radius);
-    overflow:hidden;background:var(--pen);box-shadow:inset 0 0 0 1px var(--border-strong)}
-  .custom-swatch input{appearance:none;-webkit-appearance:none;position:absolute;inset:0;
-    inline-size:100%;block-size:100%;border:0;padding:0;margin:0;background:none;cursor:pointer}
-  .custom-swatch input::-webkit-color-swatch-wrapper{padding:0}
-  .custom-swatch input::-webkit-color-swatch{border:0;border-radius:0}
-
-  .recent-head{font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--fg-dim);margin-block:0 6px}
-  .recent-row{display:flex;flex-wrap:wrap;gap:6px}
-
-  /* anchor notch; --notch-x is computed by JS in physical px from the popover's left edge */
-  .notch{position:absolute;inline-size:10px;block-size:10px;left:var(--notch-x,50%);
-    background:var(--chrome);transform:rotate(45deg)}
-  #colorPopover[data-side="down"] .notch{inset-block-start:-6px;
-    border-inline-start:1px solid var(--border-strong);border-block-start:1px solid var(--border-strong)}
-  #colorPopover[data-side="up"] .notch{inset-block-end:-6px;
-    border-inline-end:1px solid var(--border-strong);border-block-end:1px solid var(--border-strong)}
+  /* color popover — THE single palette control, anchored to the color button */
+  .color-pop{
+    inset-block-start:calc(100% + 6px);
+    inset-inline-end:0;
+    inline-size:250px;
+    padding:10px;
+  }
+  .pop-head{
+    display:flex;
+    align-items:baseline;
+    justify-content:space-between;
+    gap:8px;
+    margin-block-end:8px;
+  }
+  .pop-title{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--fg)}
+  .pop-hex{
+    font-family:Consolas,"Cascadia Mono",monospace;
+    font-size:11px;
+    color:var(--accent);
+    text-transform:uppercase;
+    direction:ltr;                      /* keep #RRGGBB order in RTL contexts */
+    unicode-bidi:isolate;
+  }
+  .swatch-grid{
+    display:grid;
+    grid-template-columns:repeat(6,1fr);
+    gap:4px;
+    margin-block-end:10px;
+  }
+  .swatch{
+    position:relative;
+    inline-size:100%;
+    block-size:30px;
+    border:0;
+    border-radius:5px;
+    background:transparent;
+    cursor:pointer;
+    display:grid;
+    place-items:center;
+  }
+  .swatch::before{                      /* the actual chip */
+    content:"";
+    inline-size:20px;
+    block-size:20px;
+    border-radius:4px;
+    background:var(--chip);
+    box-shadow:inset 0 0 0 1px rgb(255 255 255 / .16), 0 1px 2px rgb(0 0 0 / .4);
+    transition:transform .12s var(--ease);
+  }
+  .swatch:hover::before{transform:scale(1.18)}
+  .swatch[aria-pressed=true]::after{
+    content:"";
+    position:absolute;
+    inset-inline:6px;
+    inset-block-end:1px;
+    block-size:2px;
+    border-radius:1px;
+    background:var(--accent);
+  }
+  .pop-row{
+    display:flex;
+    align-items:center;
+    gap:8px;
+    margin-block-end:10px;
+  }
+  .pop-row:last-child{margin-block-end:0}
+  .pop-label{
+    font-size:11px;
+    color:var(--fg-dim);
+    flex:none;
+    inline-size:44px;
+  }
+  #color-native{
+    inline-size:32px;
+    block-size:26px;
+    padding:0;
+    border:1px solid var(--border);
+    border-radius:4px;
+    background:var(--bg-1);
+    cursor:pointer;
+  }
+  #color-native::-webkit-color-swatch-wrapper{padding:2px}
+  #color-native::-webkit-color-swatch{border:0;border-radius:2px}
+  .recents{
+    display:grid;
+    grid-template-columns:repeat(6,24px);
+    gap:4px;
+    min-block-size:24px;
+  }
+  .recent-slot{
+    inline-size:24px;
+    block-size:24px;
+    border-radius:4px;
+    border:1px dashed var(--border);
+    background:transparent;
+    padding:0;
+    cursor:pointer;
+  }
+  .recent-slot.filled{
+    border:0;
+    background:var(--chip);
+    box-shadow:inset 0 0 0 1px rgb(255 255 255 / .16);
+  }
+  .recent-slot.filled:hover{transform:scale(1.12)}
+  .recent-slot:disabled{cursor:default}
 
   #error-overlay { display: none; position: fixed; inset: 0; z-index: 100; background: #1e1e1e; color: #f44747; justify-content: center; align-items: center; flex-direction: column; gap: 12px; font-family: sans-serif; }
   #error-overlay.show { display: flex; }
-  canvas { display: block; }
 </style>
 <script nonce="${nonce}" src="${fabricUri}"></script>
 </head><body>
@@ -1327,66 +1547,80 @@ export class VisualVibePanels {
   <h2>${vscode.l10n.t('⚠️ Cannot load Fabric.js')}</h2>
   <p>${vscode.l10n.t('The bundled Fabric.js file could not be loaded. Reinstall the VibeZoo extension.')}</p>
 </div>
-<div id="toolbar">
-  <div class="cluster" role="toolbar" aria-label="${vscode.l10n.t('🎨 VibeZoo Whiteboard')}">
-    <div class="tool is-active" data-tool="draw">
-      <button class="tool-main" id="btnDraw" aria-pressed="true" title="${vscode.l10n.t('✏️ Draw')}">
-        <span class="glyph" aria-hidden="true">✏️</span><span class="label">${vscode.l10n.t('✏️ Draw')}</span><span class="chip" aria-hidden="true"></span>
-      </button>
-      <button class="tool-caret" data-for="draw" title="${vscode.l10n.t('Draw color')}" aria-label="${vscode.l10n.t('Draw color')}" aria-haspopup="dialog" aria-expanded="false">
-        <span class="caret-tri" aria-hidden="true"></span>
-      </button>
-    </div>
-    <div class="tool" data-tool="rect">
-      <button class="tool-main" id="btnRect" aria-pressed="false" title="${vscode.l10n.t('⬜ Rectangle')}">
-        <span class="glyph" aria-hidden="true">⬜</span><span class="label">${vscode.l10n.t('⬜ Rectangle')}</span><span class="chip" aria-hidden="true"></span>
-      </button>
-      <button class="tool-caret" data-for="rect" title="${vscode.l10n.t('Rectangle color')}" aria-label="${vscode.l10n.t('Rectangle color')}" aria-haspopup="dialog" aria-expanded="false">
-        <span class="caret-tri" aria-hidden="true"></span>
-      </button>
-    </div>
-    <div class="tool" data-tool="text">
-      <button class="tool-main" id="btnText" aria-pressed="false" title="${vscode.l10n.t('📝 Text')}">
-        <span class="glyph" aria-hidden="true">📝</span><span class="label">${vscode.l10n.t('📝 Text')}</span><span class="chip" aria-hidden="true"></span>
-      </button>
-      <button class="tool-caret" data-for="text" title="${vscode.l10n.t('Text color')}" aria-label="${vscode.l10n.t('Text color')}" aria-haspopup="dialog" aria-expanded="false">
-        <span class="caret-tri" aria-hidden="true"></span>
-      </button>
-    </div>
-    <div class="tool" data-tool="select">
-      <button class="tool-main" id="btnSelect" aria-pressed="false" title="${vscode.l10n.t('🖱️ Select')}">
-        <span class="glyph" aria-hidden="true">🖱️</span><span class="label">${vscode.l10n.t('🖱️ Select')}</span>
-      </button>
+<header class="toolbar" id="toolbar" role="toolbar" aria-label="${escapeHtml(vscode.l10n.t('🎨 VibeZoo Whiteboard'))}">
+
+  <div class="split" id="shape-split">
+    <button class="tb-btn" id="shape-main" aria-pressed="true" title="${escapeHtml(shapeLabels.rect)}" aria-label="${escapeHtml(shapeLabels.rect)}">
+      <span class="shp" id="shape-icon" data-sh="rect" aria-hidden="true"></span>
+      <span id="shape-name">${escapeHtml(shapeLabels.rect)}</span>
+    </button>
+    <button class="tb-btn caret" id="shape-caret" aria-haspopup="menu" aria-expanded="false"
+            aria-label="${escapeHtml(vscode.l10n.t('Choose shape'))}" title="${escapeHtml(vscode.l10n.t('Choose shape'))}">
+      <span class="caret-glyph" aria-hidden="true">▾</span>
+    </button>
+    <!-- shape family dropdown (anchored to the split button) -->
+    <div class="surface shape-menu" id="shape-menu" role="menu" aria-label="${escapeHtml(vscode.l10n.t('Shapes'))}">
+      <div class="shape-grid" id="shape-grid" role="group"></div>
     </div>
   </div>
-  <div class="spacer"></div>
-  <div class="cluster">
-    <button class="act" id="btnCapture" title="${vscode.l10n.t('📸 Capture')}">📸<span class="label">${vscode.l10n.t('📸 Capture')}</span></button>
-    <button class="act" id="btnImage" title="${vscode.l10n.t('📷 Image')}">📷<span class="label">${vscode.l10n.t('📷 Image')}</span></button>
-    <span class="vsep" aria-hidden="true"></span>
-    <button class="act danger" id="btnDelete" title="${vscode.l10n.t('🗑️ Delete Selected')}">🗑️<span class="label">${vscode.l10n.t('🗑️ Delete Selected')}</span></button>
-    <button class="act danger" id="btnClear" title="${vscode.l10n.t('🧹 Clear All')}">🧹<span class="label">${vscode.l10n.t('🧹 Clear All')}</span></button>
-  </div>
+
+  <button class="tb-btn" id="btn-draw" aria-pressed="false" title="${escapeHtml(vscode.l10n.t('✏️ Draw'))}">
+    <span>${escapeHtml(vscode.l10n.t('✏️ Draw'))}</span>
+  </button>
+
+  <button class="tb-btn" id="btn-text" aria-pressed="false" title="${escapeHtml(vscode.l10n.t('📝 Text'))}">
+    <span>${escapeHtml(vscode.l10n.t('📝 Text'))}</span>
+  </button>
+
+  <div class="tb-spacer"></div>
+
+  <span class="anchor">
+    <!-- THE one shared color control: live swatch well + label + caret -->
+    <button class="tb-btn" id="btn-color" aria-haspopup="dialog" aria-expanded="false" title="${escapeHtml(vscode.l10n.t('Stroke color'))}">
+      <span class="shp" id="color-well" data-sh="ellipse"
+            style="inline-size:14px;block-size:14px;border-radius:50%;box-shadow:inset 0 0 0 1px rgb(255 255 255 / .25),0 1px 2px rgb(0 0 0 / .5)"
+            aria-hidden="true"></span>
+      <span>${escapeHtml(vscode.l10n.t('Stroke color'))}</span>
+      <span class="caret-glyph" aria-hidden="true">▾</span>
+    </button>
+    <!-- THE single color popover (anchored to its control) -->
+    <div class="surface color-pop" id="color-pop" role="dialog" aria-label="${escapeHtml(vscode.l10n.t('Stroke color'))}">
+      <div class="pop-head">
+        <span class="pop-title" id="pop-title">${escapeHtml(vscode.l10n.t('Stroke color'))}</span>
+        <span class="pop-hex" id="color-hex"></span>
+      </div>
+      <div class="swatch-grid" id="preset-grid" role="group" aria-label="${escapeHtml(vscode.l10n.t('Stroke color'))}"></div>
+      <div class="pop-row">
+        <label class="pop-label" id="custom-label" for="color-native">${escapeHtml(vscode.l10n.t('Custom color…'))}</label>
+        <input type="color" id="color-native" value="#3794ff" aria-label="${escapeHtml(vscode.l10n.t('Custom color…'))}">
+      </div>
+      <div class="pop-row">
+        <span class="pop-label" id="recent-label">${escapeHtml(vscode.l10n.t('Recent'))}</span>
+        <div class="recents" id="recent-row" aria-label="${escapeHtml(vscode.l10n.t('Recent'))}"></div>
+      </div>
+    </div>
+  </span>
+
+  <button class="tb-btn" id="btn-capture" title="${escapeHtml(vscode.l10n.t('📸 Capture'))}">
+    <span>${escapeHtml(vscode.l10n.t('📸 Capture'))}</span>
+  </button>
+
+  <button class="tb-btn" id="btn-image" title="${escapeHtml(vscode.l10n.t('📷 Image'))}">
+    <span>${escapeHtml(vscode.l10n.t('📷 Image'))}</span>
+  </button>
+
+  <div class="tb-sep" role="separator" aria-orientation="vertical"></div>
+
+  <button class="tb-btn danger" id="btn-delete" disabled title="${escapeHtml(vscode.l10n.t('🗑️ Delete Selected'))}">
+    <span>${escapeHtml(vscode.l10n.t('🗑️ Delete Selected'))}</span>
+  </button>
+
+  <button class="tb-btn danger" id="btn-clear" title="${escapeHtml(vscode.l10n.t('🧹 Clear All'))}">
+    <span>${escapeHtml(vscode.l10n.t('🧹 Clear All'))}</span>
+  </button>
+
   <input type="file" id="imgInput" accept="image/*" style="display:none">
-</div>
-<div id="colorPopover" data-side="down" role="dialog" aria-label="${vscode.l10n.t('Draw color')}" hidden>
-  <div class="pop-head">
-    <span class="pop-title" id="popTitle">${vscode.l10n.t('Draw color')}</span>
-    <button class="pop-close" id="popClose" aria-label="${vscode.l10n.t('Close color picker')}" title="${vscode.l10n.t('Close color picker')}">×</button>
-  </div>
-  <div class="swatches" id="presetGrid"></div>
-  <div class="pop-divider" aria-hidden="true"></div>
-  <label class="custom-row" for="penColor">
-    <span class="custom-swatch" aria-hidden="true"><input type="color" id="penColor" value="#ffffff"></span>
-    <span>${vscode.l10n.t('Custom color…')}</span>
-  </label>
-  <div class="pop-divider" id="recentDivider" aria-hidden="true" hidden></div>
-  <div id="recentBlock" hidden>
-    <div class="recent-head">${vscode.l10n.t('Recent')}</div>
-    <div class="recent-row" id="recentRow"></div>
-  </div>
-  <span class="notch" aria-hidden="true"></span>
-</div>
+</header>
 <canvas id="c"></canvas>
 <script nonce="${nonce}">
   // acquireVsCodeApi는 최초 1회만 호출. ready는 스크립트 최상단에서 보낸다:
@@ -1459,105 +1693,257 @@ export class VisualVibePanels {
 
   function initWhiteboard() {
     var canvas = new fabric.Canvas('c', {
-      isDrawingMode: true,
+      isDrawingMode: false,
       selection: true,
       width: window.innerWidth,
       height: window.innerHeight,
       backgroundColor: '#1e1e1e'
     });
     canvas.freeDrawingBrush.width = 3;
+    canvas.freeDrawingBrush.color = '#3794ff';
 
-    // ── 펜 색상 상태 + 색상 팝오버 (툴 캐럿에서 열림) ──
-    var penColor = '#ffffff';
-    var recentColors = [];
-    var popOpenFor = null;
-    var savedColor = null;
-    var lastCaret = null;
-    var PRESETS = ${JSON.stringify(presets)};
-    var TOOL_COLOR_TITLES = ${JSON.stringify(toolColorTitles)};
+    // ── v2 toolbar state: ONE shared stroke color, ONE shape family, always-on selection ──
+    var SHAPES = ['rect', 'ellipse', 'triangle', 'pentagon', 'hexagon', 'arrow', 'line'];
+    var SHAPE_LABEL = ${jsonForScript(shapeLabels)};
+    var PRESETS = ${jsonForScript(swatches)};
+    var MAX_RECENTS = 6;
+    var TEXT_PLACEHOLDER = ${JSON.stringify(vscode.l10n.t('Enter text'))};
+    var VZ_CUSTOM_PROPS = ['vzKind'];
+    var MAX_HISTORY = 50;
+    var state = { tool: 'shape', currentShape: 'rect', strokeColor: PRESETS[8], recents: [] };
+    var baselineColor = null;
+    var swallowFocus = false;
+    var shapeDrag = null;
+    var previewObj = null;
+    var quietDepth = 0;
+    var restoring = false;
+    var undoStack = [];
+    var redoStack = [];
 
-    function setPenColor(c) {
-      penColor = c;
-      canvas.freeDrawingBrush.color = c;
-      document.documentElement.style.setProperty('--pen', c);
-      var input = document.getElementById('penColor');
-      if (input && input.value !== c) input.value = c;
-      document.querySelectorAll('#colorPopover .swatch').forEach(function (b) {
-        var sel = b.getAttribute('data-color') === c;
-        b.classList.toggle('is-sel', sel);
-        b.setAttribute('aria-pressed', String(sel));
+    // ── dom refs ──
+    var root = document.documentElement;
+    var shapeMain = document.getElementById('shape-main');
+    var shapeCaret = document.getElementById('shape-caret');
+    var shapeMenu = document.getElementById('shape-menu');
+    var shapeGrid = document.getElementById('shape-grid');
+    var shapeIcon = document.getElementById('shape-icon');
+    var shapeName = document.getElementById('shape-name');
+    var btnDraw = document.getElementById('btn-draw');
+    var btnText = document.getElementById('btn-text');
+    var btnColor = document.getElementById('btn-color');
+    var colorPop = document.getElementById('color-pop');
+    var colorWell = document.getElementById('color-well');
+    var colorHex = document.getElementById('color-hex');
+    var presetGrid = document.getElementById('preset-grid');
+    var nativeIn = document.getElementById('color-native');
+    var recentRow = document.getElementById('recent-row');
+    var btnCapture = document.getElementById('btn-capture');
+    var btnImage = document.getElementById('btn-image');
+    var btnDelete = document.getElementById('btn-delete');
+    var btnClear = document.getElementById('btn-clear');
+
+    function normalizeHex(c) {
+      return String(c || '').trim().toLowerCase();
+    }
+
+    /* ================= color: ONE shared control ================= */
+    function applyColor(c) {                    // live/preview: mutates shared color immediately
+      state.strokeColor = c;
+      root.style.setProperty('--stroke', c);
+      colorWell.style.background = c;
+      colorHex.textContent = c.toUpperCase();
+      if (canvas.freeDrawingBrush) canvas.freeDrawingBrush.color = c;
+      presetGrid.querySelectorAll('.swatch').forEach(function (s) {
+        s.setAttribute('aria-pressed', s.getAttribute('data-c') === c ? 'true' : 'false');
       });
     }
-    function isPresetColor(h) { return PRESETS.some(function (p) { return p.c === h; }); }
-    function renderRecents() {
-      var row = document.getElementById('recentRow');
-      row.textContent = '';
-      recentColors.forEach(function (h) { row.appendChild(buildSwatch(h, h)); });
-      var empty = recentColors.length === 0;
-      document.getElementById('recentBlock').hidden = empty;
-      document.getElementById('recentDivider').hidden = empty;
-    }
-    function pushRecent(h) {
-      if (isPresetColor(h)) return;
-      recentColors = [h].concat(recentColors.filter(function (x) { return x !== h; })).slice(0, 8);
+    function commitColor(c) {                   // click/change: persist + recents
+      c = normalizeHex(c);
+      applyColor(c);
+      baselineColor = c;
+      state.recents = [c].concat(state.recents.filter(function (r) { return r !== c; })).slice(0, MAX_RECENTS);
       renderRecents();
     }
-    function commitColor(h) { h = h.toLowerCase(); setPenColor(h); pushRecent(h); }
-    function buildSwatch(color, name) {
+    function revertColor() {                    // Esc / outside-pointerdown / blur
+      if (baselineColor) applyColor(baselineColor);
+    }
+
+    function openPop() {
+      if (shapeMenu.classList.contains('open')) closeShapeMenu();
+      baselineColor = state.strokeColor;
+      nativeIn.value = state.strokeColor;
+      colorPop.classList.add('open');
+      btnColor.setAttribute('aria-expanded', 'true');
+      var match = null;
+      presetGrid.querySelectorAll('.swatch').forEach(function (s) {
+        if (!match && s.getAttribute('data-c') === state.strokeColor) match = s;
+      });
+      swallowFocus = true;
+      (match || presetGrid.querySelector('.swatch') || btnColor).focus();
+      swallowFocus = false;
+    }
+    function closePop(focusButton) {
+      colorPop.classList.remove('open');
+      btnColor.setAttribute('aria-expanded', 'false');
+      if (focusButton) btnColor.focus();
+    }
+
+    /* presets */
+    function buildSwatch(c) {
       var b = document.createElement('button');
       b.className = 'swatch';
-      b.setAttribute('data-color', color);
-      b.style.setProperty('--c', color);
-      b.title = name;
-      b.setAttribute('aria-label', name);
+      b.setAttribute('data-c', c);
+      b.style.setProperty('--chip', c);
       b.setAttribute('aria-pressed', 'false');
-      b.addEventListener('click', function () { commitColor(color); closePopover(true); });
-      b.addEventListener('pointerenter', function () { if (popOpenFor) setPenColor(color); });
-      b.addEventListener('focusin', function () { if (popOpenFor) setPenColor(color); });
+      b.setAttribute('aria-label', c);
+      b.addEventListener('pointerenter', function () { applyColor(c); });   // hover preview
+      b.addEventListener('pointerleave', revertColor);                     // leave chip -> back to baseline
+      b.addEventListener('focus', function () { if (!swallowFocus) applyColor(c); });
+      b.addEventListener('blur', revertColor);
+      b.addEventListener('click', function () { commitColor(c); });         // click commits
       return b;
     }
-    function buildPresetGrid() {
-      var grid = document.getElementById('presetGrid');
-      PRESETS.forEach(function (p) { grid.appendChild(buildSwatch(p.c, p.n)); });
+    PRESETS.forEach(function (c) { presetGrid.appendChild(buildSwatch(c)); });
+
+    /* recents (fill on commit) */
+    function buildRecentSlot(c) {
+      var s = document.createElement('button');
+      s.className = 'recent-slot';
+      if (c) {
+        s.classList.add('filled');
+        s.style.setProperty('--chip', c);
+        s.setAttribute('data-c', c);
+        s.setAttribute('aria-label', c);
+        s.addEventListener('pointerenter', function () { applyColor(c); });
+        s.addEventListener('pointerleave', revertColor);
+        s.addEventListener('blur', revertColor);
+        s.addEventListener('click', function () { commitColor(c); });
+      } else {
+        s.disabled = true;
+        s.setAttribute('aria-hidden', 'true');
+        s.tabIndex = -1;
+      }
+      return s;
     }
-    function positionPopover(caret) {
-      var pop = document.getElementById('colorPopover');
-      var r = caret.getBoundingClientRect();
-      pop.style.left = '0px'; pop.style.top = '0px';
-      var pw = pop.offsetWidth, ph = pop.offsetHeight, gap = 8;
-      var side = 'down', top = r.bottom + gap;
-      if (window.innerHeight - r.bottom < ph + gap + 8 && r.top > ph + gap + 8) { side = 'up'; top = r.top - ph - gap; }
-      var left = r.left + r.width / 2 - pw / 2;
-      left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
-      var notchX = Math.max(14, Math.min(r.left + r.width / 2 - left, pw - 14));
-      pop.setAttribute('data-side', side);
-      pop.style.left = Math.round(left) + 'px';
-      pop.style.top = Math.round(top) + 'px';
-      pop.style.setProperty('--notch-x', Math.round(notchX) + 'px');
+    function renderRecents() {
+      recentRow.textContent = '';
+      for (var i = 0; i < MAX_RECENTS; i++) recentRow.appendChild(buildRecentSlot(state.recents[i]));
     }
-    function openPopover(tool, caret) {
-      var pop = document.getElementById('colorPopover');
-      savedColor = penColor;
-      popOpenFor = tool;
-      lastCaret = caret || null;
-      document.getElementById('popTitle').textContent = TOOL_COLOR_TITLES[tool] || TOOL_COLOR_TITLES.draw;
-      document.querySelectorAll('.tool-caret').forEach(function (c) {
-        c.setAttribute('aria-expanded', String(c.getAttribute('data-for') === tool));
+
+    /* native picker: live preview on input, commit on change */
+    nativeIn.addEventListener('input', function () { applyColor(normalizeHex(nativeIn.value)); });
+    nativeIn.addEventListener('change', function () { commitColor(nativeIn.value); });
+
+    /* popover toggling */
+    btnColor.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (colorPop.classList.contains('open')) { revertColor(); closePop(true); } else { openPop(); }
+    });
+
+    /* outside pointer-down -> revert + close */
+    document.addEventListener('pointerdown', function (e) {
+      var t = e.target;
+      if (colorPop.classList.contains('open') && !colorPop.contains(t) && !btnColor.contains(t)) {
+        revertColor();
+        closePop(false);
+      }
+      if (shapeMenu.classList.contains('open') && !shapeMenu.contains(t) && !shapeCaret.contains(t) && !shapeMain.contains(t)) {
+        closeShapeMenu();
+      }
+    });
+
+    /* ================= shape split-button ================= */
+    SHAPES.forEach(function (kind) {
+      var b = document.createElement('button');
+      b.className = 'shape-cell';
+      b.setAttribute('data-sh', kind);
+      b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('aria-checked', kind === state.currentShape ? 'true' : 'false');
+      b.setAttribute('aria-label', SHAPE_LABEL[kind]);
+      var g = document.createElement('span');
+      g.className = 'shp';
+      g.setAttribute('data-sh', kind);
+      g.setAttribute('aria-hidden', 'true');
+      var n = document.createElement('span');
+      n.className = 'nm';
+      n.textContent = SHAPE_LABEL[kind];
+      b.appendChild(g);
+      b.appendChild(n);
+      b.addEventListener('click', function () {
+        setCurrentShape(kind);
+        setTool('shape');
       });
-      pop.hidden = false;
-      positionPopover(caret || document.querySelector('.tool-caret[data-for="' + tool + '"]'));
-      pop.classList.remove('anim-in'); void pop.offsetWidth; pop.classList.add('anim-in');
-      var sel = pop.querySelector('.swatch.is-sel') || pop.querySelector('.swatch');
-      if (sel) sel.focus();
+      shapeGrid.appendChild(b);
+    });
+
+    function applyShapeUI(kind) {
+      shapeIcon.setAttribute('data-sh', kind);
+      shapeName.textContent = SHAPE_LABEL[kind];
+      shapeMain.setAttribute('aria-label', SHAPE_LABEL[kind]);
+      shapeMain.title = SHAPE_LABEL[kind];
+      shapeGrid.querySelectorAll('.shape-cell').forEach(function (c) {
+        c.setAttribute('aria-checked', c.getAttribute('data-sh') === kind ? 'true' : 'false');
+      });
     }
-    function closePopover(commit) {
-      var pop = document.getElementById('colorPopover');
-      if (!popOpenFor) return;
-      if (!commit && savedColor) setPenColor(savedColor);
-      popOpenFor = null;
-      pop.hidden = true;
-      document.querySelectorAll('.tool-caret').forEach(function (c) { c.setAttribute('aria-expanded', 'false'); });
+    function setCurrentShape(kind) {
+      state.currentShape = kind;
+      applyShapeUI(kind);
+      closeShapeMenu();
+      shapeCaret.focus();
     }
+    function openShapeMenu() {
+      if (colorPop.classList.contains('open')) {
+        revertColor();
+        closePop(false);
+      }
+      shapeMenu.classList.add('open');
+      shapeCaret.setAttribute('aria-expanded', 'true');
+      var cur = shapeGrid.querySelector('[data-sh="' + state.currentShape + '"]');
+      if (cur) cur.focus();
+    }
+    function closeShapeMenu() {
+      shapeMenu.classList.remove('open');
+      shapeCaret.setAttribute('aria-expanded', 'false');
+    }
+    shapeCaret.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (shapeMenu.classList.contains('open')) closeShapeMenu(); else openShapeMenu();
+    });
+    shapeMain.addEventListener('click', function () { closeShapeMenu(); setTool('shape'); });
+
+    /* ================= tools ================= */
+    function setTool(t) {
+      state.tool = t;
+      canvas.isDrawingMode = t === 'draw';
+      var cursor = t === 'text' ? 'text' : (t === 'shape' ? 'crosshair' : 'default');
+      canvas.defaultCursor = cursor;
+      if (canvas.setCursor) canvas.setCursor(cursor);
+      if (canvas.freeDrawingBrush) canvas.freeDrawingBrush.color = state.strokeColor;
+      shapeMain.classList.toggle('active', t === 'shape');
+      shapeMain.setAttribute('aria-pressed', String(t === 'shape'));
+      btnDraw.classList.toggle('active', t === 'draw');
+      btnDraw.setAttribute('aria-pressed', String(t === 'draw'));
+      btnText.classList.toggle('active', t === 'text');
+      btnText.setAttribute('aria-pressed', String(t === 'text'));
+    }
+    btnDraw.addEventListener('click', function () { setTool('draw'); });
+    btnText.addEventListener('click', function () { setTool('text'); });
+
+    /* arrow-key grid navigation for both transient surfaces */
+    function wireGridNav(container, cols) {
+      container.addEventListener('keydown', function (e) {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+        var items = Array.prototype.slice.call(container.querySelectorAll('button:not(:disabled)'));
+        var i = items.indexOf(document.activeElement);
+        if (i < 0) return;
+        e.preventDefault();
+        var delta = e.key === 'ArrowRight' ? 1 : (e.key === 'ArrowLeft' ? -1 : (e.key === 'ArrowDown' ? cols : -cols));
+        var next = Math.max(0, Math.min(items.length - 1, i + delta));
+        items[next].focus();
+      });
+    }
+    wireGridNav(shapeGrid, 4);
+    wireGridNav(presetGrid, 6);
 
     // ── 디바운스 유틸 ──
     function debounce(fn, delay) {
@@ -1643,6 +2029,18 @@ export class VisualVibePanels {
     canvas.on('object:added', notifyCanvasChange);
     canvas.on('object:modified', notifyCanvasChange);
     canvas.on('object:removed', notifyCanvasChange);
+
+    // Transient changes (drag preview, history restore, bulk delete) never reach the raster feed or the undo stack.
+    function quiet(fn) {
+      suppressRasterDepth++;
+      quietDepth++;
+      try {
+        fn();
+      } finally {
+        suppressRasterDepth--;
+        quietDepth--;
+      }
+    }
 
     // ── 공통 이미지 추가 함수 (data: 래스터 URL만 허용 — 외부 https URL/SVG는 SSRF/XSS 경로) ──
     function addImageToCanvas(url, silent) {
@@ -1855,57 +2253,364 @@ export class VisualVibePanels {
       }
     });
 
-    // ── 모드 설정 ──
-    function setMode(mode) {
-      switch (mode) {
-        case 'draw': canvas.isDrawingMode = true; break;
-        case 'rect': canvas.isDrawingMode = false; addRect(); break;
-        case 'text': canvas.isDrawingMode = false; addText(); break;
-        case 'select': canvas.isDrawingMode = false; canvas.selection = true; break;
+    /* ================= undo / redo (snapshot stack, capped at MAX_HISTORY) ================= */
+    function snapshotJson() {
+      return JSON.stringify(canvas.toJSON(VZ_CUSTOM_PROPS));
+    }
+    function pushHistory() {
+      if (restoring || quietDepth > 0) return;
+      try {
+        var json = snapshotJson();
+        var n = undoStack.length;
+        if (n && undoStack[n - 1] === json) return;
+        undoStack.push(json);
+        if (undoStack.length > MAX_HISTORY) undoStack.shift();
+        redoStack.length = 0;
+      } catch (err) { /* snapshot failures never break drawing */ }
+    }
+    function restoreSnapshot(json) {
+      if (!json) return;
+      var parsed;
+      try { parsed = JSON.parse(json); } catch (err) { return; }
+      restoring = true;
+      suppressRasterDepth++;
+      var done = false;
+      var finish = function () {
+        if (done) return;
+        done = true;
+        restoring = false;
+        if (suppressRasterDepth > 0) suppressRasterDepth--;
+        if (!canvas.backgroundColor) canvas.backgroundColor = '#1e1e1e';
+        canvas.requestRenderAll();
+        syncDelete();
+        notifyCanvasChange();
+      };
+      canvas.discardActiveObject();
+      canvas.loadFromJSON(parsed, finish);
+      setTimeout(finish, 1500);
+    }
+    function isEditingTextbox() {
+      var activeObj = canvas.getActiveObject();
+      return !!(activeObj && activeObj instanceof fabric.Textbox && activeObj.isEditing);
+    }
+    function exitTextEditing() {
+      var activeObj = canvas.getActiveObject();
+      if (activeObj && activeObj instanceof fabric.Textbox && activeObj.isEditing && activeObj.exitEditing) {
+        activeObj.exitEditing();
       }
     }
+    function undo() {
+      if (isEditingTextbox()) return;
+      if (undoStack.length <= 1) return;
+      redoStack.push(undoStack.pop());
+      restoreSnapshot(undoStack[undoStack.length - 1]);
+      notifyCanvasChange();
+    }
+    function redo() {
+      if (isEditingTextbox()) return;
+      if (!redoStack.length) return;
+      undoStack.push(redoStack.pop());
+      restoreSnapshot(undoStack[undoStack.length - 1]);
+      notifyCanvasChange();
+    }
+    canvas.on('object:added', pushHistory);
+    canvas.on('object:removed', pushHistory);
+    canvas.on('object:modified', pushHistory);
+    canvas.on('path:created', function () { pushHistory(); notifyCanvasChange(); });
 
-    // ── 툴 활성화 (버튼 표시 + 캔버스 모드) ──
-    function activateTool(tool) {
-      setMode(tool);
-      document.querySelectorAll('#toolbar .tool').forEach(function (t) {
-        var active = t.getAttribute('data-tool') === tool;
-        t.classList.toggle('is-active', active);
-        var mainBtn = t.querySelector('.tool-main');
-        if (mainBtn) mainBtn.setAttribute('aria-pressed', String(active));
+    /* ================= shape family geometry (fabric objects) ================= */
+    function pointerOf(opt) {
+      if (opt && opt.absolutePointer) return { x: opt.absolutePointer.x, y: opt.absolutePointer.y };
+      var ptr = canvas.getPointer(opt.e);
+      return { x: ptr.x, y: ptr.y };
+    }
+
+    function dragGeometry(g) {
+      var x0 = g.x, y0 = g.y, x1 = g.curX, y1 = g.curY;
+      var kind = state.currentShape;
+      if (kind === 'line' || kind === 'arrow') {
+        if (g.shift) {
+          var ddx = x1 - x0, ddy = y1 - y0;
+          var len = Math.sqrt(ddx * ddx + ddy * ddy);
+          var angle = Math.round(Math.atan2(ddy, ddx) / (Math.PI / 4)) * (Math.PI / 4);
+          x1 = x0 + Math.cos(angle) * len;
+          y1 = y0 + Math.sin(angle) * len;
+        }
+        return { x1: x0, y1: y0, x2: x1, y2: y1 };
+      }
+      var dx = x1 - x0, dy = y1 - y0;
+      var w = Math.abs(dx), h = Math.abs(dy);
+      if (g.shift) { w = Math.max(w, h); h = w; }
+      return {
+        left: dx < 0 ? x0 - w : x0,
+        top: dy < 0 ? y0 - h : y0,
+        width: Math.max(w, 1),
+        height: Math.max(h, 1)
+      };
+    }
+    function defaultGeometry(g) {
+      var x = g.x, y = g.y, kind = state.currentShape;
+      if (kind === 'line' || kind === 'arrow') return { x1: x, y1: y, x2: x + 200, y2: y };
+      if (kind === 'rect' || kind === 'ellipse') return { left: x - 100, top: y - 75, width: 200, height: 150 };
+      return { left: x - 80, top: y - 80, width: 160, height: 160 };
+    }
+
+    // Regular n-gon (first vertex at offsetDeg) stretched to fill the drag box.
+    function polygonPoints(n, offsetDeg, left, top, w, h) {
+      var raw = [], minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (var i = 0; i < n; i++) {
+        var a = (offsetDeg + i * 360 / n) * Math.PI / 180;
+        var vx = Math.cos(a), vy = Math.sin(a);
+        raw.push({ x: vx, y: vy });
+        if (vx < minX) minX = vx;
+        if (vx > maxX) maxX = vx;
+        if (vy < minY) minY = vy;
+        if (vy > maxY) maxY = vy;
+      }
+      var rw = (maxX - minX) || 1, rh = (maxY - minY) || 1;
+      return raw.map(function (v) {
+        return new fabric.Point(left + (v.x - minX) / rw * w, top + (v.y - minY) / rh * h);
       });
     }
 
-    function addRect() {
-      canvas.add(new fabric.Rect({ left: 100, top: 100, width: 200, height: 150, fill: 'transparent', stroke: penColor, strokeWidth: 2 }));
+    function buildArrowObject(geom, color) {
+      var dx = geom.x2 - geom.x1, dy = geom.y2 - geom.y1;
+      var len = Math.sqrt(dx * dx + dy * dy);
+      if (len < 1) return null;
+      var headLen = Math.min(26, Math.max(8, len * 0.25));
+      var angle = Math.atan2(dy, dx);
+      var headPts = vzArrowHeadPoints(geom.x1, geom.y1, geom.x2, geom.y2, headLen);
+      var headObj = new fabric.Polygon(headPts.map(function (pt) { return new fabric.Point(pt.x, pt.y); }), {
+        fill: color, stroke: color, strokeWidth: 1, strokeUniform: true, strokeLineJoin: 'round'
+      });
+      var keep = Math.max(0, len - headLen * 0.6);
+      var ex = geom.x1 + Math.cos(angle) * keep;
+      var ey = geom.y1 + Math.sin(angle) * keep;
+      var shaft = new fabric.Line([geom.x1, geom.y1, ex, ey], {
+        stroke: color, strokeWidth: 3, strokeUniform: true, strokeLineCap: 'round'
+      });
+      return new fabric.Group([shaft, headObj]);
     }
 
-    function addText() {
-      canvas.add(new fabric.Textbox(${JSON.stringify(vscode.l10n.t('Enter text'))}, { left: 100, top: 100, width: 300, fontSize: 20, fill: penColor, fontFamily: 'sans-serif' }));
+    function buildShapeObject(kind, geom) {
+      var color = state.strokeColor;
+      var fill = color + '24';
+      var obj = null;
+      if (kind === 'rect') {
+        obj = new fabric.Rect({ left: geom.left, top: geom.top, width: geom.width, height: geom.height, rx: 4, ry: 4, fill: fill, stroke: color, strokeWidth: 2.5, strokeUniform: true, strokeLineJoin: 'round' });
+      } else if (kind === 'ellipse') {
+        obj = new fabric.Ellipse({ left: geom.left, top: geom.top, rx: geom.width / 2, ry: geom.height / 2, fill: fill, stroke: color, strokeWidth: 2.5, strokeUniform: true });
+      } else if (kind === 'triangle') {
+        obj = new fabric.Polygon(polygonPoints(3, -90, geom.left, geom.top, geom.width, geom.height), { fill: fill, stroke: color, strokeWidth: 2.5, strokeUniform: true, strokeLineJoin: 'round' });
+      } else if (kind === 'pentagon') {
+        obj = new fabric.Polygon(polygonPoints(5, -90, geom.left, geom.top, geom.width, geom.height), { fill: fill, stroke: color, strokeWidth: 2.5, strokeUniform: true, strokeLineJoin: 'round' });
+      } else if (kind === 'hexagon') {
+        obj = new fabric.Polygon(polygonPoints(6, 0, geom.left, geom.top, geom.width, geom.height), { fill: fill, stroke: color, strokeWidth: 2.5, strokeUniform: true, strokeLineJoin: 'round' });
+      } else if (kind === 'line') {
+        obj = new fabric.Line([geom.x1, geom.y1, geom.x2, geom.y2], { stroke: color, strokeWidth: 3, strokeUniform: true, strokeLineCap: 'round' });
+      } else if (kind === 'arrow') {
+        obj = buildArrowObject(geom, color);
+      }
+      if (obj) obj.vzKind = kind;
+      return obj;
     }
 
+    function setPreview(geom) {
+      var kind = state.currentShape;
+      var next = null;
+      try { next = buildShapeObject(kind, geom); } catch (err) { next = null; }
+      quiet(function () {
+        if (previewObj) { canvas.remove(previewObj); previewObj = null; }
+        if (next) {
+          next.set({ excludeFromExport: true, selectable: false, evented: false, opacity: 0.85 });
+          canvas.add(next);
+          previewObj = next;
+        }
+      });
+      canvas.requestRenderAll();
+    }
+    function clearPreview() {
+      if (!previewObj) return;
+      quiet(function () { canvas.remove(previewObj); previewObj = null; });
+    }
+
+    function finishShapeDrag(cancelled) {
+      var g = shapeDrag;
+      shapeDrag = null;
+      canvas.selection = true;
+      clearPreview();
+      if (cancelled || !g) { canvas.requestRenderAll(); return; }
+      var geom = g.moved ? dragGeometry(g) : defaultGeometry(g);
+      var obj = null;
+      try { obj = buildShapeObject(state.currentShape, geom); } catch (err) { obj = null; }
+      if (obj) {
+        canvas.add(obj);
+        canvas.setActiveObject(obj);
+        canvas.requestRenderAll();
+        notifyCanvasChange();
+        pushHistory();
+      } else {
+        canvas.requestRenderAll();
+      }
+      syncDelete();
+    }
+
+    function openTextAt(x, y) {
+      var tb = new fabric.Textbox(TEXT_PLACEHOLDER, {
+        left: x,
+        top: y,
+        width: 300,
+        fontSize: 20,
+        fill: state.strokeColor,
+        fontFamily: 'sans-serif',
+        editable: true,
+        vzPlaceholder: true
+      });
+      canvas.add(tb);
+      canvas.setActiveObject(tb);
+      if (tb.enterEditing) {
+        tb.enterEditing();
+        if (tb.selectAll) tb.selectAll();
+      }
+      canvas.requestRenderAll();
+      syncDelete();
+    }
+
+    /* ── canvas gestures: an empty-canvas mousedown starts the active tool's action ── */
+    canvas.on('mouse:down:before', function (opt) {
+      if (opt.e && opt.e.button !== undefined && opt.e.button !== 0) return;
+      if (opt.target) return;
+      if (state.tool !== 'shape' && state.tool !== 'text') return;
+      var ptr = pointerOf(opt);
+      shapeDrag = {
+        tool: state.tool,
+        x: ptr.x, y: ptr.y, curX: ptr.x, curY: ptr.y,
+        moved: false,
+        shift: !!(opt.e && opt.e.shiftKey)
+      };
+      canvas.selection = false;   // suppress the rubber-band selection for this gesture
+    });
+    canvas.on('mouse:move', function (opt) {
+      if (!shapeDrag || shapeDrag.tool !== 'shape') return;
+      var ptr = pointerOf(opt);
+      shapeDrag.curX = ptr.x;
+      shapeDrag.curY = ptr.y;
+      shapeDrag.shift = !!(opt.e && opt.e.shiftKey);
+      var dx = ptr.x - shapeDrag.x, dy = ptr.y - shapeDrag.y;
+      if (Math.sqrt(dx * dx + dy * dy) >= 5) shapeDrag.moved = true;
+      if (!shapeDrag.moved) return;
+      setPreview(dragGeometry(shapeDrag));
+    });
+    canvas.on('mouse:up', function () {
+      if (!shapeDrag) return;
+      if (shapeDrag.tool === 'text') {
+        var tx = shapeDrag.x, ty = shapeDrag.y;
+        shapeDrag = null;
+        canvas.selection = true;
+        openTextAt(tx, ty);
+        return;
+      }
+      finishShapeDrag(false);
+    });
+    window.addEventListener('blur', function () {
+      if (shapeDrag) finishShapeDrag(true);
+    });
+
+    /* ── double-click any Textbox (any tool) enters editing ── */
+    canvas.on('mouse:dblclick', function (opt) {
+      var target = opt && opt.target;
+      if (!target || !(target instanceof fabric.Textbox)) return;
+      if (canvas.isDrawingMode) setTool('shape');
+      canvas.setActiveObject(target);
+      if (!target.isEditing && target.enterEditing) {
+        target.enterEditing();
+        if (target.selectAll) target.selectAll();
+      }
+      canvas.requestRenderAll();
+    });
+
+    /* ── text editing exit: an untouched placeholder vanishes, changes reach the feed ── */
+    canvas.on('text:editing:exited', function (opt) {
+      var target = opt && opt.target;
+      if (target && target.vzPlaceholder && (!target.text || target.text === TEXT_PLACEHOLDER)) {
+        quiet(function () { canvas.remove(target); });
+        canvas.discardActiveObject();
+        canvas.requestRenderAll();
+      }
+      pushHistory();
+      notifyCanvasChange();
+      syncDelete();
+    });
+
+    /* ── selection bookkeeping ── */
+    function syncDelete() {
+      btnDelete.disabled = canvas.getActiveObjects().length === 0;
+    }
+    canvas.on('selection:created', syncDelete);
+    canvas.on('selection:updated', syncDelete);
+    canvas.on('selection:cleared', syncDelete);
+
+    /* ── delete / clear ── */
     function deleteSelected() {
       var actives = canvas.getActiveObjects();
       if (!actives || actives.length === 0) return;
-      actives.forEach(function (obj) { canvas.remove(obj); });
+      quiet(function () {
+        actives.forEach(function (obj) { canvas.remove(obj); });
+      });
       canvas.discardActiveObject();
       canvas.requestRenderAll();
       notifyCanvasChange();
+      pushHistory();
+      syncDelete();
     }
 
     function clearAll() {
-      canvas.clear();
+      quiet(function () { canvas.clear(); });
       canvas.backgroundColor = '#1e1e1e';
       canvas.setViewportTransform([1, 0, 0, 1, 0, 0]);
+      canvas.requestRenderAll();
       notifyCanvasChange();
+      pushHistory();
+      syncDelete();
     }
 
-    // Delete / Backspace 키 — 텍스트 편집 중인 Textbox는 삭제하지 않는다 (FIX-082).
+    /* ── keyboard: Esc unwinds, Delete removes, Ctrl+Z / Ctrl+Y history ── */
+    function isTypingTarget(e) {
+      var el = (e && e.target) || document.activeElement;
+      var tag = el && el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || !!(el && el.isContentEditable);
+    }
     document.addEventListener('keydown', function (e) {
-      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
-      var activeObj = canvas.getActiveObject();
-      if (activeObj && activeObj instanceof fabric.Textbox && activeObj.isEditing) return;
-      deleteSelected();
+      if (e.key === 'Escape') {
+        if (colorPop.classList.contains('open')) { revertColor(); closePop(true); return; }
+        if (shapeMenu.classList.contains('open')) { closeShapeMenu(); shapeCaret.focus(); return; }
+        if (isEditingTextbox()) { exitTextEditing(); return; }
+        if (shapeDrag) { finishShapeDrag(true); return; }
+        if (state.tool === 'draw') { setTool('shape'); return; }
+        return;
+      }
+      if (isTypingTarget(e) || isEditingTextbox()) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        if (e.shiftKey) redo(); else undo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault();
+        redo();
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        // Delete / Backspace 키 — 텍스트 편집 중인 Textbox는 삭제하지 않는다 (FIX-082).
+        var activeObj = canvas.getActiveObject();
+        if (activeObj && activeObj instanceof fabric.Textbox && activeObj.isEditing) return;
+        e.preventDefault();
+        deleteSelected();
+        return;
+      }
+      if (e.key === 'd' || e.key === 'D') { setTool('draw'); return; }
+      if (e.key === 't' || e.key === 'T') { setTool('text'); return; }
+      if (e.key === 's' || e.key === 'S') { setTool('shape'); return; }
     });
 
     // 리사이즈 (디바운스 적용)
@@ -1915,44 +2620,21 @@ export class VisualVibePanels {
       notifyCanvasChange();
     }, ${RESIZE_DEBOUNCE_MS}));
 
-    // ── 툴바 배선 (인라인 핸들러 금지: nonce CSP에서 차단됨) ──
-    document.querySelectorAll('#toolbar .tool').forEach(function (toolEl) {
-      var tool = toolEl.getAttribute('data-tool');
-      var mainBtn = toolEl.querySelector('.tool-main');
-      if (mainBtn) mainBtn.addEventListener('click', function () { activateTool(tool); });
-      var caret = toolEl.querySelector('.tool-caret');
-      if (caret) caret.addEventListener('click', function () {
-        activateTool(tool);
-        if (popOpenFor === tool) closePopover(true); else openPopover(tool, caret);
-      });
-    });
-    document.getElementById('btnCapture').addEventListener('click', function () { captureScreenshot(); });
-    document.getElementById('btnDelete').addEventListener('click', function () { deleteSelected(); });
-    document.getElementById('btnClear').addEventListener('click', function () { clearAll(); });
-    document.getElementById('popClose').addEventListener('click', function () { closePopover(true); });
-    var penColorInput = document.getElementById('penColor');
-    penColorInput.addEventListener('input', function () { if (popOpenFor) setPenColor(penColorInput.value.toLowerCase()); });
-    penColorInput.addEventListener('change', function () { if (popOpenFor) commitColor(penColorInput.value); });
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && popOpenFor) { closePopover(false); if (lastCaret) lastCaret.focus(); }
-    });
-    document.addEventListener('pointerdown', function (e) {
-      if (!popOpenFor) return;
-      if (e.target.closest('#colorPopover') || e.target.closest('.tool')) return;
-      closePopover(false);
-    }, true);
-    window.addEventListener('resize', function () {
-      if (!popOpenFor) return;
-      var caret = document.querySelector('.tool-caret[data-for="' + popOpenFor + '"]');
-      if (caret) positionPopover(caret);
-    });
-    buildPresetGrid();
-    renderRecents();
-    setPenColor(penColor);
-    activateTool('draw');
+    /* ── toolbar wiring (인라인 핸들러 금지: nonce CSP에서 차단됨) ── */
+    btnCapture.addEventListener('click', function () { captureScreenshot(); });
+    btnDelete.addEventListener('click', function () { deleteSelected(); });
+    btnClear.addEventListener('click', function () { clearAll(); });
     var imgInput = document.getElementById('imgInput');
-    document.getElementById('btnImage').addEventListener('click', function () { imgInput.click(); });
+    btnImage.addEventListener('click', function () { imgInput.click(); });
     imgInput.addEventListener('change', function () { addImage(imgInput); });
+
+    /* ── boot ── */
+    applyColor(state.strokeColor);
+    renderRecents();
+    applyShapeUI(state.currentShape);
+    setTool('shape');
+    syncDelete();
+    try { undoStack.push(snapshotJson()); } catch (err) { /* ignore */ }
   }
 
   if (typeof fabric === 'undefined') {

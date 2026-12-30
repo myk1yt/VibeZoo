@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Stroke color",
+  "Shapes": "Shapes",
+  "Choose shape": "Choose shape",
+  "Ellipse": "Ellipse",
+  "Triangle": "Triangle",
+  "Pentagon": "Pentagon",
+  "Hexagon": "Hexagon",
+  "Arrow": "Arrow",
+  "Line": "Line",
   "Draw color": "Draw color",
   "Rectangle color": "Rectangle color",
   "Text color": "Text color",

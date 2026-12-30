@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Cor da caneta",
+  "Shapes": "Formas",
+  "Choose shape": "Escolher forma",
+  "Ellipse": "Elipse",
+  "Triangle": "Triângulo",
+  "Pentagon": "Pentágono",
+  "Hexagon": "Hexágono",
+  "Arrow": "Seta",
+  "Line": "Linha",
   "Draw color": "Cor de desenho",
   "Rectangle color": "Cor do retângulo",
   "Text color": "Cor do texto",

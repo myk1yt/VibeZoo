@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Tolla színe",
+  "Shapes": "Alakzatok",
+  "Choose shape": "Alakzat választása",
+  "Ellipse": "Ellipszis",
+  "Triangle": "Háromszög",
+  "Pentagon": "Ötszög",
+  "Hexagon": "Hatszög",
+  "Arrow": "Nyíl",
+  "Line": "Vonal",
   "Draw color": "Rajzszín",
   "Rectangle color": "Téglalapszín",
   "Text color": "Szövegszín",

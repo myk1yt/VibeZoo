@@ -1,4 +1,13 @@
 {
+  "Stroke color": "لون القلم",
+  "Shapes": "الأشكال",
+  "Choose shape": "اختيار الشكل",
+  "Ellipse": "قطع ناقص",
+  "Triangle": "مثلث",
+  "Pentagon": "خماسي الأضلاع",
+  "Hexagon": "سداسي الأضلاع",
+  "Arrow": "سهم",
+  "Line": "خط",
   "Draw color": "لون الرسم",
   "Rectangle color": "لون المستطيل",
   "Text color": "لون النص",

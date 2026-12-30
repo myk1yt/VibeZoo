@@ -1,4 +1,13 @@
 {
+  "Stroke color": "สีปากกา",
+  "Shapes": "รูปทรง",
+  "Choose shape": "เลือกรูปทรง",
+  "Ellipse": "วงรี",
+  "Triangle": "สามเหลี่ยม",
+  "Pentagon": "ห้าเหลี่ยม",
+  "Hexagon": "หกเหลี่ยม",
+  "Arrow": "ลูกศร",
+  "Line": "เส้น",
   "Draw color": "สีวาด",
   "Rectangle color": "สีสี่เหลี่ยม",
   "Text color": "สีข้อความ",

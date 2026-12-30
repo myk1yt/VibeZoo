@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Цвят на писалката",
+  "Shapes": "Фигури",
+  "Choose shape": "Избор на фигура",
+  "Ellipse": "Елипса",
+  "Triangle": "Триъгълник",
+  "Pentagon": "Петоъгълник",
+  "Hexagon": "Шестоъгълник",
+  "Arrow": "Стрелка",
+  "Line": "Линия",
   "Draw color": "Цвят за рисуване",
   "Rectangle color": "Цвят на правоъгълника",
   "Text color": "Цвят на текста",

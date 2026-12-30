@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Kalem rengi",
+  "Shapes": "Şekiller",
+  "Choose shape": "Şekil seç",
+  "Ellipse": "Elips",
+  "Triangle": "Üçgen",
+  "Pentagon": "Beşgen",
+  "Hexagon": "Altıgen",
+  "Arrow": "Ok",
+  "Line": "Çizgi",
   "Draw color": "Çizim rengi",
   "Rectangle color": "Dikdörtgen rengi",
   "Text color": "Metin rengi",

@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Цвет пера",
+  "Shapes": "Фигуры",
+  "Choose shape": "Выбрать фигуру",
+  "Ellipse": "Эллипс",
+  "Triangle": "Треугольник",
+  "Pentagon": "Пятиугольник",
+  "Hexagon": "Шестиугольник",
+  "Arrow": "Стрелка",
+  "Line": "Линия",
   "Draw color": "Цвет рисования",
   "Rectangle color": "Цвет прямоугольника",
   "Text color": "Цвет текста",

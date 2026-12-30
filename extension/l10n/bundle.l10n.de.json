@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Stiftfarbe",
+  "Shapes": "Formen",
+  "Choose shape": "Form auswählen",
+  "Ellipse": "Ellipse",
+  "Triangle": "Dreieck",
+  "Pentagon": "Fünfeck",
+  "Hexagon": "Sechseck",
+  "Arrow": "Pfeil",
+  "Line": "Linie",
   "Draw color": "Zeichenfarbe",
   "Rectangle color": "Rechteckfarbe",
   "Text color": "Textfarbe",

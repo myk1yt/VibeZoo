@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Kolor pióra",
+  "Shapes": "Kształty",
+  "Choose shape": "Wybierz kształt",
+  "Ellipse": "Elipsa",
+  "Triangle": "Trójkąt",
+  "Pentagon": "Pięciokąt",
+  "Hexagon": "Sześciokąt",
+  "Arrow": "Strzałka",
+  "Line": "Linia",
   "Draw color": "Kolor rysowania",
   "Rectangle color": "Kolor prostokąta",
   "Text color": "Kolor tekstu",

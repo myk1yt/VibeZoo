@@ -1,4 +1,13 @@
 {
+  "Stroke color": "ペンの色",
+  "Shapes": "図形",
+  "Choose shape": "図形を選択",
+  "Ellipse": "楕円",
+  "Triangle": "三角形",
+  "Pentagon": "五角形",
+  "Hexagon": "六角形",
+  "Arrow": "矢印",
+  "Line": "直線",
   "Draw color": "描画の色",
   "Rectangle color": "四角形の色",
   "Text color": "テキストの色",

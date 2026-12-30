@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Màu bút",
+  "Shapes": "Hình dạng",
+  "Choose shape": "Chọn hình dạng",
+  "Ellipse": "Hình elip",
+  "Triangle": "Tam giác",
+  "Pentagon": "Ngũ giác",
+  "Hexagon": "Lục giác",
+  "Arrow": "Mũi tên",
+  "Line": "Đường thẳng",
   "Draw color": "Màu vẽ",
   "Rectangle color": "Màu hình chữ nhật",
   "Text color": "Màu văn bản",

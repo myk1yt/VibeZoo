@@ -1,4 +1,13 @@
 {
+  "Stroke color": "画笔颜色",
+  "Shapes": "形状",
+  "Choose shape": "选择形状",
+  "Ellipse": "椭圆",
+  "Triangle": "三角形",
+  "Pentagon": "五边形",
+  "Hexagon": "六边形",
+  "Arrow": "箭头",
+  "Line": "直线",
   "Draw color": "绘制颜色",
   "Rectangle color": "矩形颜色",
   "Text color": "文本颜色",

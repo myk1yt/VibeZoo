@@ -1,4 +1,13 @@
 {
+  "Stroke color": "Barva pera",
+  "Shapes": "Tvary",
+  "Choose shape": "Vybrat tvar",
+  "Ellipse": "Elipsa",
+  "Triangle": "Trojúhelník",
+  "Pentagon": "Pětiúhelník",
+  "Hexagon": "Šestiúhelník",
+  "Arrow": "Šipka",
+  "Line": "Čára",
   "Draw color": "Barva kreslení",
   "Rectangle color": "Barva obdélníku",
   "Text color": "Barva textu",
