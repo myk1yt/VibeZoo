@@ -1,7 +1,16 @@
 const { spawn } = require("child_process");
-const child = spawn("cmd.exe", ["/c", require("path").join("native","build","vibezoo.exe"), "serve-stdio"], {
-  stdio: ["pipe","pipe","pipe"], windowsHide: true, cwd: process.cwd(),
-});
+const path = require("path");
+// Windows builds ship native/build/vibezoo.exe and launch it through cmd.exe
+// (unchanged behavior); POSIX builds ship native/build/vibezoo and spawn it
+// directly with serve-stdio.
+const exePath = path.join("native", "build", process.platform === "win32" ? "vibezoo.exe" : "vibezoo");
+const child = process.platform === "win32"
+  ? spawn("cmd.exe", ["/c", exePath, "serve-stdio"], {
+      stdio: ["pipe","pipe","pipe"], windowsHide: true, cwd: process.cwd(),
+    })
+  : spawn(exePath, ["serve-stdio"], {
+      stdio: ["pipe","pipe","pipe"], windowsHide: true, cwd: process.cwd(),
+    });
 let stderrBad = "", buf = ""; const replies = [];
 child.stderr.on("data", d => { const s = d.toString("utf8"); if (!/INFO/i.test(s)) stderrBad += s; });
 child.stdout.on("data", d => {

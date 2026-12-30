@@ -9,9 +9,13 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 #include "ast/workspace_walker.hpp"
 #include "harness.hpp"
@@ -30,9 +34,12 @@
 #include "web/http_client.hpp"
 
 namespace vibezoo::web {
-// Internal helpers defined in http_client.cpp / http_client_win32.cpp,
-// declared here for direct regression coverage (FIX-002/003/050/051).
+// Internal helpers defined in http_client.cpp / http_client_win32.cpp /
+// http_client_posix.cpp, declared here for direct regression coverage
+// (FIX-002/003/050/051).
+#ifdef _WIN32
 bool sockaddr_is_denied(const SOCKADDR_STORAGE& storage);
+#endif
 bool parse_web_proxy(std::string_view raw, int& mode_out, std::string& host_port,
                      std::string& userinfo, std::string& error);
 int redirect_origin_verdict(const ParsedUrl& from, const ParsedUrl& to, int status,
@@ -98,6 +105,10 @@ void test_confinement(const fs::path& root) {
 }
 
 void test_junction(const fs::path& root) {
+#ifndef _WIN32
+    (void)root;
+    // Windows-only: NTFS junction fixture needs `cmd.exe /c mklink /J`.
+#else
     vibezoo::mcp::ServerContext ctx;
     const fs::path ws = root / "junction_ws";
     const fs::path outside = root / "junction_outside";
@@ -130,6 +141,7 @@ void test_junction(const fs::path& root) {
     VZ_CHECK_MSG(!renamed.is_error, "rename succeeds for confined file: " + renamed.text);
     VZ_CHECK(vztest::read_text(outside / "secret.ts").find("junctionVictim") != std::string::npos);
     VZ_CHECK(vztest::read_text(ws / "inside.ts").find("junctionRenamed") != std::string::npos);
+#endif
 }
 
 // ---- FIX-010 / FIX-032 / FIX-033 walker semantics -------------------------
@@ -352,16 +364,27 @@ void test_walker_semantics(const fs::path& root) {
             std::error_code stale_ec;
             fs::remove(link, stale_ec);
         }
+        bool made_link = false;
+        std::string made_err;
+#ifdef _WIN32
         const vztest::RunResult made = vztest::run_exe(
             L"cmd.exe", {L"/c", L"mklink", link.wstring(), (link_ws / "real.ts").wstring()}, root,
             15000);
-        if (made.exit_code == 0) {
+        made_link = made.exit_code == 0;
+        made_err = made.err;
+#else
+        std::error_code link_ec;
+        fs::create_symlink(link_ws / "real.ts", link, link_ec);
+        made_link = !link_ec;
+        made_err = link_ec.message();
+#endif
+        if (made_link) {
             const auto linked_files = ast::walk_workspace(link_ws, "", true);
             VZ_CHECK_MSG(linked_files.size() == 1 &&
                              linked_files.front().filename() == "real.ts",
                          "walker skips symlinked file entries");
         } else {
-            vztest::logf("[wave3a] symlink file fixture skipped: %s\n", made.err.c_str());
+            vztest::logf("[wave3a] symlink file fixture skipped: %s\n", made_err.c_str());
         }
         {
             std::error_code cleanup_ec;
@@ -453,13 +476,13 @@ void test_git_impact(const fs::path& root) {
     const fs::path repo = root / "git_impact_repo";
     const fs::path korean = repo / "한글파일.ts";
     vztest::write_text(korean, "export function gitVictim(): number { return 1; }\n");
-    const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+    const std::string git = vibezoo::platform::resolve_executable("git");
     if (git.empty()) {
         vztest::logf("[wave3a] git impact test skipped: git unavailable\n");
         return;
     }
     auto git_run = [&](const std::vector<std::wstring>& args) {
-        return vztest::run_exe(git, args, repo, 60000).exit_code;
+        return vztest::run_exe(vibezoo::platform::path_from_utf8(git), args, repo, 60000).exit_code;
     };
     VZ_CHECK(git_run({L"init"}) == 0);
     VZ_CHECK(git_run({L"add", L"-A"}) == 0);
@@ -515,6 +538,7 @@ void test_ddg_and_proxy() {
 }
 
 void test_direct_http() {
+#ifdef _WIN32
     WSADATA wsa{};
     VZ_CHECK(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -548,6 +572,9 @@ void test_direct_http() {
     server.join();
     ::closesocket(listener);
     ::WSACleanup();
+#else
+    // Windows-only: loopback HTTP transport fixture uses WinSock.
+#endif
 }
 
 void test_capture_and_ocr(const fs::path& root) {
@@ -584,7 +611,7 @@ void test_registry_contention(const fs::path& root) {
     vztest::isolate_user_env(home);
     const vztest::EnvOverrides env = {
         {L"USERPROFILE", home.wstring()}, {L"VIBEZOO_HOME", home.wstring()},
-        {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()}};
+        {L"APPDATA", (home / "AppData" / "Roaming").wstring()}};
     std::string spawn_error;
     auto first = vztest::ChildSession::spawn(vztest::exe_path(), {L"serve-stdio"}, root, env, &spawn_error);
     auto second = vztest::ChildSession::spawn(vztest::exe_path(), {L"serve-stdio"}, root, env, &spawn_error);
@@ -660,6 +687,7 @@ void test_uninstall(const fs::path& root) {
 // FIX-051, FIX-052, FIX-053, FIX-081).
 // ---------------------------------------------------------------------------
 
+#ifdef _WIN32
 std::string lower_copy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -774,13 +802,17 @@ struct MockHttpServer {
 
     ~MockHttpServer() { finish(); }
 };
+#endif  // _WIN32
 
 void test_web_transport_hardening() {
     using namespace vibezoo::web;
+#ifdef _WIN32
     WSADATA wsa{};
     VZ_CHECK(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
 
     // --- FIX-002: sockaddr_is_denied fail-closed matrix ---
+#ifdef _WIN32
     {
         SOCKADDR_STORAGE unknown{};
         unknown.ss_family = AF_UNSPEC;
@@ -809,6 +841,7 @@ void test_web_transport_hardening() {
         std::memcpy(&sa6->sin6_addr, public_v6, 16);
         VZ_CHECK_MSG(!sockaddr_is_denied(v6), "sockaddr_is_denied(public v6) allowed");
     }
+#endif
 
     // --- FIX-050: newly denied ranges, parse_url hardening, IDN ---
     {
@@ -1008,6 +1041,7 @@ void test_web_transport_hardening() {
     }
 
     // --- FIX-002: pre-connect callback aborts a loopback peer before send ---
+#ifdef _WIN32
     {
         MockHttpServer server;
         VZ_CHECK(server.start({""}, 1200));
@@ -1023,8 +1057,12 @@ void test_web_transport_hardening() {
         VZ_CHECK_MSG(server.captured.empty(),
                      "blocked peer never receives request bytes (TCP payload pre-send abort)");
     }
+#else
+    // Windows-only: loopback MockHttpServer fixtures use WinSock.
+#endif
 
     // --- FIX-051: VIBEZOO_WEB_PROXY=false disables the proxy, keeps peer check ---
+#ifdef _WIN32
     {
         ScopedEnvW env_guard(L"VIBEZOO_WEB_PROXY", L"false");
         MockHttpServer server;
@@ -1082,8 +1120,12 @@ void test_web_transport_hardening() {
                          std::string::npos,
                      "proxy got Proxy-Authorization: Basic from WinHttpSetCredentials");
     }
+#else
+    // Windows-only: loopback proxy MockHttpServer fixtures use WinSock.
+#endif
 
     // --- FIX-003: live redirects on loopback ---
+#ifdef _WIN32
     {
         HttpClientOptions options;
         options.allow_local_network = true;
@@ -1169,8 +1211,12 @@ void test_web_transport_hardening() {
         VZ_CHECK_MSG(body_target.connections == 0 && body_target.captured.empty(),
                      "refused redirect never contacts the second origin");
     }
+#else
+    // Windows-only: loopback redirect MockHttpServer fixtures use WinSock.
+#endif
 
     // --- FIX-053 / FIX-081: transport integration on loopback ---
+#ifdef _WIN32
     {
         const std::string cp949_hangul("\xC7\xD1\xB1\xDB", 4);
         MockHttpServer charset_server;
@@ -1216,8 +1262,13 @@ void test_web_transport_hardening() {
                          ae_line.find("br") == std::string::npos,
                      "custom Accept-Encoding: br stripped before send: [" + ae_line + "]");
     }
+#else
+    // Windows-only: loopback charset/redirect MockHttpServer fixtures use WinSock.
+#endif
 
+#ifdef _WIN32
     ::WSACleanup();
+#endif
 }
 
 }  // namespace

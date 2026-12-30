@@ -5,12 +5,19 @@
 #include <vector>
 
 #include "harness.hpp"
+#include "platform/platform.hpp"
 
 namespace {
 
 using vztest::json;
 using vztest::RpcReply;
 using vztest::logf;
+
+#ifdef _WIN32
+const wchar_t* const kServerProcessName = L"vibezoo.exe";
+#else
+const wchar_t* const kServerProcessName = L"vibezoo";
+#endif
 
 }  // namespace
 
@@ -20,7 +27,7 @@ int main() {
     vztest::isolate_user_env(home);
     const std::filesystem::path exe = vztest::exe_path();
 
-    const int baseline_processes = vztest::count_processes_named(L"vibezoo.exe");
+    const int baseline_processes = vztest::count_processes_named(kServerProcessName);
     VZ_CHECK_MSG(baseline_processes >= 0, "process snapshot works");
 
     // ---- cold start: relative to same-harness baseline process spawn ------
@@ -31,13 +38,21 @@ int main() {
     // absolute overhead avg(vibezoo) - avg(hostname) must stay < 30 ms).
     {
         vztest::run_exe(exe, {L"--version"}, td.path());  // warmup, untimed
+#ifdef _WIN32
+        const std::filesystem::path baseline_exe = L"C:\\Windows\\System32\\hostname.exe";
+#else
+        std::string baseline_resolved = vibezoo::platform::resolve_executable("hostname");
+        if (baseline_resolved.empty()) baseline_resolved = "/bin/hostname";
+        const std::filesystem::path baseline_exe =
+            vibezoo::platform::path_from_utf8(baseline_resolved);
+#endif
         std::vector<long long> vz, base;
         long long last_exit = -1;
         for (int i = 0; i < 5; ++i) {
             const vztest::RunResult r = vztest::run_exe(exe, {L"--version"}, td.path());
             last_exit = r.exit_code;
             vz.push_back(r.ms);
-            base.push_back(vztest::run_exe(L"C:\\Windows\\System32\\hostname.exe", {}, td.path()).ms);
+            base.push_back(vztest::run_exe(baseline_exe, {}, td.path()).ms);
         }
         auto avg = [](const std::vector<long long>& v) {
             long long s = 0;
@@ -97,7 +112,7 @@ int main() {
     vztest::EnvOverrides env = {
         {L"USERPROFILE", home.wstring()},
         {L"VIBEZOO_HOME", home.wstring()},
-        {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()},
+        {L"APPDATA", (home / "AppData" / "Roaming").wstring()},
     };
     std::string spawn_error;
     auto session = vztest::ChildSession::spawn(exe, {L"serve-stdio"}, repo, env, &spawn_error);
@@ -163,7 +178,7 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         VZ_CHECK_MSG(!vztest::pid_alive(session_pid),
                      "spawned serve-stdio pid " + std::to_string(session_pid) + " is gone");
-        const int after = vztest::count_processes_named(L"vibezoo.exe");
+        const int after = vztest::count_processes_named(kServerProcessName);
         VZ_CHECK_MSG(after == baseline_processes,
                      "no extra vibezoo.exe processes (baseline " +
                          std::to_string(baseline_processes) + ", now " +

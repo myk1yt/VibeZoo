@@ -225,7 +225,7 @@ int main() {
     vztest::EnvOverrides env = {
         {L"USERPROFILE", home.wstring()},
         {L"VIBEZOO_HOME", home.wstring()},
-        {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()},
+        {L"APPDATA", (home / "AppData" / "Roaming").wstring()},
     };
     auto session = vztest::ChildSession::spawn(exe, {L"serve-stdio"}, ws, env, &spawn_error);
     VZ_CHECK_MSG(session != nullptr, "spawn serve-stdio: " + spawn_error);

@@ -107,7 +107,7 @@ int main() {
     vztest::EnvOverrides env = {
         {L"USERPROFILE", home.wstring()},
         {L"VIBEZOO_HOME", home.wstring()},
-        {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()},
+        {L"APPDATA", (home / "AppData" / "Roaming").wstring()},
     };
     auto session = vztest::ChildSession::spawn(exe, {L"serve-stdio"}, ws, env, &spawn_error);
     VZ_CHECK_MSG(session != nullptr, "spawn serve-stdio: " + spawn_error);
@@ -538,16 +538,31 @@ int main() {
     // ~30s without reading stdin, so the run must end on its own timeout with
     // no hang and no invalid-handle failure.
     {
-        std::wstring ping = vibezoo::platform::resolve_executable(L"ping");
-        if (ping.empty()) ping = L"C:\\Windows\\System32\\ping.exe";
+#ifdef _WIN32
+        std::string ping = vibezoo::platform::resolve_executable("ping");
+        if (ping.empty()) ping = "C:\\Windows\\System32\\ping.exe";
+#else
+        // POSIX: `sleep 30` is the portable blocking child (ping needs raw
+        // socket privileges on some CI containers and has no -n count form).
+        std::string ping = vibezoo::platform::resolve_executable("sleep");
+        for (const char* candidate : {"/bin/sleep", "/usr/bin/sleep"}) {
+            if (!ping.empty()) break;
+            std::error_code candidate_ec;
+            if (std::filesystem::exists(candidate, candidate_ec)) ping = candidate;
+        }
+#endif
         std::error_code ping_ec;
-        const bool have_ping = std::filesystem::exists(std::filesystem::path(ping), ping_ec);
-        VZ_CHECK_MSG(have_ping, "FUP-006 ping.exe available for the blocking-child fixture: " +
-                                    vibezoo::platform::utf16_to_utf8(ping));
+        const bool have_ping =
+            std::filesystem::exists(vibezoo::platform::path_from_utf8(ping), ping_ec);
+        VZ_CHECK_MSG(have_ping, "FUP-006 blocking-child fixture available: " + ping);
         if (have_ping) {
             vibezoo::platform::ProcessSpec spec;
             spec.command = ping;
-            spec.args = {L"-n", L"30", L"127.0.0.1"};
+#ifdef _WIN32
+            spec.args = {"-n", "30", "127.0.0.1"};
+#else
+            spec.args = {"30"};
+#endif
             spec.stdin_data = std::string(4 * 1024 * 1024, 'x');
             spec.timeout_ms = 1500;
             spec.max_output_bytes = 64 * 1024;

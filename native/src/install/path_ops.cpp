@@ -422,8 +422,8 @@ ProbeOutcome probe_binary(const std::filesystem::path& exe) {
     // relative paths are rejected fail-closed).
     std::error_code abs_ec;
     const std::filesystem::path absolute_exe = std::filesystem::absolute(exe, abs_ec);
-    spec.command = (abs_ec ? exe : absolute_exe).wstring();
-    spec.args = {L"--version", L"--json"};
+    spec.command = platform::path_to_utf8(abs_ec ? exe : absolute_exe);
+    spec.args = {"--version", "--json"};
     spec.timeout_ms = 5000;
     try {
         const platform::ProcessResult res = platform::ProcessRunner::run(spec);

@@ -40,9 +40,9 @@ std::filesystem::path confine_to_directory(const std::filesystem::path& root,
 // -c protocol.ext.allow=never -c credential.helper= -c core.sshCommand=false
 // -c diff.external= -c core.pager=cat) and adds --no-textconv --no-ext-diff
 // to `git diff` subcommands.
-platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
+platform::ProcessSpec make_hardened_git_spec(const std::string& git,
                                              const std::filesystem::path& cwd,
-                                             std::vector<std::wstring> subargs);
+                                             std::vector<std::string> subargs);
 
 // Runs `git rev-parse --show-toplevel` through the absolute git resolved by
 // platform::resolve_executable (with make_hardened_git_spec). Returns the

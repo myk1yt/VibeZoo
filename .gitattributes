@@ -10,3 +10,9 @@ native/src/mcp/skill_embedded.hpp -text
 native/third_party/** -text
 # Vendored minified webview assets, loaded byte-exact by the extension.
 extension/media/*.min.js -text
+
+# bundle.l10n*.json must stay CRLF (a contract test enforces CRLF);
+# pin eol so Linux/macOS contributors never convert them to LF.
+extension/l10n/** text eol=crlf
+# POSIX build script must always check out with LF endings.
+tools/*.sh text eol=lf

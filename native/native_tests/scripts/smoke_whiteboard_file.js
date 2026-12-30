@@ -10,7 +10,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const exe = path.resolve(process.argv[2] || 'native/build/vibezoo.exe');
+const exe = path.resolve(
+  process.argv[2] || path.join('native', 'build', process.platform === 'win32' ? 'vibezoo.exe' : 'vibezoo'),
+);
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vz-wb-smoke-'));
 const ws = path.join(home, 'ws');
 fs.mkdirSync(ws, { recursive: true });

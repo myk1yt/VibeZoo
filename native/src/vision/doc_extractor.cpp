@@ -790,7 +790,7 @@ DocExtractResult extract_pdf(const std::filesystem::path& path) {
     DocExtractResult result;
     result.kind = "pdf";
     platform::ProcessSpec spec;
-    std::wstring resolved;
+    std::string resolved;
     const auto& configured = settings::instance().inspect.pdftotext_path;
     if (!configured.empty()) {
         const std::filesystem::path configured_path = platform::path_from_utf8(configured);
@@ -799,9 +799,9 @@ DocExtractResult extract_pdf(const std::filesystem::path& path) {
             result.error = "configured pdftotext_path must be an absolute path to an existing file";
             return result;
         }
-        resolved = configured_path.wstring();
+        resolved = platform::path_to_utf8(configured_path);
     } else {
-        resolved = platform::resolve_executable(L"pdftotext");
+        resolved = platform::resolve_executable("pdftotext");
     }
     if (resolved.empty()) {
         result.error = "pdftotext CLI not available (install Poppler and add pdftotext to PATH)";
@@ -810,7 +810,7 @@ DocExtractResult extract_pdf(const std::filesystem::path& path) {
     spec.command = resolved;
     // Force UTF-8 output: without -enc the Windows build writes text in the
     // system ANSI code page and non-ASCII PDF text gets garbled.
-    spec.args = {L"-enc", L"UTF-8", path.wstring(), L"-"};
+    spec.args = {"-enc", "UTF-8", platform::path_to_utf8(path), "-"};
     spec.timeout_ms = 10000;
     spec.max_output_bytes = 4 * 1024 * 1024;
     platform::ProcessResult proc;

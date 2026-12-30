@@ -89,7 +89,7 @@ int main() {
         vztest::EnvOverrides env = {
             {L"USERPROFILE", home.wstring()},
             {L"VIBEZOO_HOME", home.wstring()},
-            {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()},
+            {L"APPDATA", (home / "AppData" / "Roaming").wstring()},
         };
         std::vector<std::thread> threads;
         std::vector<std::string> errors(4);
@@ -117,7 +117,7 @@ int main() {
         vztest::EnvOverrides env = {
             {L"USERPROFILE", home.wstring()},
             {L"VIBEZOO_HOME", home.wstring()},
-            {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()},
+            {L"APPDATA", (home / "AppData" / "Roaming").wstring()},
         };
         std::string spawn_error;
         auto session = vztest::ChildSession::spawn(exe, {L"serve-stdio"}, ws, env, &spawn_error);
@@ -157,14 +157,18 @@ int main() {
             td.path(), 120000);
         VZ_CHECK_MSG(install.exit_code == 0,
                      "initial install exit 0: " + install.err.substr(0, 200));
+#ifdef _WIN32
         const std::filesystem::path installed = bin_dir / "vibezoo.exe";
+#else
+        const std::filesystem::path installed = bin_dir / "vibezoo";
+#endif
         VZ_CHECK_MSG(std::filesystem::exists(installed), "installed exe exists");
 
         // Hold the installed binary open with a live serve-stdio session.
         vztest::EnvOverrides env = {
             {L"USERPROFILE", home.wstring()},
             {L"VIBEZOO_HOME", home.wstring()},
-            {L"APPDATA", (home / L"AppData" / L"Roaming").wstring()},
+            {L"APPDATA", (home / "AppData" / "Roaming").wstring()},
         };
         std::string spawn_error;
         auto session =

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
     tags: ["v*"]
   pull_request:
 
@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   build:
-    name: Build, test, and package (Windows)
-    runs-on: windows-latest
+    name: Build, test, and package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
     defaults:
       run:
         shell: bash
@@ -21,6 +25,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup MSVC developer command prompt
+        if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -29,6 +34,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install ninja
 
       - name: Configure (Release, vendored SHA-256 + embedded parity checks)
         run: >
@@ -49,6 +62,7 @@ jobs:
         run: node native/native_tests/scripts/smoke_whiteboard_file.js
 
       - name: Extension install and compile
+        if: runner.os == 'Windows'
         working-directory: extension
         run: |
           npm ci
@@ -56,10 +70,12 @@ jobs:
           npm run compile
 
       - name: Extension tests
+        if: runner.os == 'Windows'
         working-directory: extension
         run: node test/run-tests.js
 
       - name: Zoo Code E2E
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vibezoo-e2e-" + [System.Guid]::NewGuid().ToString("N"))
@@ -82,12 +98,12 @@ jobs:
           }
 
       - name: Package VSIX (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
         working-directory: extension
         run: npm run package:win32-x64
 
       - name: SHA-256 checksum (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $lines = Get-ChildItem extension -Filter *.vsix | ForEach-Object {
@@ -98,11 +114,27 @@ jobs:
           Get-Content checksums.sha256
 
       - name: Upload VSIX + checksum artifact (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
           name: vibezoo-vsix
           path: |
             extension/*.vsix
             checksums.sha256
+          if-no-files-found: error
+
+      - name: Upload Linux binary
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibezoo-linux-x64
+          path: native/build/vibezoo
+          if-no-files-found: error
+
+      - name: Upload macOS binary
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibezoo-darwin
+          path: native/build/vibezoo
           if-no-files-found: error

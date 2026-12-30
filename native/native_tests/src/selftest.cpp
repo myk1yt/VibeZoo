@@ -1,13 +1,12 @@
 // Tier 0 -- CLI surface: --version, list-tools, install, doctor (blueprint §10
-// Gates 1-2 prerequisites). Everything runs against the real vibezoo.exe in
-// an isolated %TEMP% sandbox.
+// Gates 1-2 prerequisites). Everything runs against the real vibezoo binary
+// in an isolated %TEMP% sandbox.
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
-
-#include <windows.h>
 
 #include "harness.hpp"
 #include "platform/platform.hpp"
@@ -17,6 +16,12 @@ namespace {
 
 using vztest::json;
 using vztest::logf;
+
+#ifdef _WIN32
+constexpr const char* kInstalledBinaryName = "vibezoo.exe";
+#else
+constexpr const char* kInstalledBinaryName = "vibezoo";
+#endif
 
 const char* const kExpectedNames[6] = {"vz_code_graph", "vz_refactor",       "vz_audit",
                                        "vz_whiteboard", "vz_inspect_file",   "vz_web"};
@@ -192,9 +197,9 @@ int main() {
                      "per-command --help exits 0 with usage");
     }
     {
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"ko");
+        vztest::set_env(L"VIBEZOO_LANG", std::wstring(L"ko"));
         const vztest::RunResult r = vztest::run_exe(exe, {L"--help"}, td.path());
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+        vztest::set_env(L"VIBEZOO_LANG", std::nullopt);
         VZ_CHECK_MSG(r.exit_code == 0, "VIBEZOO_LANG=ko --help exit 0");
         int korean_phrases = 0;
         for (const char* phrase : {"사용법", "명령", "설치", "제거", "문서"}) {
@@ -214,11 +219,11 @@ int main() {
             "ja", "ko", "pl", "pt-BR", "ru", "th", "tr", "vi", "zh-CN", "zh-TW"};
         for (const char* tag : kRegisteredTags) {
             const std::wstring wtag(tag, tag + std::char_traits<char>::length(tag));
-            SetEnvironmentVariableW(L"VIBEZOO_LANG", wtag.c_str());
+            vztest::set_env(L"VIBEZOO_LANG", wtag);
             const vztest::RunResult main_help = vztest::run_exe(exe, {L"--help"}, td.path());
             const vztest::RunResult install_help =
                 vztest::run_exe(exe, {L"install", L"--help"}, td.path());
-            SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+            vztest::set_env(L"VIBEZOO_LANG", std::nullopt);
             VZ_CHECK_MSG(main_help.exit_code == 0 && main_help.err.empty(),
                          std::string("VIBEZOO_LANG=") + tag + " --help exit 0, clean stderr");
             VZ_CHECK_MSG(!main_help.out.empty(),
@@ -237,15 +242,15 @@ int main() {
     }
     // ---- i18n fallback: unknown tag renders byte-identical to en -----------
     {
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"en");
+        vztest::set_env(L"VIBEZOO_LANG", std::wstring(L"en"));
         const vztest::RunResult en_main = vztest::run_exe(exe, {L"--help"}, td.path());
         const vztest::RunResult en_install =
             vztest::run_exe(exe, {L"install", L"--help"}, td.path());
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"xx-Unknown");
+        vztest::set_env(L"VIBEZOO_LANG", std::wstring(L"xx-Unknown"));
         const vztest::RunResult xx_main = vztest::run_exe(exe, {L"--help"}, td.path());
         const vztest::RunResult xx_install =
             vztest::run_exe(exe, {L"install", L"--help"}, td.path());
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+        vztest::set_env(L"VIBEZOO_LANG", std::nullopt);
         VZ_CHECK_MSG(xx_main.exit_code == 0 && xx_install.exit_code == 0,
                      "VIBEZOO_LANG=xx-Unknown renders help exit 0");
         VZ_CHECK_MSG(xx_main.out == en_main.out,
@@ -255,12 +260,12 @@ int main() {
     }
     // ---- i18n resolution: case/region variants select Korean ---------------
     {
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"en");
+        vztest::set_env(L"VIBEZOO_LANG", std::wstring(L"en"));
         const vztest::RunResult en_main = vztest::run_exe(exe, {L"--help"}, td.path());
         for (const wchar_t* variant : {L"KO", L"ko-KR"}) {
-            SetEnvironmentVariableW(L"VIBEZOO_LANG", variant);
+            vztest::set_env(L"VIBEZOO_LANG", std::wstring(variant));
             const vztest::RunResult r = vztest::run_exe(exe, {L"--help"}, td.path());
-            SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+            vztest::set_env(L"VIBEZOO_LANG", std::nullopt);
             VZ_CHECK_MSG(r.exit_code == 0 && r.err.empty(),
                          "VIBEZOO_LANG variant --help exit 0, clean stderr");
             VZ_CHECK_MSG(r.out != en_main.out,
@@ -340,7 +345,7 @@ int main() {
                          "install status: " + status);
             VZ_CHECK_MSG(j["errors"].empty(), "install errors empty");
         }
-        VZ_CHECK_MSG(std::filesystem::exists(bin_dir / "vibezoo.exe"),
+        VZ_CHECK_MSG(std::filesystem::exists(bin_dir / kInstalledBinaryName),
                      "installed binary exists");
         VZ_CHECK_MSG(std::filesystem::exists(settings), "mcp_settings.json written");
 
@@ -451,7 +456,7 @@ int main() {
         VZ_CHECK_MSG(modes_after.find("slug: foreign-mode") != std::string::npos &&
                          modes_after.find("slug: code") == std::string::npos,
                      "uninstall preserves foreign mode and removes VibeZoo modes");
-        VZ_CHECK_MSG(std::filesystem::exists(bin_dir / "vibezoo.exe"),
+        VZ_CHECK_MSG(std::filesystem::exists(bin_dir / kInstalledBinaryName),
                      "uninstall leaves binary in place");
         const vztest::RunResult again =
             vztest::run_exe(exe,

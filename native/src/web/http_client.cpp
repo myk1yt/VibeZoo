@@ -408,19 +408,6 @@ bool validate_http_headers(const std::vector<std::pair<std::string, std::string>
     return true;
 }
 
-#if !defined(_WIN32)
-bool proxy_transport_active(const HttpClientOptions& options) {
-    (void)options;
-    return false;
-}
-
-bool proxy_applies_to_url(std::string_view url, const HttpClientOptions& options) {
-    (void)url;
-    (void)options;
-    return false;
-}
-#endif
-
 // Redirect decision state machine (FIX-003), exposed so tests can cover the
 // HTTPS-to-HTTP downgrade without a TLS fixture.
 //   0 = follow (same origin, headers and body may be kept)

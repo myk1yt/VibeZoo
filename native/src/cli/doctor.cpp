@@ -719,12 +719,19 @@ ordered_json check_ipc_and_storage(const std::filesystem::path& workspace_root) 
     return make_check("ipc_and_storage", status, message, std::move(detail), remediation);
 }
 
-bool find_program_on_path(const char* exe_name) {
+bool find_program_on_path(const char* program_name) {
     const auto path_env = platform::getenv_utf8("PATH");
     if (!path_env) return false;
+#ifdef _WIN32
+    constexpr char kPathSep = ';';
+    const std::string exe_name = std::string(program_name) + ".exe";
+#else
+    constexpr char kPathSep = ':';
+    const std::string exe_name = program_name;
+#endif
     std::size_t start = 0;
     while (start <= path_env->size()) {
-        const std::size_t sep = path_env->find(';', start);
+        const std::size_t sep = path_env->find(kPathSep, start);
         std::string dir = path_env->substr(start, sep == std::string::npos ? std::string::npos
                                                                            : sep - start);
         while (!dir.empty() && (dir.front() == ' ' || dir.front() == '"')) dir.erase(dir.begin());
@@ -744,9 +751,9 @@ bool find_program_on_path(const char* exe_name) {
 // FIX-067: optional tools are informational only (never degraded).
 ordered_json check_optional_tools() {
     ordered_json detail = ordered_json::object();
-    const bool git = find_program_on_path("git.exe");
-    const bool tesseract = find_program_on_path("tesseract.exe");
-    const bool pdftotext = find_program_on_path("pdftotext.exe");
+    const bool git = find_program_on_path("git");
+    const bool tesseract = find_program_on_path("tesseract");
+    const bool pdftotext = find_program_on_path("pdftotext");
     bool exa_set = false;
     if (const auto env = platform::getenv_utf8("EXA_API_KEY"); env && !env->empty()) exa_set = true;
     if (!exa_set) {
