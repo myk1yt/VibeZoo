@@ -2106,19 +2106,24 @@ async function main() {
     }
   });
 
-  await test('whiteboard: pen color palette wires brush, rect, and text colors', () => {
+  await test('whiteboard: pen color popover wired to tool carets (split tool buttons)', () => {
     const panels = new VisualVibePanels();
     try {
       const html = panels.whiteboardHtml();
-      assert.ok(html.includes('id="penColor"'), 'color input present in toolbar');
-      assert.ok(html.includes('class="swatch" data-color="#ff6b6b"'), 'preset swatch present');
-      assert.ok(html.includes('var penColor = '), 'pen color state exists');
+      assert.ok(html.includes('id="colorPopover"'), 'color popover present');
+      assert.ok(html.includes('class="tool-caret" data-for="draw"'), 'draw caret present');
+      assert.ok(html.includes('class="tool-caret" data-for="rect"'), 'rect caret present');
+      assert.ok(html.includes('class="tool-caret" data-for="text"'), 'text caret present');
+      assert.ok(html.includes('class="chip"'), 'live color chip present on tools');
+      assert.ok(html.includes('id="penColor"'), 'custom color input preserved');
+      assert.ok(html.includes('id="presetGrid"'), 'preset grid mount present');
+      assert.ok(html.includes('#ff6b6b'), 'preset red defined');
       assert.ok(html.includes('function setPenColor'), 'setPenColor helper exists');
       assert.ok(html.includes('canvas.freeDrawingBrush.color = c;'), 'brush color follows palette');
       assert.ok(html.includes('stroke: penColor'), 'rect stroke follows palette');
       assert.ok(html.includes('fill: penColor'), 'text fill follows palette');
-      assert.ok(html.includes("addEventListener('input'"), 'palette input wired');
-      assert.ok(html.includes("querySelectorAll('#toolbar .swatch')"), 'swatch buttons wired');
+      assert.ok(html.includes('function openPopover'), 'popover opener exists');
+      assert.ok(html.includes('closePopover(false)'), 'cancel/revert path exists');
     } finally {
       panels.dispose();
     }

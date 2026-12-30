@@ -1207,20 +1207,116 @@ export class VisualVibePanels {
     const nonce = newNonce();
     const csp = whiteboardCsp(cspSourceOf(webview), nonce);
     const fabricUri = escapeHtml(this.fabricScriptUri(webview));
+    const presets = [
+      { c: '#ffffff', n: vscode.l10n.t('White') },
+      { c: '#ff6b6b', n: vscode.l10n.t('Red') },
+      { c: '#ffd700', n: vscode.l10n.t('Yellow') },
+      { c: '#6acb6a', n: vscode.l10n.t('Green') },
+      { c: '#4ec9ff', n: vscode.l10n.t('Blue') },
+      { c: '#000000', n: vscode.l10n.t('Black') },
+    ];
+    const toolColorTitles = {
+      draw: vscode.l10n.t('Draw color'),
+      rect: vscode.l10n.t('Rectangle color'),
+      text: vscode.l10n.t('Text color'),
+    };
     return `<!DOCTYPE html>
 <html ${webviewRootAttrs()}><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { overflow: hidden; background: #1e1e1e; }
-  #toolbar { position: fixed; top: 10px; inset-inline-start: 10px; z-index: 10; display: flex; gap: 6px; }
-  #toolbar button { padding: 6px 12px; background: #3c3c3c; color: #ccc; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
-  #toolbar button:hover { background: #505050; }
-  #toolbar .color-group { display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 8px; }
-  #toolbar .color-label { font-size: 12px; color: #999; }
-  #toolbar #penColor { width: 30px; height: 26px; padding: 0 2px; border: 1px solid #555; border-radius: 4px; background: #3c3c3c; cursor: pointer; }
-  #toolbar .swatch { width: 18px; height: 18px; border: 1px solid #555; border-radius: 3px; cursor: pointer; padding: 0; }
+  :root{
+    --bg:#1e1e1e; --chrome:#252526; --chrome-2:#2d2d30; --chrome-3:#37373d;
+    --border:#3c3c3c; --border-strong:#454545;
+    --fg:#cccccc; --fg-dim:#9d9d9d; --fg-faint:#808080;
+    --accent:#3794ff; --danger:#f14c4c;
+    --pen:#ffffff;            /* live stroke color, set from JS */
+    --radius:4px;
+  }
+  body { overflow: hidden; background: var(--bg); font-family: sans-serif; }
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+  button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+
+  /* toolbar */
+  #toolbar{position:fixed;inset-block-start:0;inset-inline-start:0;inset-inline-end:0;height:36px;display:flex;align-items:stretch;gap:2px;background:var(--chrome);
+    border-block-end:1px solid var(--border);padding-inline:6px;user-select:none;z-index:10}
+  .cluster{display:flex;align-items:stretch;gap:2px}
+  .spacer{flex:1}
+  .vsep{width:1px;background:var(--border);margin-block:8px;margin-inline:6px}
+
+  /* split tool button */
+  .tool{display:flex;align-items:stretch}
+  .tool-main{position:relative;display:flex;align-items:center;gap:6px;
+    padding-block:0;padding-inline:10px 6px;border-radius:var(--radius);color:var(--fg);white-space:nowrap}
+  .tool-main:hover{background:var(--chrome-2)}
+  .tool-main .glyph{font-size:14px;line-height:1}
+  .tool-main .label{font-size:12px;padding-block-end:3px}
+  .tool.is-active .tool-main{background:var(--chrome-3);box-shadow:inset 0 2px 0 0 var(--accent)}
+  .tool-main .chip{position:absolute;inset-inline-start:10px;bottom:3px;inline-size:16px;height:3px;
+    border-radius:2px;background:var(--pen);
+    box-shadow:0 0 0 1px rgba(130,130,130,.55);transition:background-color .1s ease}
+  .tool-caret{display:flex;align-items:center;justify-content:center;inline-size:24px;
+    border-inline-start:1px solid var(--border);border-radius:var(--radius);color:var(--fg-dim)}
+  .tool-caret:hover{background:var(--chrome-2);color:var(--fg)}
+  .tool.is-active .tool-caret{border-inline-start-color:var(--border-strong)}
+  .caret-tri{inline-size:0;block-size:0;border-inline:4px solid transparent;border-block-start:5px solid currentColor;
+    transition:transform .12s ease}
+  .tool-caret[aria-expanded="true"] .caret-tri{transform:rotate(180deg)}
+
+  /* plain action buttons */
+  .act{display:flex;align-items:center;gap:6px;padding-inline:10px;border-radius:var(--radius);color:var(--fg);white-space:nowrap}
+  .act:hover{background:var(--chrome-2)}
+  .act.danger:hover{background:rgba(241,76,76,.15);color:#ff9c9c}
+
+  /* color popover */
+  #colorPopover{position:fixed;z-index:50;min-inline-size:216px;background:var(--chrome);
+    border:1px solid var(--border-strong);border-radius:6px;
+    box-shadow:0 10px 28px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.45);
+    padding:10px 12px 12px;color:var(--fg);user-select:none}
+  #colorPopover[data-side="down"]{transform-origin:top center;--pop-drift:-3px}
+  #colorPopover[data-side="up"]{transform-origin:bottom center;--pop-drift:3px}
+  #colorPopover.anim-in{animation:pop-in .14s ease-out}
+  @keyframes pop-in{from{opacity:0;transform:scale(.96) translateY(var(--pop-drift))}
+    to{opacity:1;transform:scale(1) translateY(0)}}
+  @media (prefers-reduced-motion:reduce){#colorPopover.anim-in{animation:none}}
+
+  .pop-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-block-end:8px}
+  .pop-title{font-size:12px;font-weight:600;color:var(--fg)}
+  .pop-close{inline-size:24px;block-size:24px;flex:none;display:flex;align-items:center;justify-content:center;
+    border-radius:var(--radius);color:var(--fg-dim);font-size:14px;line-height:1}
+  .pop-close:hover{background:var(--chrome-2);color:var(--fg)}
+
+  .swatches{display:grid;grid-template-columns:repeat(6,24px);gap:6px}
+  .swatch{inline-size:24px;block-size:24px;border-radius:var(--radius);background:var(--c);
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,.28)}
+  .swatch:hover{box-shadow:inset 0 0 0 1px rgba(255,255,255,.55)}
+  .swatch.is-sel{box-shadow:0 0 0 2px var(--accent),inset 0 0 0 1px rgba(0,0,0,.45)}
+  .swatch:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
+
+  .pop-divider{block-size:1px;background:var(--border);margin-block:10px}
+
+  .custom-row{display:flex;align-items:center;gap:8px;padding:4px 6px;margin-inline:-6px;
+    border-radius:var(--radius);cursor:pointer}
+  .custom-row:hover{background:var(--chrome-2)}
+  .custom-swatch{position:relative;inline-size:24px;block-size:24px;flex:none;border-radius:var(--radius);
+    overflow:hidden;background:var(--pen);box-shadow:inset 0 0 0 1px var(--border-strong)}
+  .custom-swatch input{appearance:none;-webkit-appearance:none;position:absolute;inset:0;
+    inline-size:100%;block-size:100%;border:0;padding:0;margin:0;background:none;cursor:pointer}
+  .custom-swatch input::-webkit-color-swatch-wrapper{padding:0}
+  .custom-swatch input::-webkit-color-swatch{border:0;border-radius:0}
+
+  .recent-head{font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--fg-dim);margin-block:0 6px}
+  .recent-row{display:flex;flex-wrap:wrap;gap:6px}
+
+  /* anchor notch; --notch-x is computed by JS in physical px from the popover's left edge */
+  .notch{position:absolute;inline-size:10px;block-size:10px;left:var(--notch-x,50%);
+    background:var(--chrome);transform:rotate(45deg)}
+  #colorPopover[data-side="down"] .notch{inset-block-start:-6px;
+    border-inline-start:1px solid var(--border-strong);border-block-start:1px solid var(--border-strong)}
+  #colorPopover[data-side="up"] .notch{inset-block-end:-6px;
+    border-inline-end:1px solid var(--border-strong);border-block-end:1px solid var(--border-strong)}
+
   #error-overlay { display: none; position: fixed; inset: 0; z-index: 100; background: #1e1e1e; color: #f44747; justify-content: center; align-items: center; flex-direction: column; gap: 12px; font-family: sans-serif; }
   #error-overlay.show { display: flex; }
   canvas { display: block; }
@@ -1232,25 +1328,64 @@ export class VisualVibePanels {
   <p>${vscode.l10n.t('The bundled Fabric.js file could not be loaded. Reinstall the VibeZoo extension.')}</p>
 </div>
 <div id="toolbar">
-  <button id="btnDraw" data-mode="draw">${vscode.l10n.t('✏️ Draw')}</button>
-  <button id="btnRect" data-mode="rect">${vscode.l10n.t('⬜ Rectangle')}</button>
-  <button id="btnText" data-mode="text">${vscode.l10n.t('📝 Text')}</button>
-  <button id="btnSelect" data-mode="select">${vscode.l10n.t('🖱️ Select')}</button>
-  <button id="btnCapture">${vscode.l10n.t('📸 Capture')}</button>
-  <button id="btnImage">${vscode.l10n.t('📷 Image')}</button>
-  <button id="btnDelete">${vscode.l10n.t('🗑️ Delete Selected')}</button>
-  <button id="btnClear">${vscode.l10n.t('🧹 Clear All')}</button>
-  <span class="color-group">
-    <span class="color-label">${vscode.l10n.t('Pen color')}</span>
-    <input type="color" id="penColor" value="#ffffff">
-    <button class="swatch" data-color="#ffffff" style="background:#ffffff" title="#ffffff"></button>
-    <button class="swatch" data-color="#ff6b6b" style="background:#ff6b6b" title="#ff6b6b"></button>
-    <button class="swatch" data-color="#ffd700" style="background:#ffd700" title="#ffd700"></button>
-    <button class="swatch" data-color="#6acb6a" style="background:#6acb6a" title="#6acb6a"></button>
-    <button class="swatch" data-color="#4ec9ff" style="background:#4ec9ff" title="#4ec9ff"></button>
-    <button class="swatch" data-color="#000000" style="background:#000000" title="#000000"></button>
-  </span>
+  <div class="cluster" role="toolbar" aria-label="${vscode.l10n.t('🎨 VibeZoo Whiteboard')}">
+    <div class="tool is-active" data-tool="draw">
+      <button class="tool-main" id="btnDraw" aria-pressed="true" title="${vscode.l10n.t('✏️ Draw')}">
+        <span class="glyph" aria-hidden="true">✏️</span><span class="label">${vscode.l10n.t('✏️ Draw')}</span><span class="chip" aria-hidden="true"></span>
+      </button>
+      <button class="tool-caret" data-for="draw" title="${vscode.l10n.t('Draw color')}" aria-label="${vscode.l10n.t('Draw color')}" aria-haspopup="dialog" aria-expanded="false">
+        <span class="caret-tri" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="tool" data-tool="rect">
+      <button class="tool-main" id="btnRect" aria-pressed="false" title="${vscode.l10n.t('⬜ Rectangle')}">
+        <span class="glyph" aria-hidden="true">⬜</span><span class="label">${vscode.l10n.t('⬜ Rectangle')}</span><span class="chip" aria-hidden="true"></span>
+      </button>
+      <button class="tool-caret" data-for="rect" title="${vscode.l10n.t('Rectangle color')}" aria-label="${vscode.l10n.t('Rectangle color')}" aria-haspopup="dialog" aria-expanded="false">
+        <span class="caret-tri" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="tool" data-tool="text">
+      <button class="tool-main" id="btnText" aria-pressed="false" title="${vscode.l10n.t('📝 Text')}">
+        <span class="glyph" aria-hidden="true">📝</span><span class="label">${vscode.l10n.t('📝 Text')}</span><span class="chip" aria-hidden="true"></span>
+      </button>
+      <button class="tool-caret" data-for="text" title="${vscode.l10n.t('Text color')}" aria-label="${vscode.l10n.t('Text color')}" aria-haspopup="dialog" aria-expanded="false">
+        <span class="caret-tri" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="tool" data-tool="select">
+      <button class="tool-main" id="btnSelect" aria-pressed="false" title="${vscode.l10n.t('🖱️ Select')}">
+        <span class="glyph" aria-hidden="true">🖱️</span><span class="label">${vscode.l10n.t('🖱️ Select')}</span>
+      </button>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <div class="cluster">
+    <button class="act" id="btnCapture" title="${vscode.l10n.t('📸 Capture')}">📸<span class="label">${vscode.l10n.t('📸 Capture')}</span></button>
+    <button class="act" id="btnImage" title="${vscode.l10n.t('📷 Image')}">📷<span class="label">${vscode.l10n.t('📷 Image')}</span></button>
+    <span class="vsep" aria-hidden="true"></span>
+    <button class="act danger" id="btnDelete" title="${vscode.l10n.t('🗑️ Delete Selected')}">🗑️<span class="label">${vscode.l10n.t('🗑️ Delete Selected')}</span></button>
+    <button class="act danger" id="btnClear" title="${vscode.l10n.t('🧹 Clear All')}">🧹<span class="label">${vscode.l10n.t('🧹 Clear All')}</span></button>
+  </div>
   <input type="file" id="imgInput" accept="image/*" style="display:none">
+</div>
+<div id="colorPopover" data-side="down" role="dialog" aria-label="${vscode.l10n.t('Draw color')}" hidden>
+  <div class="pop-head">
+    <span class="pop-title" id="popTitle">${vscode.l10n.t('Draw color')}</span>
+    <button class="pop-close" id="popClose" aria-label="${vscode.l10n.t('Close color picker')}" title="${vscode.l10n.t('Close color picker')}">×</button>
+  </div>
+  <div class="swatches" id="presetGrid"></div>
+  <div class="pop-divider" aria-hidden="true"></div>
+  <label class="custom-row" for="penColor">
+    <span class="custom-swatch" aria-hidden="true"><input type="color" id="penColor" value="#ffffff"></span>
+    <span>${vscode.l10n.t('Custom color…')}</span>
+  </label>
+  <div class="pop-divider" id="recentDivider" aria-hidden="true" hidden></div>
+  <div id="recentBlock" hidden>
+    <div class="recent-head">${vscode.l10n.t('Recent')}</div>
+    <div class="recent-row" id="recentRow"></div>
+  </div>
+  <span class="notch" aria-hidden="true"></span>
 </div>
 <canvas id="c"></canvas>
 <script nonce="${nonce}">
@@ -1330,14 +1465,98 @@ export class VisualVibePanels {
       height: window.innerHeight,
       backgroundColor: '#1e1e1e'
     });
-    canvas.freeDrawingBrush.color = '#ffffff';
     canvas.freeDrawingBrush.width = 3;
 
-    // ── 펜 색상 (파레트 + 커스텀 색상) ──
+    // ── 펜 색상 상태 + 색상 팝오버 (툴 캐럿에서 열림) ──
     var penColor = '#ffffff';
+    var recentColors = [];
+    var popOpenFor = null;
+    var savedColor = null;
+    var lastCaret = null;
+    var PRESETS = ${JSON.stringify(presets)};
+    var TOOL_COLOR_TITLES = ${JSON.stringify(toolColorTitles)};
+
     function setPenColor(c) {
       penColor = c;
       canvas.freeDrawingBrush.color = c;
+      document.documentElement.style.setProperty('--pen', c);
+      var input = document.getElementById('penColor');
+      if (input && input.value !== c) input.value = c;
+      document.querySelectorAll('#colorPopover .swatch').forEach(function (b) {
+        var sel = b.getAttribute('data-color') === c;
+        b.classList.toggle('is-sel', sel);
+        b.setAttribute('aria-pressed', String(sel));
+      });
+    }
+    function isPresetColor(h) { return PRESETS.some(function (p) { return p.c === h; }); }
+    function renderRecents() {
+      var row = document.getElementById('recentRow');
+      row.textContent = '';
+      recentColors.forEach(function (h) { row.appendChild(buildSwatch(h, h)); });
+      var empty = recentColors.length === 0;
+      document.getElementById('recentBlock').hidden = empty;
+      document.getElementById('recentDivider').hidden = empty;
+    }
+    function pushRecent(h) {
+      if (isPresetColor(h)) return;
+      recentColors = [h].concat(recentColors.filter(function (x) { return x !== h; })).slice(0, 8);
+      renderRecents();
+    }
+    function commitColor(h) { h = h.toLowerCase(); setPenColor(h); pushRecent(h); }
+    function buildSwatch(color, name) {
+      var b = document.createElement('button');
+      b.className = 'swatch';
+      b.setAttribute('data-color', color);
+      b.style.setProperty('--c', color);
+      b.title = name;
+      b.setAttribute('aria-label', name);
+      b.setAttribute('aria-pressed', 'false');
+      b.addEventListener('click', function () { commitColor(color); closePopover(true); });
+      b.addEventListener('pointerenter', function () { if (popOpenFor) setPenColor(color); });
+      b.addEventListener('focusin', function () { if (popOpenFor) setPenColor(color); });
+      return b;
+    }
+    function buildPresetGrid() {
+      var grid = document.getElementById('presetGrid');
+      PRESETS.forEach(function (p) { grid.appendChild(buildSwatch(p.c, p.n)); });
+    }
+    function positionPopover(caret) {
+      var pop = document.getElementById('colorPopover');
+      var r = caret.getBoundingClientRect();
+      pop.style.left = '0px'; pop.style.top = '0px';
+      var pw = pop.offsetWidth, ph = pop.offsetHeight, gap = 8;
+      var side = 'down', top = r.bottom + gap;
+      if (window.innerHeight - r.bottom < ph + gap + 8 && r.top > ph + gap + 8) { side = 'up'; top = r.top - ph - gap; }
+      var left = r.left + r.width / 2 - pw / 2;
+      left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
+      var notchX = Math.max(14, Math.min(r.left + r.width / 2 - left, pw - 14));
+      pop.setAttribute('data-side', side);
+      pop.style.left = Math.round(left) + 'px';
+      pop.style.top = Math.round(top) + 'px';
+      pop.style.setProperty('--notch-x', Math.round(notchX) + 'px');
+    }
+    function openPopover(tool, caret) {
+      var pop = document.getElementById('colorPopover');
+      savedColor = penColor;
+      popOpenFor = tool;
+      lastCaret = caret || null;
+      document.getElementById('popTitle').textContent = TOOL_COLOR_TITLES[tool] || TOOL_COLOR_TITLES.draw;
+      document.querySelectorAll('.tool-caret').forEach(function (c) {
+        c.setAttribute('aria-expanded', String(c.getAttribute('data-for') === tool));
+      });
+      pop.hidden = false;
+      positionPopover(caret || document.querySelector('.tool-caret[data-for="' + tool + '"]'));
+      pop.classList.remove('anim-in'); void pop.offsetWidth; pop.classList.add('anim-in');
+      var sel = pop.querySelector('.swatch.is-sel') || pop.querySelector('.swatch');
+      if (sel) sel.focus();
+    }
+    function closePopover(commit) {
+      var pop = document.getElementById('colorPopover');
+      if (!popOpenFor) return;
+      if (!commit && savedColor) setPenColor(savedColor);
+      popOpenFor = null;
+      pop.hidden = true;
+      document.querySelectorAll('.tool-caret').forEach(function (c) { c.setAttribute('aria-expanded', 'false'); });
     }
 
     // ── 디바운스 유틸 ──
@@ -1646,6 +1865,17 @@ export class VisualVibePanels {
       }
     }
 
+    // ── 툴 활성화 (버튼 표시 + 캔버스 모드) ──
+    function activateTool(tool) {
+      setMode(tool);
+      document.querySelectorAll('#toolbar .tool').forEach(function (t) {
+        var active = t.getAttribute('data-tool') === tool;
+        t.classList.toggle('is-active', active);
+        var mainBtn = t.querySelector('.tool-main');
+        if (mainBtn) mainBtn.setAttribute('aria-pressed', String(active));
+      });
+    }
+
     function addRect() {
       canvas.add(new fabric.Rect({ left: 100, top: 100, width: 200, height: 150, fill: 'transparent', stroke: penColor, strokeWidth: 2 }));
     }
@@ -1686,21 +1916,40 @@ export class VisualVibePanels {
     }, ${RESIZE_DEBOUNCE_MS}));
 
     // ── 툴바 배선 (인라인 핸들러 금지: nonce CSP에서 차단됨) ──
-    document.getElementById('btnDraw').addEventListener('click', function () { setMode('draw'); });
-    document.getElementById('btnRect').addEventListener('click', function () { setMode('rect'); });
-    document.getElementById('btnText').addEventListener('click', function () { setMode('text'); });
-    document.getElementById('btnSelect').addEventListener('click', function () { setMode('select'); });
+    document.querySelectorAll('#toolbar .tool').forEach(function (toolEl) {
+      var tool = toolEl.getAttribute('data-tool');
+      var mainBtn = toolEl.querySelector('.tool-main');
+      if (mainBtn) mainBtn.addEventListener('click', function () { activateTool(tool); });
+      var caret = toolEl.querySelector('.tool-caret');
+      if (caret) caret.addEventListener('click', function () {
+        activateTool(tool);
+        if (popOpenFor === tool) closePopover(true); else openPopover(tool, caret);
+      });
+    });
     document.getElementById('btnCapture').addEventListener('click', function () { captureScreenshot(); });
     document.getElementById('btnDelete').addEventListener('click', function () { deleteSelected(); });
     document.getElementById('btnClear').addEventListener('click', function () { clearAll(); });
+    document.getElementById('popClose').addEventListener('click', function () { closePopover(true); });
     var penColorInput = document.getElementById('penColor');
-    penColorInput.addEventListener('input', function () { setPenColor(penColorInput.value); });
-    document.querySelectorAll('#toolbar .swatch').forEach(function (sw) {
-      sw.addEventListener('click', function () {
-        penColorInput.value = sw.getAttribute('data-color');
-        setPenColor(penColorInput.value);
-      });
+    penColorInput.addEventListener('input', function () { if (popOpenFor) setPenColor(penColorInput.value.toLowerCase()); });
+    penColorInput.addEventListener('change', function () { if (popOpenFor) commitColor(penColorInput.value); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && popOpenFor) { closePopover(false); if (lastCaret) lastCaret.focus(); }
     });
+    document.addEventListener('pointerdown', function (e) {
+      if (!popOpenFor) return;
+      if (e.target.closest('#colorPopover') || e.target.closest('.tool')) return;
+      closePopover(false);
+    }, true);
+    window.addEventListener('resize', function () {
+      if (!popOpenFor) return;
+      var caret = document.querySelector('.tool-caret[data-for="' + popOpenFor + '"]');
+      if (caret) positionPopover(caret);
+    });
+    buildPresetGrid();
+    renderRecents();
+    setPenColor(penColor);
+    activateTool('draw');
     var imgInput = document.getElementById('imgInput');
     document.getElementById('btnImage').addEventListener('click', function () { imgInput.click(); });
     imgInput.addEventListener('change', function () { addImage(imgInput); });
