@@ -15,8 +15,6 @@ using vztest::json;
 using vztest::RpcReply;
 using vztest::logf;
 
-int g_id = 10;
-
 std::string backup_dir_files(const std::filesystem::path& home) {
     // Collects .bak file names under ~/.vibezoo-backup for assertions.
     const std::filesystem::path root = home / ".vibezoo-backup";
