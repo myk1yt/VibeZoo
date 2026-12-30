@@ -185,6 +185,11 @@ export class McpConfigService {
       mcpServers: { ...existingServers, [serverKey]: mergedDef },
     };
 
+    if (this.isConfigUnchanged(existing, merged)) {
+      console.log(`[McpConfigService] Global MCP ${serverKey} 이미 최신 — 쓰기 스킵: ${globalPath}`);
+      return;
+    }
+
     this.backupExistingFile(globalPath);
     writeJsonAtomicSync(globalPath, merged as McpSettings);
 
@@ -227,6 +232,11 @@ export class McpConfigService {
       ...existing,
       mcpServers: { ...existingServers, [serverKey]: mergedDef },
     };
+
+    if (this.isConfigUnchanged(existing, merged)) {
+      console.log(`[McpConfigService] Project MCP ${serverKey} 이미 최신 — 쓰기 스킵: ${zooMCPPath}`);
+      return;
+    }
 
     this.backupExistingFile(zooMCPPath);
     writeJsonAtomicSync(zooMCPPath, merged as McpSettings);
@@ -307,6 +317,24 @@ export class McpConfigService {
     return value && typeof value === 'object' && !Array.isArray(value)
       ? (value as Record<string, any>)
       : {};
+  }
+
+  /**
+   * 병합 결과가 기존 파일과 실질 동일하면 쓰기를 생략한다. 키 순서 무관 비교.
+   * 활성화마다의 무조건 재작성은 Zoo Code의 mcp_settings.json 락과 경쟁을 일으키므로
+   * (멀티 윈도우 + alwaysAllow 토글), 내용이 같을 때는 백업/쓰기/mtime 갱신 전부 스킵.
+   */
+  private isConfigUnchanged(existing: Record<string, any> | null, merged: Record<string, any>): boolean {
+    if (!existing) return false;
+    const stable = (v: unknown): string => {
+      if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+      if (v && typeof v === 'object') {
+        return '{' + Object.keys(v as Record<string, unknown>).sort()
+          .map(k => JSON.stringify(k) + ':' + stable((v as Record<string, unknown>)[k])).join(',') + '}';
+      }
+      return JSON.stringify(v) ?? 'null';
+    };
+    return stable(existing) === stable(merged);
   }
 
   /** 기존 vibezoo 엔트리와 canonical 정의를 병합 */

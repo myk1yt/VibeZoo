@@ -1313,6 +1313,12 @@ async function main() {
     const baksAfter = fs.readdirSync(dir).filter((f) => f.startsWith('mcp_settings.json.bak.')).length;
     assert.strictEqual(baksAfter, baksBefore + 1, '.bak.<timestamp> created before write');
     assert.ok(noTempLeftovers(dir), 'atomic write leaves no temp leftovers');
+
+    const mtimeAfterFirst = fs.statSync(globalPath).mtimeMs;
+    svc.writeGlobalMcp(); // identical content — must skip write entirely (Zoo Code lock contention)
+    const baksAfterSecond = fs.readdirSync(dir).filter((f) => f.startsWith('mcp_settings.json.bak.')).length;
+    assert.strictEqual(baksAfterSecond, baksAfter, 'identical second write creates no extra .bak');
+    assert.strictEqual(fs.statSync(globalPath).mtimeMs, mtimeAfterFirst, 'identical second write does not touch mtime');
   });
 
   await test('McpConfigService: buildDefaultDefinition uses resolver binary path (vibezoo.binary.path)', () => {
