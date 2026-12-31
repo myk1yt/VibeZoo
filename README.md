@@ -46,16 +46,16 @@ The whiteboard itself has a single shared stroke color (preset palette + custom 
 
 | Item | Notes |
 |---|---|
-| OS | Windows 10 or 11 (x64), Linux (x64), macOS (Apple Silicon and Intel) |
+| OS | Windows 10 or 11 (x64), Linux (x64), macOS (Apple Silicon; Intel via `package:darwin-x64`) |
 | Editor | VS Code 1.90 or newer with the Zoo Code extension |
 | git | Recommended on `PATH`. `vz_audit(action="diff")` and `vz_code_graph(git_diff=true)` use it |
 | tesseract | Optional, on `PATH`. OCR for `vz_inspect_file`; skipped when missing |
 | pdftotext | Optional, on `PATH` (Poppler). PDF text extraction; skipped when missing |
-| EXA_API_KEY | Optional. Exa web search key for `vz_web` — an environment variable or a Windows Credential Manager entry named `VibeZoo:EXA_API_KEY`. Without it, `vz_web` falls back to DuckDuckGo |
+| EXA_API_KEY | Optional. Exa web search key for `vz_web`. Storage by OS: an environment variable; a Windows Credential Manager entry named `VibeZoo:EXA_API_KEY`; a macOS Keychain generic-password entry (service `VibeZoo`, account `EXA_API_KEY`); or `~/.vibezoo/credentials/EXA_API_KEY` on Linux (must be mode 0600). Without it, `vz_web` falls back to DuckDuckGo |
 
-v0.17.0 supports Windows, Linux, and macOS. Windows is fully supported. Linux (x64) and macOS (Apple Silicon and Intel) are supported in v0.17.0; whiteboard screen capture is available on Windows only, and on Linux and macOS `vz_whiteboard(action="capture")` reports that screen capture is not supported. The extension declares `"os": ["win32", "linux", "darwin"]`, and each release ships one VSIX per platform: `win32-x64`, `linux-x64`, `darwin-arm64`, and `darwin-x64` (named like `vibezoo-win32-x64-0.17.0.vsix`).
+v0.17.0 supports Windows, Linux, and macOS. Windows is fully supported. Linux (x64) and macOS (Apple Silicon) are supported in v0.17.0; whiteboard screen capture is available on Windows only (Linux can use grim/scrot when present), and where capture is unavailable `vz_whiteboard(action="capture")` reports that screen capture is not supported. The extension declares `"os": ["win32", "linux", "darwin"]`, and each release ships one VSIX per platform: `vibezoo-win32-x64-0.17.0.vsix`, `vibezoo-linux-x64-0.17.0.vsix`, and `vibezoo-darwin-arm64-0.17.0.vsix` (a `darwin-x64` VSIX can be built from source with `npm run package:darwin-x64`).
 
-After `vibezoo install`, `vibezoo` is available in new terminals: the installer adds `%USERPROFILE%\.vibezoo\bin` to your user `PATH` (restart your terminal to pick it up). When the user profile path is unsafe for cmd.exe, the installer tries the current user's 8.3 short-path alias; if neither is usable it fails closed (no shared-machine fallback directories) and asks you to set `VIBEZOO_HOME` to a user-owned space-free directory.
+After `vibezoo install` on Windows, `vibezoo` is available in new terminals: the installer adds `%USERPROFILE%\.vibezoo\bin` to your user `PATH` (restart your terminal to pick it up). On Linux and macOS the installer does not modify shell profiles; the MCP entry uses the absolute binary path, so nothing else is needed to run under Zoo Code. When the user profile path is unsafe for cmd.exe, the installer tries the current user's 8.3 short-path alias; if neither is usable it fails closed (no shared-machine fallback directories) and asks you to set `VIBEZOO_HOME` to a user-owned space-free directory.
 
 ## Install
 
@@ -63,7 +63,7 @@ There is no Marketplace listing. Install from the GitHub release in one of two w
 
 ### Option A: let Zoo Code install it (recommended)
 
-Paste this into a Zoo Code chat:
+Paste this into a Zoo Code chat (Windows example; on Linux/macOS replace `vibezoo.exe` with `vibezoo` and the VSIX name with the one for your platform):
 
 ```text
 Install VibeZoo for me:
@@ -76,26 +76,27 @@ Install VibeZoo for me:
 
 ### Option B: manual
 
-1. Download `vibezoo-win32-x64-0.17.0.vsix` and `vibezoo.exe` from the [latest release](https://github.com/myk1yt/VibeZoo/releases/latest).
+1. Download the VSIX and native binary for your platform from the [latest release](https://github.com/myk1yt/VibeZoo/releases/latest): `vibezoo-win32-x64-0.17.0.vsix` + `vibezoo.exe` on Windows, `vibezoo-linux-x64-0.17.0.vsix` + `vibezoo-linux-x64` on Linux, `vibezoo-darwin-arm64-0.17.0.vsix` + `vibezoo-darwin-arm64` on macOS. On Linux/macOS, `chmod +x` the binary after downloading.
 2. Install the extension:
    ```powershell
-   code --install-extension vibezoo-win32-x64-0.17.0.vsix
+   code --install-extension vibezoo-<platform>-0.17.0.vsix
    ```
-3. Restart VS Code. On activation the extension runs `vibezoo.exe install --tools zoo-code --json`, which copies the bundled binary to `%USERPROFILE%\.vibezoo\bin\vibezoo.exe`, registers the `vibezoo` MCP server in Zoo Code's global `mcp_settings.json` (stdio, `serve-stdio`; only the read-only `vz_code_graph` tool is auto-approved in `alwaysAllow`, you can add more tools yourself), and merges the 6 custom modes into `custom_modes.yaml`.
+3. Restart VS Code. On activation the extension runs the native installer (`vibezoo install --tools zoo-code --json`), which copies the bundled binary to `%USERPROFILE%\.vibezoo\bin\vibezoo.exe` on Windows or `~/.vibezoo/bin/vibezoo` on Linux/macOS, registers the `vibezoo` MCP server in Zoo Code's global `mcp_settings.json` (stdio, `serve-stdio`; only the read-only `vz_code_graph` tool is auto-approved in `alwaysAllow`, you can add more tools yourself), and merges the 6 custom modes into `custom_modes.yaml`.
 
-If you prefer to install without the extension, download `vibezoo.exe` alone and run:
+If you prefer to install without the extension, download the binary alone and run:
 
 ```powershell
-.\vibezoo.exe install --tools zoo-code
+.\vibezoo.exe install --tools zoo-code        # Windows
+./vibezoo install --tools zoo-code            # Linux / macOS
 ```
 
-`vibezoo install` registers `%USERPROFILE%\.vibezoo\bin` on your user `PATH` (no admin required); restart your terminal to use `vibezoo`.
+`vibezoo install` registers `%USERPROFILE%\.vibezoo\bin` on your user `PATH` on Windows (no admin required); restart your terminal to use `vibezoo`. On Linux and macOS the binary is not added to `PATH`; the MCP entry carries its absolute path.
 
 ### First run
 
 The "VibeZoo ready" notification appears only when the first-run install succeeds. If no binary can be found, VibeZoo shows an error notification with an **Install Native Binary** button (same as `VibeZoo: Install Native Binary` in the Command Palette). You can also point at a specific binary with the `vibezoo.binary.path` setting.
 
-`vibezoo install` creates `%USERPROFILE%\.vibezoo\config.json` on first install — the user settings file for the 6 tools (web search engines, audit patterns, refactor tuning). It is never overwritten by later installs; edit it freely and validate with `vibezoo config validate`. See [User configuration](#user-configuration) below.
+`vibezoo install` creates the user settings file `%USERPROFILE%\.vibezoo\config.json` on Windows (or `~/.vibezoo/config.json` on Linux/macOS) on first install — the user settings file for the 6 tools (web search engines, audit patterns, refactor tuning). It is never overwritten by later installs; edit it freely and validate with `vibezoo config validate`. See [User configuration](#user-configuration) below.
 
 On first activation in a workspace, three starter files are created if they do not already exist:
 
@@ -138,7 +139,7 @@ open the Image file path in the response, and transcribe what I wrote.
 
 ## User configuration
 
-Everything the tools do can be tuned in `%USERPROFILE%\.vibezoo\config.json` (created by `vibezoo install` on first install, with the built-in defaults). The binary only reads this file — delete it to reset everything to defaults.
+Everything the tools do can be tuned in `%USERPROFILE%\.vibezoo\config.json` on Windows (`~/.vibezoo/config.json` on Linux/macOS), created by `vibezoo install` on first install with the built-in defaults. The binary only reads this file — delete it to reset everything to defaults.
 
 - `web` — search engines: add your own (`html_scrape` or `json_api` type), override the built-in exa/ddg by reusing their names (a partial override such as `{"name":"ddg","url":"..."}` merges over the built-in engine), and set `search_order` for fallback chains. `web.accept_language` (default `en-US,en;q=0.9`) sets the `Accept-Language` header for page fetches. Engine `method` accepts `GET` or `POST`; `json_api` engines require `results_path`, `title_path`, and `link_path` (`snippet_path` is optional). Placeholders: `{query}`, `{max_results}`, `{env:NAME}` for credentials. Every engine URL still passes the SSRF deny-list.
 - `audit` — `secret_patterns` (your own key formats), `entropy_threshold`, `oversized_function_lines`, `god_class_methods`, `complexity_warn` (10), `complexity_high` (15), `max_nesting_depth` (4), `complexity_spike_delta` (2), and `allow_linter` (default `false`: `vz_audit(run_linter=true)` is opt-in for security).
@@ -186,7 +187,7 @@ The variable accepts `http://host:port` and `http://user:pass@host:port`. Withou
 Install `tesseract` and/or `pdftotext` (Poppler) and put them on `PATH`. Both are optional; everything else in `vz_inspect_file` works without them.
 
 **The model says the whiteboard is empty or unreadable**
-The whiteboard state is scoped per workspace at `%USERPROFILE%\.vibezoo\workspaces\<key>\whiteboard.json` (legacy fallback: `~/.vibezoo-whiteboard.json`), written by the extension panel (raster) or by `vz_whiteboard` itself. Open the VibeZoo whiteboard panel in the same VS Code window, draw something, then call `vz_whiteboard(action="read")` again. The response's `Image file:` line points to a PNG that vision models can open directly. Only the window of the workspace that invoked the tool opens the panel.
+The whiteboard state is scoped per workspace at `%USERPROFILE%\.vibezoo\workspaces\<key>\whiteboard.json` on Windows (`~/.vibezoo/workspaces/<key>/whiteboard.json` on Linux/macOS; legacy fallback: `~/.vibezoo-whiteboard.json`), written by the extension panel (raster) or by `vz_whiteboard` itself. Open the VibeZoo whiteboard panel in the same VS Code window, draw something, then call `vz_whiteboard(action="read")` again. The response's `Image file:` line points to a PNG that vision models can open directly. Only the window of the workspace that invoked the tool opens the panel.
 
 **A stale `vibezoo` entry in a project `.roo/mcp.json` shadows the global config**
 Both `vibezoo.exe install --tools zoo-code` and the extension remove VibeZoo entries from project `.roo/mcp.json`. If you manage that file by hand, delete the `vibezoo` server object.
@@ -194,17 +195,26 @@ Both `vibezoo.exe install --tools zoo-code` and the extension remove VibeZoo ent
 ## For contributors
 
 ```powershell
-# Native binary (CMake, C++20, MSVC)
-tools\build_native.bat build   # build
+# Native binary (CMake, C++20)
+tools\build_native.bat build   # Windows: build
 tools\build_native.bat test    # ctest (build first; this only runs tests)
+
+# Linux / macOS
+tools/build_native.sh build    # Ninja + clang++/g++ autodetect
+tools/build_native.sh test
+tools/build_native.sh ci       # configure with -Werror (mirrors CI)
 
 # Extension
 cd extension
 npm install
 npm run compile
 npm test
-npm run package:win32-x64   # copies native/build/vibezoo.exe into bin/ and builds the VSIX
+npm run package:win32-x64    # copies native/build/vibezoo.exe into bin/ and builds the VSIX
+npm run package:linux-x64    # same for native/build/vibezoo
+npm run package:darwin-arm64
 ```
+
+CI builds all three platforms on every push (`.github/workflows/ci.yml`): Windows MSVC, Ubuntu (clang, glibc iconv), and macOS arm64 (clang, libiconv). Tag pushes additionally package one VSIX per platform and upload the native binaries as artifacts.
 
 Vendored third-party licenses are listed in [native/third_party/README.md](native/third_party/README.md).
 
