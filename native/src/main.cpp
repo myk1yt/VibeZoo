@@ -29,6 +29,7 @@
 
 namespace {
 
+#ifdef _WIN32
 std::vector<std::string> to_utf8_args(int argc, wchar_t** wargv) {
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc));
@@ -37,6 +38,7 @@ std::vector<std::string> to_utf8_args(int argc, wchar_t** wargv) {
     }
     return args;
 }
+#endif
 
 std::vector<std::string> to_utf8_args(int argc, char** argv) {
     std::vector<std::string> args;

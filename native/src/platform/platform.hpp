@@ -1,6 +1,6 @@
 // VibeZoo native -- SOLE OS boundary API.
 // Everything above this header speaks UTF-8 std::string / std::filesystem::path.
-// Windows-only implementation for now; POSIX side is a compiling honest stub.
+// Win32 implementation in platform_win32.cpp, POSIX in platform_posix.cpp.
 #pragma once
 
 #include <cstddef>
@@ -29,6 +29,12 @@ bool is_debug();
 // ---------------------------------------------------------------------------
 std::wstring utf8_to_utf16(std::string_view utf8);
 std::string utf16_to_utf8(std::wstring_view utf16);
+
+// Legacy codepage -> UTF-8 (FIX-053 POSIX parity). codepage uses Windows
+// numbering (949, 932, 51932, 936, 54936, 950, 1252). Strict: any invalid
+// input byte fails the whole conversion (MB_ERR_INVALID_CHARS parity).
+// Empty input yields an empty result and returns true.
+bool legacy_codepage_to_utf8(unsigned codepage, std::string_view input, std::string& out);
 
 std::filesystem::path path_from_utf8(std::string_view utf8);
 std::string path_to_utf8(const std::filesystem::path& path);

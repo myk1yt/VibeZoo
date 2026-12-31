@@ -68,10 +68,10 @@ bool is_valid_ocr_lang(std::string_view lang) {
     return true;
 }
 
-OcrResult run_once(const std::filesystem::path& image_path, const std::wstring& lang) {
+OcrResult run_once(const std::filesystem::path& image_path, const std::string& lang) {
     OcrResult result;
     platform::ProcessSpec spec;
-    std::wstring resolved;
+    std::string resolved;
     const auto& configured = settings::instance().inspect.tesseract_path;
     if (!configured.empty()) {
         const std::filesystem::path path = platform::path_from_utf8(configured);
@@ -81,9 +81,9 @@ OcrResult run_once(const std::filesystem::path& image_path, const std::wstring& 
             result.error = "configured tesseract_path must be an absolute path to an existing file";
             return result;
         }
-        resolved = path.wstring();
+        resolved = platform::path_to_utf8(path);
     } else {
-        resolved = platform::resolve_executable(L"tesseract");
+        resolved = platform::resolve_executable("tesseract");
     }
     if (resolved.empty()) {
         result.available = false;
@@ -91,7 +91,7 @@ OcrResult run_once(const std::filesystem::path& image_path, const std::wstring& 
         return result;
     }
     spec.command = resolved;
-    spec.args = {image_path.wstring(), L"stdout", L"-l", lang};
+    spec.args = {platform::path_to_utf8(image_path), "stdout", "-l", lang};
     spec.timeout_ms = 10000;
     spec.max_output_bytes = 1024 * 1024;
 
@@ -135,17 +135,14 @@ OcrResult run_ocr(const std::filesystem::path& image_path, std::string_view lang
         invalid.error = "invalid ocr_lang";
         return invalid;
     }
-    std::wstring wide_lang = platform::utf8_to_utf16(requested);
-    if (wide_lang.empty()) wide_lang = L"eng";
-
-    OcrResult first = run_once(image_path, wide_lang);
+    OcrResult first = run_once(image_path, requested);
     if (!first.available) return first;
     first.language = requested;
     if (first.ok) return first;
 
     // A timeout already burned the full 10 s budget: skip the second retry.
     if (allow_english_fallback && requested != "eng" && !first.timed_out) {
-        OcrResult second = run_once(image_path, L"eng");
+        OcrResult second = run_once(image_path, "eng");
         if (second.ok) {
             second.language = "eng";
             return second;

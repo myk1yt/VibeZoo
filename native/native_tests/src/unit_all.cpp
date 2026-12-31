@@ -13,10 +13,14 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 #include "ast/ast_engine.hpp"
 #include "cli/doctor.hpp"
@@ -394,22 +398,22 @@ void suite_platform(const std::filesystem::path& root) {
 
     // resolve_executable: PATH-only resolution returns an absolute path that
     // exists, and ProcessRunner rejects bare names fail-closed.
-    const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+    const std::string git = vibezoo::platform::resolve_executable("git");
     if (!git.empty()) {
-        VZ_CHECK_MSG(git.find(L':') != std::wstring::npos || git.find(L'\\') == 0 ||
-                         git.find(L'/') == 0,
+        VZ_CHECK_MSG(git.find(':') != std::string::npos || git.find('\\') == 0 ||
+                         git.find('/') == 0,
                      "resolved git is absolute");
         std::error_code fec;
-        VZ_CHECK_MSG(std::filesystem::exists(std::filesystem::path(git), fec),
+        VZ_CHECK_MSG(std::filesystem::exists(vibezoo::platform::path_from_utf8(git), fec),
                      "resolved git exists");
     }
-    VZ_CHECK_MSG(vibezoo::platform::resolve_executable(L"definitely-not-a-real-tool-xyz").empty(),
+    VZ_CHECK_MSG(vibezoo::platform::resolve_executable("definitely-not-a-real-tool-xyz").empty(),
                  "unknown bare name resolves to empty");
     bool bare_rejected = false;
     try {
         vibezoo::platform::ProcessSpec bare;
-        bare.command = L"git";
-        bare.args = {L"--version"};
+        bare.command = "git";
+        bare.args = {"--version"};
         vibezoo::platform::ProcessRunner::run(bare);
     } catch (const std::exception&) {
         bare_rejected = true;
@@ -470,7 +474,8 @@ void suite_platform(const std::filesystem::path& root) {
     // long as the grandchild lived, ~30 s for the ping helper).
     {
         vibezoo::platform::ProcessSpec spec;
-        spec.command = std::filesystem::path(VIBEZOO_GRANDCHILD_SPAWNER_PATH).wstring();
+        spec.command = vibezoo::platform::path_to_utf8(
+            std::filesystem::path(VIBEZOO_GRANDCHILD_SPAWNER_PATH));
         spec.timeout_ms = 3000;
         const auto start = std::chrono::steady_clock::now();
         const vibezoo::platform::ProcessResult res = vibezoo::platform::ProcessRunner::run(spec);
@@ -487,17 +492,13 @@ void suite_platform(const std::filesystem::path& root) {
     // ---- FIX-022 / FIX-024 regressions ------------------------------------
     {
         namespace fs = std::filesystem;
-        const auto read_env_wide = [](const wchar_t* name) -> std::optional<std::wstring> {
-            const DWORD n = ::GetEnvironmentVariableW(name, nullptr, 0);
-            if (n == 0) return std::nullopt;
-            std::wstring v(n, L'\0');
-            const DWORD w = ::GetEnvironmentVariableW(name, v.data(), n);
-            if (w == 0 || w >= n) return std::nullopt;
-            v.resize(w);
-            return v;
+        const auto read_env_wide = [](const wchar_t* name) {
+            return vztest::get_env(std::wstring(name));
         };
-        std::wstring cmd_exe = vibezoo::platform::resolve_executable(L"cmd");
-        if (cmd_exe.empty()) cmd_exe = L"C:\\Windows\\System32\\cmd.exe";
+#ifdef _WIN32
+        std::string cmd_exe = vibezoo::platform::resolve_executable("cmd");
+        if (cmd_exe.empty()) cmd_exe = "C:\\Windows\\System32\\cmd.exe";
+#endif
 
         // (a) Allowlist environment: secrets set in the parent never reach the
         // child; allowlisted vars and extra_env do.
@@ -509,38 +510,51 @@ void suite_platform(const std::filesystem::path& root) {
             std::vector<std::pair<std::wstring, std::optional<std::wstring>>> saved;
             for (const auto& n : secret_names) {
                 saved.emplace_back(n, read_env_wide(n.c_str()));
-                ::SetEnvironmentVariableW(n.c_str(), L"secret_test");
+                vztest::set_env(n, std::wstring(L"secret_test"));
             }
             vibezoo::platform::ProcessSpec spec;
+#ifdef _WIN32
             spec.command = cmd_exe;
-            spec.args = {L"/c", L"set"};
+            spec.args = {"/c", "set"};
+#else
+            // POSIX: /usr/bin/env prints the child's environment like cmd /c set.
+            spec.command = vibezoo::platform::resolve_executable("env");
+            spec.args = {};
+#endif
             spec.timeout_ms = 10000;
-            spec.extra_env = {{L"VZ_EXTRA_PROBE", L"extra_value"}};
-            const auto res = vibezoo::platform::ProcessRunner::run(spec);
-            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0, "cmd /c set env probe runs");
-            std::string leaked;
-            for (const auto& n : secret_names) {
-                const std::string needle = vibezoo::platform::utf16_to_utf8(n) + "=";
-                if (res.stdout_text.find(needle) != std::string::npos) leaked = needle;
+            spec.extra_env = {{"VZ_EXTRA_PROBE", "extra_value"}};
+            if (!spec.command.empty()) {
+                const auto res = vibezoo::platform::ProcessRunner::run(spec);
+                VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0, "env probe child runs");
+                std::string leaked;
+                for (const auto& n : secret_names) {
+                    const std::string needle = vibezoo::platform::utf16_to_utf8(n) + "=";
+                    if (res.stdout_text.find(needle) != std::string::npos) leaked = needle;
+                }
+                VZ_CHECK_MSG(leaked.empty(),
+                             "secret env vars are not inherited by children: " + leaked);
+#ifdef _WIN32
+                VZ_CHECK_MSG(res.stdout_text.find("SystemRoot=") != std::string::npos ||
+                                 res.stdout_text.find("SYSTEMROOT=") != std::string::npos,
+                             "allowlisted SystemRoot is present");
+#endif
+                VZ_CHECK_MSG(res.stdout_text.find("PATH=") != std::string::npos ||
+                                 res.stdout_text.find("Path=") != std::string::npos,
+                             "allowlisted PATH is present");
+                VZ_CHECK_MSG(res.stdout_text.find("VZ_EXTRA_PROBE=extra_value") != std::string::npos,
+                             "extra_env entries reach the child");
+                vibezoo::platform::ProcessSpec inherit_spec = spec;
+                inherit_spec.inherit_secrets = true;
+                inherit_spec.extra_env.clear();
+                const auto inherit_res = vibezoo::platform::ProcessRunner::run(inherit_spec);
+                VZ_CHECK_MSG(
+                    inherit_res.stdout_text.find("EXA_API_KEY=secret_test") != std::string::npos,
+                    "inherit_secrets=true still passes the full parent env");
+            } else {
+                VZ_CHECK_MSG(false, "env probe command is resolvable");
             }
-            VZ_CHECK_MSG(leaked.empty(), "secret env vars are not inherited by children: " + leaked);
-            VZ_CHECK_MSG(res.stdout_text.find("SystemRoot=") != std::string::npos ||
-                             res.stdout_text.find("SYSTEMROOT=") != std::string::npos,
-                         "allowlisted SystemRoot is present");
-            VZ_CHECK_MSG(res.stdout_text.find("PATH=") != std::string::npos ||
-                             res.stdout_text.find("Path=") != std::string::npos,
-                         "allowlisted PATH is present");
-            VZ_CHECK_MSG(res.stdout_text.find("VZ_EXTRA_PROBE=extra_value") != std::string::npos,
-                         "extra_env entries reach the child");
-            vibezoo::platform::ProcessSpec inherit_spec = spec;
-            inherit_spec.inherit_secrets = true;
-            inherit_spec.extra_env.clear();
-            const auto inherit_res = vibezoo::platform::ProcessRunner::run(inherit_spec);
-            VZ_CHECK_MSG(
-                inherit_res.stdout_text.find("EXA_API_KEY=secret_test") != std::string::npos,
-                "inherit_secrets=true still passes the full parent env");
             for (const auto& [name, value] : saved) {
-                ::SetEnvironmentVariableW(name.c_str(), value ? value->c_str() : nullptr);
+                vztest::set_env(name, value);
             }
         }
 
@@ -548,22 +562,30 @@ void suite_platform(const std::filesystem::path& root) {
         // grandchild holding the stdin read end: run() must return bounded.
         {
             vibezoo::platform::ProcessSpec spec;
+#ifdef _WIN32
             spec.command = cmd_exe;
-            spec.args = {L"/c", L"exit", L"0"};
-            spec.stdin_data = std::string(64 * 1024, 'x');
-            spec.timeout_ms = 5000;
-            const auto start = std::chrono::steady_clock::now();
-            const auto res = vibezoo::platform::ProcessRunner::run(spec);
-            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now() - start)
-                                     .count();
-            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 && ms < 3000,
-                         "64KiB stdin with an immediate-exit child returns without deadlock (" +
-                             std::to_string(ms) + " ms)");
+            spec.args = {"/c", "exit", "0"};
+#else
+            spec.command = vibezoo::platform::resolve_executable("true");
+            spec.args = {};
+#endif
+            if (!spec.command.empty()) {
+                spec.stdin_data = std::string(64 * 1024, 'x');
+                spec.timeout_ms = 5000;
+                const auto start = std::chrono::steady_clock::now();
+                const auto res = vibezoo::platform::ProcessRunner::run(spec);
+                const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count();
+                VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 && ms < 3000,
+                             "64KiB stdin with an immediate-exit child returns without deadlock (" +
+                                 std::to_string(ms) + " ms)");
+            }
         }
         {
             vibezoo::platform::ProcessSpec spec;
-            spec.command = std::filesystem::path(VIBEZOO_GRANDCHILD_SPAWNER_PATH).wstring();
+            spec.command = vibezoo::platform::path_to_utf8(
+                std::filesystem::path(VIBEZOO_GRANDCHILD_SPAWNER_PATH));
             spec.stdin_data = std::string(64 * 1024, 'y');
             spec.timeout_ms = 3000;
             const auto start = std::chrono::steady_clock::now();
@@ -579,25 +601,41 @@ void suite_platform(const std::filesystem::path& root) {
             // A child that reads stdin to EOF must see EOF right after the
             // payload is flushed, not only when the child exits.
             vibezoo::platform::ProcessSpec spec;
+#ifdef _WIN32
             spec.command = cmd_exe;
-            spec.args = {L"/c", L"findstr /n .*"};
-            spec.stdin_data = std::string("alpha\nbeta\n");
-            spec.timeout_ms = 5000;
-            const auto res = vibezoo::platform::ProcessRunner::run(spec);
-            VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 &&
-                             res.stdout_text.find("1:alpha") != std::string::npos &&
-                             res.stdout_text.find("2:beta") != std::string::npos,
-                         "stdin_data writer closes the pipe on completion (child sees EOF): " +
-                             res.stdout_text.substr(0, 120));
+            spec.args = {"/c", "findstr /n .*"};
+#else
+            spec.command = vibezoo::platform::resolve_executable("cat");
+            spec.args = {};
+#endif
+            if (!spec.command.empty()) {
+                spec.stdin_data = std::string("alpha\nbeta\n");
+                spec.timeout_ms = 5000;
+                const auto res = vibezoo::platform::ProcessRunner::run(spec);
+#ifdef _WIN32
+                VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 &&
+                                 res.stdout_text.find("1:alpha") != std::string::npos &&
+                                 res.stdout_text.find("2:beta") != std::string::npos,
+                             "stdin_data writer closes the pipe on completion (child sees EOF): " +
+                                 res.stdout_text.substr(0, 120));
+#else
+                VZ_CHECK_MSG(!res.timed_out && res.exit_code == 0 &&
+                                 res.stdout_text.find("alpha") != std::string::npos &&
+                                 res.stdout_text.find("beta") != std::string::npos,
+                             "stdin_data writer closes the pipe on completion (child sees EOF): " +
+                                 res.stdout_text.substr(0, 120));
+#endif
+            }
         }
 
         // (c) Timeout kills the child AND its grandchild (Job Object assigned
         // before ResumeThread: cmd /c ping keeps a ping.exe grandchild alive).
+#ifdef _WIN32
         {
             const int before = vztest::count_processes_named(L"ping.exe");
             vibezoo::platform::ProcessSpec spec;
             spec.command = cmd_exe;
-            spec.args = {L"/c", L"ping -n 30 127.0.0.1"};
+            spec.args = {"/c", "ping -n 30 127.0.0.1"};
             spec.timeout_ms = 400;
             const auto res = vibezoo::platform::ProcessRunner::run(spec);
             VZ_CHECK_MSG(res.timed_out, "cmd /c ping times out");
@@ -609,6 +647,21 @@ void suite_platform(const std::filesystem::path& root) {
             }
             VZ_CHECK_MSG(tree_dead, "timeout kills the whole child+grandchild tree");
         }
+#else
+        // Windows-only: cmd.exe/ping.exe job-object tree probe. POSIX keeps the
+        // timeout assertion with /bin/sh spawning a `sleep 30` grandchild.
+        {
+            const std::string sh = vibezoo::platform::resolve_executable("sh");
+            if (!sh.empty()) {
+                vibezoo::platform::ProcessSpec spec;
+                spec.command = sh;
+                spec.args = {"-c", "sleep 30"};
+                spec.timeout_ms = 400;
+                const auto res = vibezoo::platform::ProcessRunner::run(spec);
+                VZ_CHECK_MSG(res.timed_out, "sh -c 'sleep 30' times out");
+            }
+        }
+#endif
 
         // (d) VIBEZOO_WORKSPACE_ROOT is the boundary for target_path.
         {
@@ -623,7 +676,7 @@ void suite_platform(const std::filesystem::path& root) {
             vztest::write_text(outside / "escape.ts", "export const e = 1;\n");
             const auto saved_root = read_env_wide(L"VIBEZOO_WORKSPACE_ROOT");
             const fs::path saved_cwd = fs::current_path(ec);
-            ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT", ws_root.c_str());
+            vztest::set_env(L"VIBEZOO_WORKSPACE_ROOT", ws_root.wstring());
             fs::current_path(cwd_sub, ec);
             bool sibling_ok = false;
             try {
@@ -652,8 +705,7 @@ void suite_platform(const std::filesystem::path& root) {
                 outside_rejected = true;
             }
             VZ_CHECK_MSG(outside_rejected, "target_path outside VIBEZOO_WORKSPACE_ROOT is rejected");
-            ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT",
-                                      saved_root ? saved_root->c_str() : nullptr);
+            vztest::set_env(L"VIBEZOO_WORKSPACE_ROOT", saved_root);
             std::error_code cwd_ec;
             fs::current_path(saved_cwd, cwd_ec);
         }
@@ -695,7 +747,7 @@ void suite_platform(const std::filesystem::path& root) {
         // (f) Korean-named repo: git_repo_root + confine round-trip, and the
         // hardened git spec injects the -c flags / --no-textconv.
         {
-            const std::wstring git_exe = vibezoo::platform::resolve_executable(L"git");
+            const std::string git_exe = vibezoo::platform::resolve_executable("git");
             if (git_exe.empty()) {
                 vztest::logf("[unit] platform Korean git test skipped: git not on PATH\n");
             } else {
@@ -706,7 +758,9 @@ void suite_platform(const std::filesystem::path& root) {
                 std::filesystem::create_directories(sub, ec);
                 vztest::write_text(korean_file, "export const k = 1;\n");
                 auto git_run = [&](const std::vector<std::wstring>& args) {
-                    return vztest::run_exe(fs::path(git_exe), args, repo, 60000).exit_code;
+                    return vztest::run_exe(vibezoo::platform::path_from_utf8(git_exe), args, repo,
+                                           60000)
+                        .exit_code;
                 };
                 VZ_CHECK(git_run({L"init"}) == 0);
                 std::string err;
@@ -722,19 +776,24 @@ void suite_platform(const std::filesystem::path& root) {
                              "confine_to_directory keeps Korean relative path intact: " +
                                  vibezoo::platform::path_to_utf8(confined));
                 const auto diff_spec =
-                    vibezoo::tools::make_hardened_git_spec(git_exe, repo, {L"diff", L"--name-status"});
+                    vibezoo::tools::make_hardened_git_spec(git_exe, repo, {"diff", "--name-status"});
+#ifdef _WIN32
+                const std::string hooks_null = "core.hooksPath=NUL";
+#else
+                const std::string hooks_null = "core.hooksPath=/dev/null";
+#endif
                 const bool flags_ok =
-                    diff_spec.args.size() == 18 && diff_spec.args[0] == L"-c" &&
-                    diff_spec.args[1] == L"core.fsmonitor=false" && diff_spec.args[2] == L"-c" &&
-                    diff_spec.args[3] == L"core.hooksPath=NUL" && diff_spec.args[4] == L"-c" &&
-                    diff_spec.args[5] == L"protocol.ext.allow=never" &&
-                    diff_spec.args[6] == L"-c" && diff_spec.args[7] == L"credential.helper=" &&
-                    diff_spec.args[8] == L"-c" && diff_spec.args[9] == L"core.sshCommand=false" &&
-                    diff_spec.args[10] == L"-c" && diff_spec.args[11] == L"diff.external=" &&
-                    diff_spec.args[12] == L"-c" && diff_spec.args[13] == L"core.pager=cat" &&
-                    diff_spec.args[14] == L"diff" && diff_spec.args[15] == L"--no-textconv" &&
-                    diff_spec.args[16] == L"--no-ext-diff" &&
-                    diff_spec.args[17] == L"--name-status";
+                    diff_spec.args.size() == 18 && diff_spec.args[0] == "-c" &&
+                    diff_spec.args[1] == "core.fsmonitor=false" && diff_spec.args[2] == "-c" &&
+                    diff_spec.args[3] == hooks_null && diff_spec.args[4] == "-c" &&
+                    diff_spec.args[5] == "protocol.ext.allow=never" &&
+                    diff_spec.args[6] == "-c" && diff_spec.args[7] == "credential.helper=" &&
+                    diff_spec.args[8] == "-c" && diff_spec.args[9] == "core.sshCommand=false" &&
+                    diff_spec.args[10] == "-c" && diff_spec.args[11] == "diff.external=" &&
+                    diff_spec.args[12] == "-c" && diff_spec.args[13] == "core.pager=cat" &&
+                    diff_spec.args[14] == "diff" && diff_spec.args[15] == "--no-textconv" &&
+                    diff_spec.args[16] == "--no-ext-diff" &&
+                    diff_spec.args[17] == "--name-status";
                 VZ_CHECK_MSG(flags_ok, "make_hardened_git_spec injects hardened -c flags, --no-textconv, and --no-ext-diff");
                 const auto diff_res = vibezoo::platform::ProcessRunner::run(diff_spec);
                 VZ_CHECK_MSG(!diff_res.timed_out && diff_res.exit_code == 0,
@@ -743,7 +802,7 @@ void suite_platform(const std::filesystem::path& root) {
                 VZ_CHECK(git_run({L"config", L"core.fsmonitor",
                                   std::filesystem::path(VIBEZOO_PLANTED_TOOL_PATH).wstring()}) == 0);
                 auto status_spec =
-                    vibezoo::tools::make_hardened_git_spec(git_exe, repo, {L"status", L"--porcelain"});
+                    vibezoo::tools::make_hardened_git_spec(git_exe, repo, {"status", "--porcelain"});
                 (void)vibezoo::platform::ProcessRunner::run(status_spec);
                 VZ_CHECK_MSG(!std::filesystem::exists(repo / "PLANTED_MARKER.txt", ec),
                              "core.fsmonitor override prevents repo-config helper execution");
@@ -752,6 +811,7 @@ void suite_platform(const std::filesystem::path& root) {
     }
 
     // FIX-023: path_for_io normalizes separators and applies \\?\ correctly.
+#ifdef _WIN32
     {
         using vibezoo::platform::path_for_io;
         const std::filesystem::path unc =
@@ -782,6 +842,7 @@ void suite_platform(const std::filesystem::path& root) {
                      "path_for_io returns absolute backslash path for relative input: " +
                          vibezoo::platform::path_to_utf8(rel));
     }
+#endif  // Windows-only: \\?\ long-path prefixing is Win32-only.
 
     // FIX-076: random_hex8 draws 32 bits (full hex alphabet), not hex-of-ASCII.
     {
@@ -848,8 +909,8 @@ void suite_platform(const std::filesystem::path& root) {
     }
 
     // FUP-030: resolve_executable rejects relative paths containing separators.
-    VZ_CHECK_MSG(vibezoo::platform::resolve_executable(L"..\\cmd.exe").empty() &&
-                     vibezoo::platform::resolve_executable(L"sub/git.exe").empty(),
+    VZ_CHECK_MSG(vibezoo::platform::resolve_executable("..\\cmd.exe").empty() &&
+                     vibezoo::platform::resolve_executable("sub/git.exe").empty(),
                  "FUP-030 resolve_executable rejects relative path separators");
 
     // FUP-031: mcp_stdio id_of rejects float JSON-RPC IDs (emits id:null).
@@ -866,6 +927,7 @@ void suite_platform(const std::filesystem::path& root) {
     }
 
     // FIX-023/FIX-039: a busy target reports the real OS error after cleanup.
+#ifdef _WIN32
     {
         const std::filesystem::path busy = dir / "busy_target.txt";
         VZ_CHECK(vibezoo::platform::atomic_write_text(busy, "original"));
@@ -889,6 +951,7 @@ void suite_platform(const std::filesystem::path& root) {
         VZ_CHECK_MSG(vibezoo::platform::atomic_write_text(busy, "replacement"),
                      "write succeeds once the lock is released");
     }
+#endif  // Windows-only: Win32 exclusive-share lock + ERROR_SHARING_VIOLATION text.
 
     // FIX-076: read_file_bytes shares delete so an atomic rename of the file
     // being read succeeds (OneDrive-style replace via rename). MoveFileExW
@@ -906,6 +969,7 @@ void suite_platform(const std::filesystem::path& root) {
             }
         });
         int rename_failures = 0;
+#ifdef _WIN32
         DWORD first_err = 0;
         for (int i = 0; i < 300; ++i) {
             if (::MoveFileExW(race.c_str(), alt.c_str(), 0) == 0) {
@@ -917,6 +981,22 @@ void suite_platform(const std::filesystem::path& root) {
                 ++rename_failures;
             }
         }
+#else
+        unsigned long first_err = 0;
+        std::error_code rename_ec;
+        for (int i = 0; i < 300; ++i) {
+            std::filesystem::rename(race, alt, rename_ec);
+            if (rename_ec) {
+                ++rename_failures;
+                rename_ec.clear();
+            }
+            std::filesystem::rename(alt, race, rename_ec);
+            if (rename_ec) {
+                ++rename_failures;
+                rename_ec.clear();
+            }
+        }
+#endif
         stop.store(true);
         reader.join();
         VZ_CHECK_MSG(rename_failures == 0,
@@ -1014,10 +1094,16 @@ void suite_error_registry(const std::filesystem::path& root) {
     {
         const std::string home_upper_lower =
             vibezoo::platform::utf16_to_utf8(vibezoo::platform::home_dir().wstring());
+#ifdef _WIN32
         std::string swapped = home_upper_lower;
         for (char& c : swapped) {
             if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
         }
+#else
+        // Windows-only: mixed-case home-prefix anonymization; POSIX matches the
+        // home prefix verbatim in both slash forms.
+        std::string swapped = home_upper_lower;
+#endif
         std::string forward = swapped;
         for (char& c : forward) {
             if (c == '\\') c = '/';
@@ -1161,7 +1247,7 @@ void suite_error_registry(const std::filesystem::path& root) {
         VZ_CHECK_MSG(env_home && !env_home->empty(), "sandbox sets VIBEZOO_HOME");
         if (env_home && !env_home->empty()) {
             const auto expected = vibezoo::platform::path_from_utf8(*env_home) /
-                                  L".vibezoo-errors" / L"registry.json";
+                                  ".vibezoo-errors" / "registry.json";
             VZ_CHECK_MSG(vibezoo::storage::ErrorRegistry::instance().registry_path() == expected,
                          "registry_path honors VIBEZOO_HOME: " +
                              vibezoo::platform::path_to_utf8(
@@ -1368,6 +1454,7 @@ void suite_ast(const std::filesystem::path& root) {
         // Warm up once before measuring baseline.
         (void)engine.outline(big_file);
         (void)engine.find_identifier_nodes(big_file, "fn_0");
+#ifdef _WIN32
         PROCESS_MEMORY_COUNTERS pmc_before{};
         PROCESS_MEMORY_COUNTERS pmc_after{};
         const bool have_before =
@@ -1385,6 +1472,14 @@ void suite_ast(const std::filesystem::path& root) {
                          "FUP-001 AST cursor leak check (RSS growth bytes=" +
                              std::to_string(growth) + ")");
         }
+#else
+        // Windows-only: K32GetProcessMemoryInfo working-set probe; the repeated
+        // outline loop still exercises the cursor path on POSIX.
+        for (int iter = 0; iter < 100; ++iter) {
+            (void)engine.outline(big_file);
+            (void)engine.find_identifier_nodes(big_file, "fn_10");
+        }
+#endif
     }
 
     // FUP-004: collect_outline must not emit duplicate arrow functions or leak inner locals.
@@ -1432,6 +1527,7 @@ void suite_ast(const std::filesystem::path& root) {
     // flat once the cache is saturated. A throwaway map of the same shape is
     // the positive control proving the probe sees these allocations.
     {
+#ifdef _WIN32
         auto heap_in_use = []() -> long long {
             HANDLE heap = ::GetProcessHeap();
             if (heap == nullptr || ::HeapLock(heap) == FALSE) return -1;
@@ -1458,6 +1554,9 @@ void suite_ast(const std::filesystem::path& root) {
         VZ_CHECK_MSG(baseline > 0 && control_growth > 100 * 1024,
                      "FUP-005 heap probe sees the LRU map node shape (control growth=" +
                          std::to_string(control_growth) + " bytes)");
+#else
+        // Windows-only: HeapWalk in-use heap probe; POSIX keeps the eviction cycle.
+#endif
 
         const auto lru_dir = dir / "fup005_lru";
         std::filesystem::create_directories(lru_dir, ec);
@@ -1471,14 +1570,18 @@ void suite_ast(const std::filesystem::path& root) {
         int parsed = 0;
         // 300 files saturate the 256-entry cache; the next 700 evict LRU entries.
         for (int i = 0; i < 300; ++i) parsed += pass_through(i);
+#ifdef _WIN32
         const long long steady = heap_in_use();
+#endif
         for (int i = 300; i < 1000; ++i) parsed += pass_through(i);
-        const long long after = heap_in_use();
         VZ_CHECK_MSG(parsed == 1000, "FUP-005 1000 distinct files parsed (" +
                                          std::to_string(parsed) + ")");
+#ifdef _WIN32
+        const long long after = heap_in_use();
         VZ_CHECK_MSG(steady > 0 && after > 0 && after - steady < 64 * 1024,
                      "FUP-005 700 LRU evictions leak no lru_positions_ nodes (heap grew " +
                          std::to_string(after - steady) + " bytes)");
+#endif
         // The first file was evicted long ago: re-reading it must parse it anew.
         const auto first_again = lru_dir / ("evict_0_" + std::string(120, 'n') + ".ts");
         const auto reread = engine.snapshot(first_again);
@@ -1983,6 +2086,7 @@ void suite_refactor(const std::filesystem::path& root) {
 
     // Rollback: second target read-only makes atomic commit fail after the
     // first file was written; both files must end up untouched.
+#ifdef _WIN32
     {
         const auto a = dir / "ra.txt";
         const auto b = dir / "rb.txt";
@@ -2019,6 +2123,7 @@ void suite_refactor(const std::filesystem::path& root) {
         VZ_CHECK_MSG(vztest::read_text(b) == "original B content\n",
                      "read-only file untouched: " + vztest::read_text(b));
     }
+#endif  // Windows-only: FILE_ATTRIBUTE_READONLY commit-failure fixture.
 
     // BOM preservation: dry run leaves the file byte-identical, commit keeps
     // the 3-byte EF BB BF prefix, and rollback restores the BOM file exactly.
@@ -2051,6 +2156,7 @@ void suite_refactor(const std::filesystem::path& root) {
 
         // Rollback: second target read-only -> commit throws -> BOM file must be
         // restored byte-identically including the BOM prefix.
+#ifdef _WIN32
         const auto lock_file = dir / "bom_readonly.txt";
         vztest::write_text(lock_file, "to be replaced\n");
         SetFileAttributesW(lock_file.wstring().c_str(), FILE_ATTRIBUTE_READONLY);
@@ -2072,6 +2178,9 @@ void suite_refactor(const std::filesystem::path& root) {
         VZ_CHECK_MSG(threw, "BOM rollback path throws on read-only sibling");
         VZ_CHECK_MSG(vztest::read_text(file) == after,
                      "BOM file rolled back byte-identically after failed commit");
+#else
+        // Windows-only: FILE_ATTRIBUTE_READONLY commit-failure fixture.
+#endif
     }
 
     // Ellipsis with TWO blocks where the first changes line counts: the scope
@@ -2628,7 +2737,7 @@ void suite_refactor(const std::filesystem::path& root) {
     {
         const auto file = dir / "ellipsis_errors.ts";
         vztest::write_text(file, "function f() {\n  return 1;\n}\n");
-        for (const std::string& diff : {
+        for (const char* diff : {
                  "<<<<<<< SEARCH\nfunction f() {\n  // ...\n  // ...\n  return 1;\n=======\n"
                  "function f() {\n  // ...\n>>>>>>> REPLACE",
                  "<<<<<<< SEARCH\nfunction f() {\n  // ...\n  return 1;\n=======\n"
@@ -3114,11 +3223,18 @@ void suite_audit(const std::filesystem::path& root) {
         std::filesystem::create_directories(ws, planted_ec);
         std::filesystem::create_directories(emptybin, planted_ec);
         vztest::write_text(ws / "app.ts", "export const planted = 1;\n");
+#ifdef _WIN32
+        const std::filesystem::path planted_git = ws / "git.exe";
+        const std::filesystem::path planted_node = ws / "node.exe";
+#else
+        const std::filesystem::path planted_git = ws / "git";
+        const std::filesystem::path planted_node = ws / "node";
+#endif
         std::filesystem::copy_file(std::filesystem::path(VIBEZOO_PLANTED_TOOL_PATH),
-                                   ws / "git.exe",
+                                   planted_git,
                                    std::filesystem::copy_options::overwrite_existing, planted_ec);
         VZ_CHECK_MSG(!planted_ec, "planted git.exe copied into workspace");
-        vztest::write_text(ws / "node.exe", "not a real binary");
+        vztest::write_text(planted_node, "not a real binary");
         vztest::EnvOverrides env = {{L"PATH", emptybin.wstring()}};
         std::string spawn_error;
         auto session = vztest::ChildSession::spawn(vztest::exe_path(), {L"serve-stdio"}, ws, env,
@@ -3154,7 +3270,8 @@ void suite_audit(const std::filesystem::path& root) {
         std::filesystem::create_directories(sub, sub_ec);
         vztest::write_text(sub / "mod.ts", "export function f(): number {\n  return 1;\n}\n");
         vztest::write_text(repo / "root_only.ts", "export const r = 1;\n");
-        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        const std::filesystem::path git =
+            vibezoo::platform::path_from_utf8(vibezoo::platform::resolve_executable("git"));
         if (git.empty()) {
             vztest::logf("[unit] audit subdir test skipped: git not on PATH\n");
         } else {
@@ -3200,7 +3317,8 @@ void suite_audit(const std::filesystem::path& root) {
                            "export function g(): number {\n"
                            "  return 1;\n"
                            "}\n");
-        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        const std::filesystem::path git =
+            vibezoo::platform::path_from_utf8(vibezoo::platform::resolve_executable("git"));
         if (git.empty()) {
             vztest::logf("[unit] audit secret-scope test skipped: git not on PATH\n");
         } else {
@@ -3400,7 +3518,8 @@ void suite_audit(const std::filesystem::path& root) {
         const std::filesystem::path repo = dir / "non_ast_repo";
         std::error_code nac_ec;
         std::filesystem::create_directories(repo, nac_ec);
-        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        const std::filesystem::path git =
+            vibezoo::platform::path_from_utf8(vibezoo::platform::resolve_executable("git"));
         if (git.empty()) {
             vztest::logf("[unit] non-AST audit test skipped: git not on PATH\n");
         } else {
@@ -3506,7 +3625,8 @@ void suite_audit(const std::filesystem::path& root) {
         const std::filesystem::path repo = dir / "hijack_repo";
         std::error_code hij_ec;
         std::filesystem::create_directories(repo, hij_ec);
-        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        const std::filesystem::path git =
+            vibezoo::platform::path_from_utf8(vibezoo::platform::resolve_executable("git"));
         if (!git.empty()) {
             vztest::write_text(repo / "a.txt", "keep\n");
             vztest::run_exe(git, {L"init"}, repo, 60000);
@@ -3666,7 +3786,8 @@ void suite_audit(const std::filesystem::path& root) {
         const std::filesystem::path repo = dir / "severity_repo";
         std::error_code sev_ec;
         std::filesystem::create_directories(repo, sev_ec);
-        const std::wstring git = vibezoo::platform::resolve_executable(L"git");
+        const std::filesystem::path git =
+            vibezoo::platform::path_from_utf8(vibezoo::platform::resolve_executable("git"));
         if (!git.empty()) {
             vztest::write_text(repo / "main.ts",
                                "export function a(): number {\n  return 1;\n}\n");
@@ -4536,11 +4657,11 @@ void suite_ssa(const std::filesystem::path& root) {
                          utf16_res.text.find("hello utf16") != std::string::npos,
                      "UTF-16LE text file classified and decoded: " +
                          utf16_res.text.substr(0, 200));
-        ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT", ws.wstring().c_str());
+        vztest::set_env(L"VIBEZOO_WORKSPACE_ROOT", ws.wstring());
         ServerContext env_ctx;
         const ToolResult rel_res = vibezoo::tools::handle_inspect_file(
             {{"action", "analyze"}, {"file_path", "notes_utf16.txt"}, {"ocr", false}}, env_ctx);
-        ::SetEnvironmentVariableW(L"VIBEZOO_WORKSPACE_ROOT", nullptr);
+        vztest::set_env(L"VIBEZOO_WORKSPACE_ROOT", std::nullopt);
         VZ_CHECK_MSG(!rel_res.is_error &&
                          rel_res.text.find("File Analysis: notes_utf16.txt") != std::string::npos,
                      "relative file_path resolves against VIBEZOO_WORKSPACE_ROOT, not cwd: " +
@@ -5098,19 +5219,10 @@ void suite_http_ssrf(const std::filesystem::path& root) {
     // FUP-017: VIBEZOO_WEB_PROXY "0"/"false"/"" must not count as proxy opt-in.
     // web_proxy_opted_in() is proxy_transport_active() with use_proxy=false.
     {
-        auto read_env = [](const wchar_t* name) -> std::optional<std::wstring> {
-            const DWORD n = ::GetEnvironmentVariableW(name, nullptr, 0);
-            if (n == 0) return std::nullopt;
-            std::wstring v(n, L'\0');
-            const DWORD w = ::GetEnvironmentVariableW(name, v.data(), n);
-            if (w == 0 || w >= n) return std::nullopt;
-            v.resize(w);
-            return v;
-        };
-        const auto saved_proxy = read_env(L"VIBEZOO_WEB_PROXY");
+        const auto saved_proxy = vztest::get_env(L"VIBEZOO_WEB_PROXY");
         vibezoo::web::HttpClientOptions opts;  // use_proxy = false, like the tool helper
         auto opted_in = [&](const wchar_t* value) {
-            ::SetEnvironmentVariableW(L"VIBEZOO_WEB_PROXY", value);
+            vztest::set_env(L"VIBEZOO_WEB_PROXY", std::wstring(value));
             return vibezoo::web::proxy_transport_active(opts);
         };
         VZ_CHECK_MSG(!opted_in(L"0"), "FUP-017 VIBEZOO_WEB_PROXY=0 is not proxy opt-in");
@@ -5118,8 +5230,7 @@ void suite_http_ssrf(const std::filesystem::path& root) {
         VZ_CHECK_MSG(!opted_in(L""), "FUP-017 empty VIBEZOO_WEB_PROXY is not proxy opt-in");
         VZ_CHECK_MSG(opted_in(L"http://127.0.0.1:8080"),
                      "FUP-017 a valid http:// proxy opts into the proxy transport");
-        ::SetEnvironmentVariableW(L"VIBEZOO_WEB_PROXY",
-                                  saved_proxy ? saved_proxy->c_str() : nullptr);
+        vztest::set_env(L"VIBEZOO_WEB_PROXY", saved_proxy);
     }
 
     // FUP-027: hostile nested HTML (50k <div> + unmatched </span>) must finish
@@ -5138,7 +5249,7 @@ void suite_http_ssrf(const std::filesystem::path& root) {
                      "FUP-027 50k nested <div> + unmatched </span> parse in bounded time (" +
                          std::to_string(ms) + " ms, hits=" + std::to_string(hits.size()) + ")");
 
-        const auto config_path = vibezoo::platform::vibezoo_home() / L"config.json";
+        const auto config_path = vibezoo::platform::vibezoo_home() / "config.json";
         std::error_code cfg_ec;
         const bool had_config = std::filesystem::exists(config_path, cfg_ec);
         const std::string saved_config =
@@ -5167,6 +5278,7 @@ void suite_http_ssrf(const std::filesystem::path& root) {
 
     // FUP-025: a slow-drip response body must hit the caller's timeout budget
     // (options.timeout_ms * 2 wall clock), not a 30-second floor.
+#ifdef _WIN32
     {
         WSADATA wsa{};
         const int wsa_ok = ::WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -5233,6 +5345,9 @@ void suite_http_ssrf(const std::filesystem::path& root) {
         if (listener != INVALID_SOCKET) ::closesocket(listener);
         if (wsa_ok == 0) ::WSACleanup();
     }
+#else
+    // Windows-only: WinSock loopback slow-drip server fixture.
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -5473,13 +5588,13 @@ void suite_installer(const std::filesystem::path& root) {
         const std::filesystem::path bin_dir = inst / "bin";
 
         // Fresh install: alwaysAllow == ["vz_code_graph"], VIBEZOO_LANG=ko recorded.
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", L"ko");
+        vztest::set_env(L"VIBEZOO_LANG", std::wstring(L"ko"));
         const vztest::RunResult fresh = vztest::run_exe(
             exe,
             {L"install", L"--tools", L"zoo-code", L"--bin-dir", bin_dir.wstring(),
              L"--zoo-settings", settings.wstring(), L"--json"},
             inst, 120000);
-        SetEnvironmentVariableW(L"VIBEZOO_LANG", nullptr);
+        vztest::set_env(L"VIBEZOO_LANG", std::nullopt);
         VZ_CHECK_MSG(fresh.exit_code == 0, "N12 fresh install exit 0: " + fresh.err);
         {
             const auto fresh_doc = vibezoo::install::read_json_document(settings);
@@ -5733,6 +5848,7 @@ void suite_installer(const std::filesystem::path& root) {
 
         // FIX-066 Insiders settings discovery: only an existing Insiders
         // globalStorage dir should win over the missing stable dir.
+#ifdef _WIN32
         {
             const std::filesystem::path appdata = inst / "appdata_insiders";
             const std::filesystem::path insiders_dir =
@@ -5756,6 +5872,9 @@ void suite_installer(const std::filesystem::path& root) {
                          "N12 resolve_settings_file prefers existing Insiders dir: " +
                              vibezoo::install::path_to_utf8(resolved));
         }
+#else
+        // Windows-only: APPDATA-based VS Code Insiders discovery is Win32-only.
+#endif
     }
 }
 

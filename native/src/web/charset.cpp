@@ -1,6 +1,6 @@
 // VibeZoo native -- HTTP body charset detection and UTF-8 normalization
-// (FIX-053). Windows code pages via MultiByteToWideChar; the heuristic
-// fallback reuses vision::decode_text_bytes().
+// (FIX-053). Windows code pages via MultiByteToWideChar (Win32) or iconv
+// (POSIX); the heuristic fallback reuses vision::decode_text_bytes().
 #include "web/charset.hpp"
 
 #include <algorithm>
@@ -192,8 +192,9 @@ std::optional<std::string> convert_codepage(unsigned codepage, std::string_view 
     }
     return platform::utf16_to_utf8(wide);
 #else
-    (void)codepage;
-    return std::nullopt;
+    std::string converted;
+    if (!platform::legacy_codepage_to_utf8(codepage, input, converted)) return std::nullopt;
+    return converted;
 #endif
 }
 

@@ -145,19 +145,23 @@ std::filesystem::path path_with_suffix(const std::filesystem::path& p, const std
 #endif
 }
 
+#ifdef _WIN32
 std::wstring fold_case(std::wstring s) {
     for (wchar_t& c : s) c = static_cast<wchar_t>(::towlower(c));
     return s;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Windows binary install helpers
 // ---------------------------------------------------------------------------
 
+#ifdef _WIN32
 bool is_lock_error_code(unsigned long err) {
     return err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION ||
            err == ERROR_LOCK_VIOLATION;
 }
+#endif
 
 #ifdef _WIN32
 template <typename Fn>
@@ -181,9 +185,10 @@ std::string process_image_name(DWORD pid) {
 
 // Reports processes holding `file` open through the Restart Manager API.
 // LOAD_LIBRARY_SEARCH_SYSTEM32 only (CWE-427); NEVER kills anything.
+// Windows-only: no Restart Manager equivalent; POSIX callers see empty info.
+#ifdef _WIN32
 std::vector<LockingProcess> query_locking_processes(const std::filesystem::path& file) {
     std::vector<LockingProcess> out;
-#ifdef _WIN32
     HMODULE mod = static_cast<HMODULE>(platform::load_system_library("rstrtmgr.dll"));
     if (mod == nullptr) return out;
     using RmStartSessionFn = DWORD(WINAPI*)(DWORD*, DWORD, WCHAR*);
@@ -231,11 +236,9 @@ std::vector<LockingProcess> query_locking_processes(const std::filesystem::path&
         }
     }
     ::FreeLibrary(mod);
-#else
-    (void)file;
-#endif
     return out;
 }
+#endif
 
 }  // namespace
 
@@ -422,8 +425,8 @@ ProbeOutcome probe_binary(const std::filesystem::path& exe) {
     // relative paths are rejected fail-closed).
     std::error_code abs_ec;
     const std::filesystem::path absolute_exe = std::filesystem::absolute(exe, abs_ec);
-    spec.command = (abs_ec ? exe : absolute_exe).wstring();
-    spec.args = {L"--version", L"--json"};
+    spec.command = platform::path_to_utf8(abs_ec ? exe : absolute_exe);
+    spec.args = {"--version", "--json"};
     spec.timeout_ms = 5000;
     try {
         const platform::ProcessResult res = platform::ProcessRunner::run(spec);

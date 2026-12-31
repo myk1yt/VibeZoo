@@ -76,12 +76,10 @@ bool path_within(const std::filesystem::path& root, const std::filesystem::path&
     std::wstring rs = win_lower(r.generic_wstring());
     std::wstring cs = win_lower(c.generic_wstring());
     constexpr wchar_t kSep = L'/';
-    using str_t = std::wstring;
 #else
     std::string rs = r.generic_string();
     std::string cs = c.generic_string();
     constexpr char kSep = '/';
-    using str_t = std::string;
 #endif
     if (cs == rs) return true;
     if (!rs.empty() && rs.back() != kSep) rs.push_back(kSep);
@@ -144,34 +142,34 @@ bool path_is_within(const std::filesystem::path& root, const std::filesystem::pa
     return path_within(root, candidate);
 }
 
-platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
+platform::ProcessSpec make_hardened_git_spec(const std::string& git,
                                              const std::filesystem::path& cwd,
-                                             std::vector<std::wstring> subargs) {
+                                             std::vector<std::string> subargs) {
     platform::ProcessSpec spec;
     spec.command = git;
-    spec.cwd = cwd.wstring();
+    spec.cwd = platform::path_to_utf8(cwd);
 #ifdef _WIN32
-    constexpr const wchar_t* kNullHooksPath = L"core.hooksPath=NUL";
+    constexpr const char* kNullHooksPath = "core.hooksPath=NUL";
 #else
-    constexpr const wchar_t* kNullHooksPath = L"core.hooksPath=/dev/null";
+    constexpr const char* kNullHooksPath = "core.hooksPath=/dev/null";
 #endif
-    spec.args = {L"-c", L"core.fsmonitor=false",
-                 L"-c", kNullHooksPath,
-                 L"-c", L"protocol.ext.allow=never",
-                 L"-c", L"credential.helper=",
-                 L"-c", L"core.sshCommand=false",
-                 L"-c", L"diff.external=",
-                 L"-c", L"core.pager=cat"};
+    spec.args = {"-c", "core.fsmonitor=false",
+                 "-c", kNullHooksPath,
+                 "-c", "protocol.ext.allow=never",
+                 "-c", "credential.helper=",
+                 "-c", "core.sshCommand=false",
+                 "-c", "diff.external=",
+                 "-c", "core.pager=cat"};
     const bool has_no_textconv =
-        std::find(subargs.begin(), subargs.end(), L"--no-textconv") != subargs.end();
+        std::find(subargs.begin(), subargs.end(), "--no-textconv") != subargs.end();
     const bool has_no_ext_diff =
-        std::find(subargs.begin(), subargs.end(), L"--no-ext-diff") != subargs.end();
+        std::find(subargs.begin(), subargs.end(), "--no-ext-diff") != subargs.end();
     bool injected_diff_flags = has_no_textconv && has_no_ext_diff;
     for (auto& arg : subargs) {
         spec.args.push_back(std::move(arg));
-        if (!injected_diff_flags && spec.args.back() == L"diff") {
-            if (!has_no_textconv) spec.args.push_back(L"--no-textconv");
-            if (!has_no_ext_diff) spec.args.push_back(L"--no-ext-diff");
+        if (!injected_diff_flags && spec.args.back() == "diff") {
+            if (!has_no_textconv) spec.args.push_back("--no-textconv");
+            if (!has_no_ext_diff) spec.args.push_back("--no-ext-diff");
             injected_diff_flags = true;
         }
     }
@@ -179,13 +177,13 @@ platform::ProcessSpec make_hardened_git_spec(const std::wstring& git,
 }
 
 std::filesystem::path git_repo_root(const std::filesystem::path& root, std::string& error) {
-    const std::wstring git = platform::resolve_executable(L"git");
+    const std::string git = platform::resolve_executable("git");
     if (git.empty()) {
         error = "git unavailable: no git executable found on PATH";
         return {};
     }
     platform::ProcessSpec spec = make_hardened_git_spec(
-        git, root, {L"-C", root.wstring(), L"rev-parse", L"--show-toplevel"});
+        git, root, {"-C", platform::path_to_utf8(root), "rev-parse", "--show-toplevel"});
     spec.timeout_ms = 10000;
     try {
         const platform::ProcessResult res = platform::ProcessRunner::run(spec);

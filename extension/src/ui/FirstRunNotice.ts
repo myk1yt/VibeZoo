@@ -3,6 +3,7 @@
 // On failure the extension offers an "Install Native Binary" action instead.
 
 import * as vscode from 'vscode';
+import { nativeBinaryName } from '../shared/nativeBinary';
 
 export const WELCOME_SHOWN_KEY = 'vibezoo.welcomeShown';
 
@@ -20,7 +21,7 @@ export async function showFirstRunNotice(
   if (!installOk) {
     const installAction = vscode.l10n.t('Install Native Binary');
     const choice = await vscode.window.showErrorMessage(
-      vscode.l10n.t('❌ VibeZoo: Native binary install failed. Click "Install Native Binary" to install vibezoo.exe.'),
+      vscode.l10n.t('❌ VibeZoo: Native binary install failed. Click "Install Native Binary" to install vibezoo.exe.').replace('vibezoo.exe', nativeBinaryName()),
       installAction,
     );
     if (choice === installAction) {

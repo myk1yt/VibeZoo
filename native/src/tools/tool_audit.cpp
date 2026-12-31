@@ -775,13 +775,13 @@ std::string format_findings(const fs::path& root, const fs::path& path,
     return out.str();
 }
 
-bool git_available(std::wstring& git_path) {
-    git_path = platform::resolve_executable(L"git");
+bool git_available(std::string& git_path) {
+    git_path = platform::resolve_executable("git");
     return !git_path.empty();
 }
 
-platform::ProcessSpec git_spec(const std::wstring& git, const fs::path& root,
-                               std::vector<std::wstring> args) {
+platform::ProcessSpec git_spec(const std::string& git, const fs::path& root,
+                               std::vector<std::string> args) {
     return make_hardened_git_spec(git, root, std::move(args));
 }
 
@@ -1012,7 +1012,7 @@ bool valid_base_ref(const std::string& ref) {
     });
 }
 
-std::optional<std::string> git_file_at(const std::wstring& git, const fs::path& repo_root,
+std::optional<std::string> git_file_at(const std::string& git, const fs::path& repo_root,
                                        const std::string& ref, const fs::path& path) {
     // Repo-root-relative path (git show accepts the repo-relative spelling).
     std::string rel = platform::path_to_utf8(path);
@@ -1037,14 +1037,13 @@ std::optional<std::string> git_file_at(const std::wstring& git, const fs::path& 
         ieq(std::string_view(rel).substr(0, root_str.size()), root_str)) {
         rel = rel.substr(root_str.size() + 1);
     }
-    auto spec = git_spec(git, repo_root,
-                         std::vector<std::wstring>{L"show", platform::utf8_to_utf16(ref + ":" + rel)});
+    auto spec = git_spec(git, repo_root, std::vector<std::string>{"show", ref + ":" + rel});
     const auto result = platform::ProcessRunner::run(spec);
     if (result.exit_code != 0) return std::nullopt;
     return result.stdout_text;
 }
 
-std::size_t count_dangling(const std::wstring& git, const fs::path& repo_root,
+std::size_t count_dangling(const std::string& git, const fs::path& repo_root,
                            const fs::path& root, const std::string& symbol,
                            const fs::path& changed, std::map<std::string, std::size_t>& cache) {
     // The cached count excludes one changed file, so it is only valid for that
@@ -1063,15 +1062,15 @@ std::size_t count_dangling(const std::wstring& git, const fs::path& repo_root,
             if (!rel_text.empty() && rel_text != ".") scope = rel_text;
         }
     }
-    std::vector<std::wstring> grep_args;
-    grep_args.push_back(L"grep");
-    grep_args.push_back(L"-n");
-    grep_args.push_back(L"-w");
-    grep_args.push_back(L"-F");
-    grep_args.push_back(L"-e");
-    grep_args.push_back(platform::utf8_to_utf16(symbol));
-    grep_args.push_back(L"--");
-    grep_args.push_back(platform::utf8_to_utf16(scope));
+    std::vector<std::string> grep_args;
+    grep_args.push_back("grep");
+    grep_args.push_back("-n");
+    grep_args.push_back("-w");
+    grep_args.push_back("-F");
+    grep_args.push_back("-e");
+    grep_args.push_back(symbol);
+    grep_args.push_back("--");
+    grep_args.push_back(scope);
     auto spec = git_spec(git, repo_root, std::move(grep_args));
     const auto result = platform::ProcessRunner::run(spec);
     std::set<std::string> candidates;
@@ -1102,7 +1101,7 @@ std::size_t count_dangling(const std::wstring& git, const fs::path& repo_root,
     return count;
 }
 
-std::vector<Finding> removed_export_findings(const std::wstring& git, const fs::path& repo_root,
+std::vector<Finding> removed_export_findings(const std::string& git, const fs::path& repo_root,
                                               const fs::path& root, const FileDiff& file,
                                               const std::string& old_text,
                                               const std::string& new_text,
@@ -1158,9 +1157,9 @@ std::string linter_extension(const fs::path& path) {
 
 #ifdef _WIN32
 // Node installed outside PATH (nvm-windows, fnm, Volta, Scoop, standard
-// per-machine/per-user installers).
-std::wstring resolve_node_executable() {
-    if (auto node = platform::resolve_executable(L"node"); !node.empty()) return node;
+// per-machine/per-user installers). Returns a UTF-8 path.
+std::string resolve_node_executable() {
+    if (auto node = platform::resolve_executable("node"); !node.empty()) return node;
     auto env_path = [](const char* name) -> std::optional<fs::path> {
         const auto value = platform::getenv_utf8(name);
         if (!value || value->empty()) return std::nullopt;
@@ -1187,7 +1186,7 @@ std::wstring resolve_node_executable() {
     if (const auto dir = env_path("NVM_HOME")) version_dirs.push_back(*dir);
     std::error_code ec;
     for (const auto& file : files) {
-        if (fs::is_regular_file(file, ec)) return file.wstring();
+        if (fs::is_regular_file(file, ec)) return platform::path_to_utf8(file);
         ec.clear();
     }
     fs::path best;
@@ -1208,12 +1207,18 @@ std::wstring resolve_node_executable() {
             }
         }
     }
-    return best.empty() ? std::wstring() : best.wstring();
+    return best.empty() ? std::string() : platform::path_to_utf8(best);
 }
+#else
+// POSIX node installations live on PATH: resolve_executable above is the
+// whole story, so there is no out-of-PATH fallback to probe.
+[[maybe_unused]] std::string resolve_node_executable() { return {}; }
 #endif
 
 // Workspace-local ESLint CLI (node_modules/eslint/bin/eslint.js) found by
-// walking from the file up to the workspace root.
+// walking from the file up to the workspace root. Windows-only: the POSIX
+// ESLint path resolves npx on PATH instead.
+#ifdef _WIN32
 std::optional<fs::path> find_workspace_eslint(const fs::path& root, const fs::path& file) {
     fs::path dir = file.parent_path();
     while (!dir.empty() && path_is_within(root, dir)) {
@@ -1226,6 +1231,7 @@ std::optional<fs::path> find_workspace_eslint(const fs::path& root, const fs::pa
     }
     return std::nullopt;
 }
+#endif
 
 std::string run_linter(const fs::path& root, const fs::path& path,
                        std::map<std::string, std::string>* dir_cache = nullptr) {
@@ -1234,12 +1240,12 @@ std::string run_linter(const fs::path& root, const fs::path& path,
     static const std::set<std::string, std::less<>> js_extensions = {
         ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"};
     platform::ProcessSpec spec;
-    spec.cwd = root.wstring();
+    spec.cwd = platform::path_to_utf8(root);
     spec.timeout_ms = 15000;
     spec.max_output_bytes = 1024 * 1024;
     std::string cache_key;
     if (ext == ".go") {
-        const std::wstring go = platform::resolve_executable(L"go");
+        const std::string go = platform::resolve_executable("go");
         if (go.empty()) throw ToolError("go vet unavailable: go not found on PATH");
         std::string rel_dir;
         std::error_code rel_ec;
@@ -1257,20 +1263,21 @@ std::string run_linter(const fs::path& root, const fs::path& path,
             }
         }
         spec.command = go;
-        spec.args = {L"vet", platform::utf8_to_utf16(package)};
+        spec.args = {"vet", package};
     } else if (js_extensions.contains(ext)) {
 #ifdef _WIN32
-        const std::wstring node = resolve_node_executable();
+        const std::string node = resolve_node_executable();
         if (node.empty()) {
             throw ToolError(
                 "ESLint unavailable: node not found on PATH or in nvm/fnm/Volta/Scoop locations");
         }
         spec.command = node;
         if (const auto local = find_workspace_eslint(root, path)) {
-            spec.args = {local->wstring(), L"-f", L"json", path.wstring()};
+            spec.args = {platform::path_to_utf8(*local), "-f", "json", platform::path_to_utf8(path)};
         } else {
             std::vector<fs::path> candidates;
-            candidates.push_back(fs::path(node).parent_path() / "node_modules/npm/bin/npx-cli.js");
+            candidates.push_back(platform::path_from_utf8(node).parent_path() /
+                                 "node_modules/npm/bin/npx-cli.js");
             auto push_env = [&candidates](const char* name, const fs::path& suffix) {
                 if (const auto value = platform::getenv_utf8(name); value && !value->empty()) {
                     candidates.push_back(platform::path_from_utf8(*value) / suffix);
@@ -1281,8 +1288,8 @@ std::string run_linter(const fs::path& root, const fs::path& path,
             std::error_code ec;
             for (const auto& candidate : candidates) {
                 if (fs::is_regular_file(candidate, ec)) {
-                    spec.args = {candidate.wstring(), L"--no-install", L"eslint", L"-f", L"json",
-                                 path.wstring()};
+                    spec.args = {platform::path_to_utf8(candidate), "--no-install", "eslint", "-f",
+                                 "json", platform::path_to_utf8(path)};
                     break;
                 }
                 ec.clear();
@@ -1294,10 +1301,10 @@ std::string run_linter(const fs::path& root, const fs::path& path,
             }
         }
 #else
-        const std::wstring npx = platform::resolve_executable(L"npx");
+        const std::string npx = platform::resolve_executable("npx");
         if (npx.empty()) throw ToolError("npx --no-install eslint unavailable (npx not found on PATH)");
         spec.command = npx;
-        spec.args = {L"--no-install", L"eslint", L"-f", L"json", path.wstring()};
+        spec.args = {"--no-install", "eslint", "-f", "json", platform::path_to_utf8(path)};
 #endif
     } else {
         return "No linter configured for extension '" + ext + "'";
@@ -1323,17 +1330,17 @@ std::string run_linter(const fs::path& root, const fs::path& path,
     return text;
 }
 
-bool git_head_exists(const std::wstring& git, const fs::path& repo_root) {
-    auto spec = git_spec(git, repo_root, {L"rev-parse", L"--verify", L"--quiet", L"HEAD"});
+bool git_head_exists(const std::string& git, const fs::path& repo_root) {
+    auto spec = git_spec(git, repo_root, {"rev-parse", "--verify", "--quiet", "HEAD"});
     spec.timeout_ms = 10000;
     const auto result = platform::ProcessRunner::run(spec);
     return result.exit_code == 0 && !result.stdout_text.empty();
 }
 
-std::vector<fs::path> untracked_files(const std::wstring& git, const fs::path& repo_root,
+std::vector<fs::path> untracked_files(const std::string& git, const fs::path& repo_root,
                                       const fs::path& root) {
     auto spec = git_spec(
-        git, repo_root, {L"ls-files", L"--others", L"--exclude-standard", L"-z"});
+        git, repo_root, {"ls-files", "--others", "--exclude-standard", "-z"});
     spec.max_output_bytes = 4 * 1024 * 1024;
     const auto result = platform::ProcessRunner::run(spec);
     std::vector<fs::path> out;
@@ -1463,7 +1470,7 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
     }
     const bool run_linter_flag = arg_bool(args, "run_linter", false);
     if (run_linter_flag) require_linter_allowed();
-    std::wstring git;
+    std::string git;
     if (!git_available(git)) {
         throw ToolError("git unavailable: no git executable found on PATH");
     }
@@ -1473,14 +1480,14 @@ mcp::ToolResult diff_action(const mcp::json& args, const fs::path& root) {
     const bool working_tree = base_ref.empty() || base_ref == "HEAD";
     const bool has_head = working_tree && git_head_exists(git, repo_root);
     constexpr std::size_t kDiffCap = 4 * 1024 * 1024;
-    std::vector<std::wstring> args_git{L"diff", L"--no-ext-diff", L"--no-textconv",
-                                       L"--src-prefix=a/", L"--dst-prefix=b/", L"--unified=0"};
+    std::vector<std::string> args_git{"diff", "--no-ext-diff", "--no-textconv",
+                                      "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"};
     if (working_tree) {
         // One diff against HEAD covers staged+unstaged without duplicates and
         // keeps added-line numbers aligned with the working tree.
-        args_git.push_back(has_head ? L"HEAD" : L"--cached");
+        args_git.push_back(has_head ? "HEAD" : "--cached");
     } else {
-        args_git.push_back(platform::utf8_to_utf16(base_ref + "..HEAD"));
+        args_git.push_back(base_ref + "..HEAD");
     }
     auto spec = git_spec(git, repo_root, std::move(args_git));
     spec.max_output_bytes = kDiffCap;

@@ -22,10 +22,10 @@ VibeZoo gives Zoo Code six focused MCP tools backed by a single native `vibezoo.
 
 There is no Marketplace listing. Install from the GitHub release:
 
-1. Download `vibezoo-win32-x64-0.17.0.vsix` and `vibezoo.exe` from the [latest release](https://github.com/myk1yt/VibeZoo/releases/latest).
+1. Download the VSIX and native binary for your platform from the [latest release](https://github.com/myk1yt/VibeZoo/releases/latest): `vibezoo-win32-x64-0.17.0.vsix` + `vibezoo.exe` on Windows, `vibezoo-linux-x64-0.17.0.vsix` + `vibezoo-linux-x64` on Linux, `vibezoo-darwin-arm64-0.17.0.vsix` (Apple Silicon) or `vibezoo-darwin-x64-0.17.0.vsix` (Intel) + the matching `vibezoo-darwin` binary on macOS.
 2. Install the extension:
    ```powershell
-   code --install-extension vibezoo-win32-x64-0.17.0.vsix
+   code --install-extension vibezoo-<platform>-0.17.0.vsix
    ```
 3. Restart VS Code with the **Zoo Code** extension installed.
 4. Wait for the "VibeZoo ready" notification. VibeZoo registers its MCP server and custom modes with Zoo Code automatically.
@@ -40,7 +40,7 @@ If the binary cannot be found, run **VibeZoo: Install Native Binary** from the C
 
 ## Requirements
 
-- Windows 10 or 11, x64 (macOS and Linux are not supported in v0.17)
+- Windows 10 or 11 (x64), Linux (x64), or macOS (Apple Silicon and Intel). Whiteboard screen capture is available on Windows only; on Linux and macOS, `vz_whiteboard(action="capture")` reports that screen capture is not supported.
 - VS Code 1.90 or newer with the Zoo Code extension
 - `git` on `PATH` (recommended, for diff audits)
 - Optional: `tesseract` and `pdftotext` on `PATH` for OCR and PDF extraction

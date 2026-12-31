@@ -29,7 +29,7 @@ if(WIN32)
     winhttp ws2_32 advapi32 shell32 gdi32 user32 crypt32 bcrypt)
 elseif(APPLE)
   find_library(_vz_curl_lib curl REQUIRED)
-  target_link_libraries(vibezoo_lib PUBLIC ${_vz_curl_lib}
+  target_link_libraries(vibezoo_lib PUBLIC ${_vz_curl_lib} iconv
     "-framework CoreGraphics" "-framework CoreFoundation" "-framework Security" "-framework ImageIO")
 else()
   find_library(_vz_curl_lib curl REQUIRED)

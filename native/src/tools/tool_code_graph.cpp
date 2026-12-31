@@ -949,7 +949,7 @@ std::string dependencies_text(const fs::path& root, const Graph& graph, bool inc
 // broken importers of removed/moved files reach impact (FIX-077). Diagnostics
 // for git failure/timeout go to `diag` instead of failing silently.
 std::vector<fs::path> changed_files(const fs::path& root, std::string* diag) {
-    const std::wstring git = platform::resolve_executable(L"git");
+    const std::string git = platform::resolve_executable("git");
     std::vector<fs::path> files;
     if (git.empty()) return files;  // git unavailable: no changed-file list
     std::string root_error;
@@ -957,7 +957,7 @@ std::vector<fs::path> changed_files(const fs::path& root, std::string* diag) {
     if (repo_root.empty()) return files;
     platform::ProcessSpec spec = make_hardened_git_spec(
         git, repo_root,
-        {L"diff", L"--name-status", L"-z", L"-M", L"--diff-filter=ACMRD", L"HEAD"});
+        {"diff", "--name-status", "-z", "-M", "--diff-filter=ACMRD", "HEAD"});
     platform::ProcessResult result;
     try {
         result = platform::ProcessRunner::run(spec);

@@ -15,8 +15,6 @@
 #include "harness.hpp"
 #include "platform/process.hpp"
 
-#include <windows.h>
-
 namespace vibezoo::test {
 namespace {
 
@@ -248,24 +246,14 @@ void test_resolve_executable_relative_path(const fs::path& root) {
     const fs::path bin = root / "resolve_executable_bin";
     vztest::write_text(bin / "sub" / "git.exe", "fixture");
 
-    const DWORD needed = ::GetEnvironmentVariableW(L"PATH", nullptr, 0);
-    std::wstring saved_path;
-    bool had_path = false;
-    if (needed > 0) {
-        saved_path.resize(needed);
-        const DWORD written = ::GetEnvironmentVariableW(L"PATH", saved_path.data(), needed);
-        if (written > 0 && written < needed) {
-            saved_path.resize(written);
-            had_path = true;
-        }
-    }
-    VZ_CHECK(::SetEnvironmentVariableW(L"PATH", bin.wstring().c_str()));
-    VZ_CHECK_MSG(vibezoo::platform::resolve_executable(L"sub\\git.exe").empty(),
+    const std::optional<std::wstring> saved_path = vztest::get_env(L"PATH");
+    vztest::set_env(L"PATH", bin.wstring());
+    VZ_CHECK_MSG(vibezoo::platform::resolve_executable("sub\\git.exe").empty(),
                  "FUP-030 resolve_executable rejects a relative path even when PATH contains it");
-    if (had_path) {
-        VZ_CHECK(::SetEnvironmentVariableW(L"PATH", saved_path.c_str()));
+    if (saved_path) {
+        vztest::set_env(L"PATH", saved_path);
     } else {
-        VZ_CHECK(::SetEnvironmentVariableW(L"PATH", nullptr));
+        vztest::set_env(L"PATH", std::nullopt);
     }
 }
 

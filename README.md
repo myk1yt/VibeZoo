@@ -4,7 +4,7 @@
 
 ## What it is
 
-VibeZoo is a single Windows-native C++20 binary (`vibezoo.exe`) plus a VS Code companion extension.
+VibeZoo is a single native C++20 binary (`vibezoo.exe` on Windows, `vibezoo` on Linux and macOS) plus a VS Code companion extension.
 
 - The binary is an MCP server over **stdio**. Zoo Code launches it on demand, and every tool call runs in-process. No HTTP server, no port, no background process.
 - The extension renders the whiteboard canvas, shows tool status in the sidebar, and keeps the binary, MCP entry, and custom modes current on first run.
@@ -46,14 +46,14 @@ The whiteboard itself has a single shared stroke color (preset palette + custom 
 
 | Item | Notes |
 |---|---|
-| OS | Windows 10 or 11, x64 |
+| OS | Windows 10 or 11 (x64), Linux (x64), macOS (Apple Silicon and Intel) |
 | Editor | VS Code 1.90 or newer with the Zoo Code extension |
 | git | Recommended on `PATH`. `vz_audit(action="diff")` and `vz_code_graph(git_diff=true)` use it |
 | tesseract | Optional, on `PATH`. OCR for `vz_inspect_file`; skipped when missing |
 | pdftotext | Optional, on `PATH` (Poppler). PDF text extraction; skipped when missing |
 | EXA_API_KEY | Optional. Exa web search key for `vz_web` — an environment variable or a Windows Credential Manager entry named `VibeZoo:EXA_API_KEY`. Without it, `vz_web` falls back to DuckDuckGo |
 
-macOS and Linux are not supported in v0.17. The extension declares `"os": ["win32"]` so it will not install on other platforms.
+v0.17.0 supports Windows, Linux, and macOS. Windows is fully supported. Linux (x64) and macOS (Apple Silicon and Intel) are supported in v0.17.0; whiteboard screen capture is available on Windows only, and on Linux and macOS `vz_whiteboard(action="capture")` reports that screen capture is not supported. The extension declares `"os": ["win32", "linux", "darwin"]`, and each release ships one VSIX per platform: `win32-x64`, `linux-x64`, `darwin-arm64`, and `darwin-x64` (named like `vibezoo-win32-x64-0.17.0.vsix`).
 
 After `vibezoo install`, `vibezoo` is available in new terminals: the installer adds `%USERPROFILE%\.vibezoo\bin` to your user `PATH` (restart your terminal to pick it up). When the user profile path is unsafe for cmd.exe, the installer tries the current user's 8.3 short-path alias; if neither is usable it fails closed (no shared-machine fallback directories) and asks you to set `VIBEZOO_HOME` to a user-owned space-free directory.
 

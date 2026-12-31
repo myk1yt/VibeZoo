@@ -1410,8 +1410,11 @@ std::string ddg_empty_page_message(const std::string& html) {
 
 std::string with_system_proxy_hint(const std::string& error, const std::string& error_code,
                                    bool proxy_configured, bool proxy_opted_in) {
-    if (proxy_configured && !proxy_opted_in && error_code == "connect" &&
-        error.find("WinHTTP error") != std::string::npos) {
+    // Transport-neutral connect-failure marker: WinHTTP reports "WinHTTP error",
+    // the libcurl backend reports "HTTP transport error".
+    const bool transport_error = error.find("WinHTTP error") != std::string::npos ||
+                                 error.find("HTTP transport error") != std::string::npos;
+    if (proxy_configured && !proxy_opted_in && error_code == "connect" && transport_error) {
         return error + "; a system proxy is configured; VibeZoo uses direct connections for SSRF "
                       "protection — set VIBEZOO_WEB_PROXY=host:port to opt into proxy use";
     }
