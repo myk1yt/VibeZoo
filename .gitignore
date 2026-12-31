@@ -76,3 +76,11 @@ venv/
 APPDATA/
 extension/bin/
 native/build/
+
+# Local working records (session archives, audit specs, decision log)
+# These stay local by convention; never ship them.
+docs/
+reports/
+debug-reports/
+decisions.md
+security-review-*.md
