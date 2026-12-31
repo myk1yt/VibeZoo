@@ -64,16 +64,18 @@ int main() {
         VZ_CHECK_MSG(last_exit == 0, "--version exit 0");
 #ifdef _WIN32
         constexpr double kColdStartRatio = 1.5;
-#else
-        // The 12 MiB POSIX binary page-in dominates spawn (macOS CI: vz=17 ms
-        // vs hostname=5 ms; overhead 12 ms, well under the 30 ms budget), so
-        // the Windows 1.5x ratio is not machine-independent here.
-        constexpr double kColdStartRatio = 4.0;
-#endif
         VZ_CHECK_MSG(vz_avg <= base_avg * kColdStartRatio + 5.0,
                      "cold start relative to hostname baseline (vz=" +
                          std::to_string(static_cast<long long>(vz_avg)) + " ms, base=" +
                          std::to_string(static_cast<long long>(base_avg)) + " ms)");
+#else
+        // A ratio against a ~3 ms hostname baseline is meaningless on POSIX;
+        // the documented intent is an absolute overhead budget (<30 ms).
+        VZ_CHECK_MSG(vz_avg - base_avg <= 30.0,
+                     "cold start overhead vs hostname baseline (vz=" +
+                         std::to_string(static_cast<long long>(vz_avg)) + " ms, base=" +
+                         std::to_string(static_cast<long long>(base_avg)) + " ms)");
+#endif
         logf("[tier4] cold start avg %.1f ms vs hostname baseline %.1f ms (vz: %lld,%lld,%lld,%lld,%lld | base: %lld,%lld,%lld,%lld,%lld)\n",
              vz_avg, base_avg, vz[0], vz[1], vz[2], vz[3], vz[4], base[0], base[1],
              base[2], base[3], base[4]);
