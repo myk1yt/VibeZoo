@@ -87,6 +87,21 @@ bool parse_ipv4_literal(const std::string& host, std::uint8_t out[4]) {
     return part == 4;
 }
 
+// All-digits-and-dots host that is not a strict dotted-quad (e.g. the octal
+// alias "0177.0.0.1"). Such names cannot be legitimate public hostnames.
+bool is_numeric_ip_alias(const std::string& host) {
+    if (host.empty()) return false;
+    bool any_dot = false;
+    for (const char c : host) {
+        if (c == '.') {
+            any_dot = true;
+            continue;
+        }
+        if (c < '0' || c > '9') return false;
+    }
+    return any_dot;
+}
+
 std::string format_ipv4(const std::uint8_t ip[4]) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", static_cast<unsigned>(ip[0]),
@@ -461,6 +476,18 @@ UrlValidation validate_url_impl(std::string_view url, bool allow_local_network, 
             return out;
         }
         out.ok = true;
+        return out;
+    }
+    if (!p.is_ipv6_literal &&
+        (is_numeric_ip_alias(p.host) ||
+         (p.host.size() > 2 &&
+          (p.host.rfind("0x", 0) == 0 || p.host.rfind("0X", 0) == 0)))) {
+        // Deterministic alias rejection: BSD/macOS resolvers accept leading-
+        // zero (octal/decimal) and 0x hex IPv4 aliases that Windows and glibc
+        // refuse, which would make the SSRF verdict OS-dependent. Anything
+        // that looks numeric but is not a strict dotted-quad never reaches DNS.
+        out.error = "invalid IPv4 literal alias '" + p.host + "'";
+        out.error_code = "bad_url";
         return out;
     }
     if (p.is_ipv6_literal) {
